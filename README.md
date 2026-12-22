@@ -228,4 +228,16 @@ python -m unittest discover -s tests
 ```
 
 Тестам не нужны сеть и настоящие проекты: они работают во временных каталогах.
-Набор выполнялся на Linux; на настоящем Windows программа ещё не проверялась.
+Для PowerShell есть отдельный сценарий с временной базой, его можно запустить и
+на своём компьютере:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\powershell_scenario.ps1  # версия 5.1
+pwsh -NoProfile -File tests\powershell_scenario.ps1                                # версия 7
+```
+
+После каждого push то и другое запускает GitHub Actions
+(`.github/workflows/tests.yml`): набор — на Linux и Windows, сценарий — на
+Windows. Итог, версии и пропущенные тесты видны на странице запуска. Windows там
+серверная: на обычном компьютере программа ещё не проверялась. Успешный запуск не
+заменяет независимый аудит.

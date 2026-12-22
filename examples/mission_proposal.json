@@ -1,0 +1,18 @@
+{
+  "type": "mission_proposal",
+  "project_id": "proj-example",
+  "mission_id": "mission-example",
+  "goal": "Добавить фиктивный виджет, который выводит приветствие.",
+  "cards": [
+    {
+      "id": "card-1",
+      "title": "Реализовать виджет",
+      "description": "Создать функцию greet(), возвращающую строку приветствия.",
+      "criteria": [
+        "greet() возвращает строку, начинающуюся с \"Привет\"",
+        "Есть автоматический тест на greet()"
+      ],
+      "code_change": true
+    }
+  ]
+}

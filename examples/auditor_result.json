@@ -1,0 +1,12 @@
+{
+  "type": "auditor_result",
+  "project_id": "proj-example",
+  "mission_id": "mission-example",
+  "card_id": "card-1",
+  "attempt": 1,
+  "sha": "0123456789abcdef0123456789abcdef01234567",
+  "verdict": "pass",
+  "remarks": [],
+  "clarification_question": null,
+  "critical_security_issues": []
+}

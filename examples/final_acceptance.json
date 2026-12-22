@@ -1,0 +1,7 @@
+{
+  "type": "final_acceptance",
+  "project_id": "proj-example",
+  "mission_id": "mission-example",
+  "decision": "accept",
+  "remarks": []
+}

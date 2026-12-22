@@ -1,0 +1,10 @@
+{
+  "type": "executor_result",
+  "project_id": "proj-example",
+  "mission_id": "mission-example",
+  "card_id": "card-1",
+  "attempt": 1,
+  "summary": "Добавлена функция greet() и тест на неё.",
+  "files_changed": ["widget.py", "test_widget.py"],
+  "sha": "0123456789abcdef0123456789abcdef01234567"
+}

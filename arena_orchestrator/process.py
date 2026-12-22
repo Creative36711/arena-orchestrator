@@ -116,7 +116,7 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     card = record["card"]
     result = answers.read_executor_result(payload, card, step["attempt"])
     if card["code_change"]:
-        _require_new_commit(view, record, result["sha"])
+        _require_new_commit(view, result["sha"])
     return Transition(
         event="executor_result_applied", stage=AUDITOR,
         details={"card_id": card["id"], "attempt": step["attempt"], "base_sha": record["base_sha"], **result},
@@ -199,19 +199,29 @@ _DECISIONS: dict[str, Callable[[dict[str, Any], dict[str, Any]], Transition]] = 
 }
 
 
-def _require_new_commit(view: dict[str, Any], record: dict[str, Any], sha: str) -> None:
-    """Результат карточки с кодом — новый коммит: не база и не уже отклонённый."""
+def rejected_commits(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Коммиты, отклонённые аудиторами в этой миссии, — на любой её карточке."""
+    return [{"sha": item["sha"], "card_id": record["card"]["id"], "attempt": item["attempt"]}
+            for record in view["cards"] for item in record["rejected"] if item["sha"]]
+
+
+def _require_new_commit(view: dict[str, Any], sha: str) -> None:
+    """Результат карточки с кодом — новый коммит: не база, не принятый и не отклонённый.
+
+    Сравниваются только SHA. Происхождение коммита и его содержимое проверяет аудитор.
+    """
     known = {view["mission"]["base_sha"]}
-    known.update(other["accepted"]["sha"] for other in view["cards"] if other["accepted"])
+    known.update(record["accepted"]["sha"] for record in view["cards"] if record["accepted"])
     if sha in known:
         raise ValidationError(
             f"sha: {sha} — базовый или уже принятый коммит миссии, изменений этой карточки в нём нет"
         )
-    for rejected in record["rejected"]:
+    for rejected in rejected_commits(view):
         if sha == rejected["sha"]:
             raise ValidationError(
-                f"sha: {sha} уже отклонён аудитором в попытке {rejected['attempt']}. Rework требует нового "
-                "коммита; несогласие с замечанием можно подтвердить, например, новым тестом"
+                f"sha: {sha} уже отклонён аудитором (карточка {rejected['card_id']}, попытка "
+                f"{rejected['attempt']}) и в этой миссии больше не принимается. Нужен новый коммит; несогласие "
+                "с замечанием можно подтвердить, например, новым тестом"
             )
 
 

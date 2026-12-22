@@ -12,14 +12,12 @@ from unittest import mock
 from arena_orchestrator import database
 from arena_orchestrator.errors import ConcurrencyError, DatabaseFileError, StateError, UnconfirmedWriteError
 from arena_orchestrator.store import Store
-from support import BASE, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill
+from support import BASE, LEGACY_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill
 
 try:
     import resource
 except ImportError:  # Windows
     resource = None
-
-LEGACY_SQL = (ROOT / "tests" / "legacy_0_1_0.sql").read_text(encoding="utf-8")
 
 EVERY_OPERATION = {
     "project-create": lambda store: store.create_project("Проект", REPO, "proj-a"),
@@ -167,6 +165,23 @@ class TestMigration(TempDirTestCase):
         store.new_mission("legacy-active", "Продолжить", BASE, "m-new")
         self.assertTrue(store.apply_result(fill(store.next_prompt("legacy-active")))["applied"])
         self.assertFalse(database.migrate(self.db)["migrated"])
+
+    def test_pause_mark_of_a_finished_legacy_mission_does_not_mislead(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE missions SET paused = 1")
+            conn.execute("UPDATE missions SET status = 'stopped', stage = 'stopped' WHERE id = 'm-active'")
+        database.migrate(self.db)
+        store = Store(self.db)
+        for project, stage, text in (("legacy-done", "completed", "Миссия завершена"),
+                                     ("legacy-active", "stopped", "Миссия остановлена")):
+            with self.subTest(stage=stage):
+                status = store.status(project)
+                self.assertEqual((status["mission"]["stage"], status["mission"]["paused"]), (stage, False))
+                self.assertIn(text, status["next_action"])
+                self.assertNotIn("resume", status["next_action"])
+                self.assertRaises(StateError, store.resume, project)
+                store.new_mission(project, "Продолжить", BASE)  # названная команда действительно доступна
+        self.assertEqual([row["paused"] for row in self.rows(self.db, "missions")], [1, 1, 0, 0])  # данные прежние
 
     def test_changes_left_in_the_journal_by_a_crash_are_kept(self):
         crashed = self.dir / "crashed.db"

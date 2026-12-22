@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
@@ -17,10 +20,30 @@ from arena_orchestrator.cli import main
 from arena_orchestrator.database import initialize
 from arena_orchestrator.errors import UnconfirmedWriteError
 from arena_orchestrator.store import Store
-from support import BASE, REPO, StoreTestCase, TempDirTestCase, dump, fill, finish, run_cli, start_cli
+from support import (BASE, LEGACY_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill, finish,
+                     run_cli, start_cli)
 
 UNRESOLVED = {"verdict": "rework", "remarks": ["Нет теста"], "critical_security_issues": ["Токен в логе"]}
 QUESTION = {"verdict": "clarification", "clarification_question": "Нужна ли точка?"}
+
+# Программа, которую убили, когда она успела записать половину файла.
+KILLED_WHILE_WRITING = """
+import builtins, os, sys
+from arena_orchestrator import cli
+
+def open_and_die_writing(*args, **options):
+    file = builtins.open(*args, **options)
+    write = file.write
+    def write_half(text):
+        write(text[:len(text) // 2])
+        file.flush()
+        os._exit(9)
+    file.write = write_half
+    return file
+
+cli.open = open_and_die_writing
+cli.main(sys.argv[1:])
+"""
 
 
 class CliTestCase(TempDirTestCase):
@@ -64,6 +87,8 @@ class TestManualScenario(CliTestCase):
 
         self.ok("pause", "--project", "proj-a")
         self.refused("prompt", text="приостановлен")
+        repeated = self.ok_json("apply", "--file", rework)
+        self.assertEqual((repeated["duplicate"], repeated["paused"]), (True, True))
         self.ok("resume", "--project", "proj-a")
         self.ok("apply", "--file", self.answer_file("попытка 2"))
 
@@ -130,6 +155,53 @@ class TestCompetingProcesses(StoreTestCase):
         self.assertIn(answer.returncode, (0, 2))
         self.assertEqual(self.stage(), "stopped")
         self.assertEqual(self.store.history("proj-a")[0]["event_type"], "stopped_by_owner")
+
+    def test_projects_advance_side_by_side(self):
+        for project in ("proj-a", "proj-b", "proj-c"):
+            self.start(project=project, mission=f"m-{project}")
+        self.store.create_project("Новый", REPO, "proj-d")
+        answers = [self.answer("proj-a", summary="Готово A"), self.answer("proj-b", summary="Готово B")]
+        before = {project: self.store.history(project) for project in ("proj-a", "proj-b", "proj-c", "proj-d")}
+        results = self.race(*self.answer_files(*answers), ("pause", "--project", "proj-c"),
+                            ("new-mission", "--project", "proj-d", "--goal", "Цель D", "--base-sha", BASE))
+        self.assertEqual([result.returncode for result in results], [0] * 4, [result.stderr for result in results])
+        added = {}
+        for project, old in before.items():
+            event, *rest = self.store.history(project)
+            self.assertEqual(rest, old)  # у каждого проекта прибавилось ровно одно, своё событие
+            added[project] = event["event_type"], event["answer"]
+        self.assertEqual(added, {"proj-a": ("executor_result_applied", answers[0]),
+                                 "proj-b": ("executor_result_applied", answers[1]),
+                                 "proj-c": ("paused", None), "proj-d": ("mission_started", None)})
+        self.assertEqual([self.stage(project) for project in added],
+                         ["awaiting_auditor", "awaiting_auditor", "awaiting_executor", "mission_proposal"])
+
+    def test_competing_migrate_upgrades_once(self):
+        for journal in ("DELETE", "WAL"):
+            with self.subTest(journal=journal):
+                path = self.dir / f"{journal}.db"
+                with closing(sqlite3.connect(path)) as conn:
+                    conn.executescript(LEGACY_SQL)
+                    conn.execute(f"PRAGMA journal_mode = {journal}")
+                original = dump(path)
+                if journal == "DELETE":  # все процессы дошли до блокировки, и только потом один её получил
+                    results = self.race(*[("migrate",)] * 3, db=path)
+                    self.assertEqual([result.returncode for result in results], [0] * 3,
+                                     [result.stderr for result in results])
+                else:
+                    # WAL выключается, только когда базу никто больше не открыл, и SQLite здесь не ждёт.
+                    # Поэтому проигравший может получить и код 3 «база занята»: README велит повторить.
+                    results = [finish(process) for process in [start_cli(path, "migrate") for _ in range(3)]]
+                    for result in results:
+                        self.assertIn(result.returncode, (0, 3), result.stderr)
+                    results.append(run_cli(path, "migrate"))
+                    self.assertEqual(results[-1].returncode, 0, results[-1].stderr)
+                reports = [json.loads(result.stdout) for result in results if result.returncode == 0]
+                self.assertEqual(sum(report["migrated"] for report in reports), 1)
+                backups = list(self.dir.glob(f"{journal}.db.backup-*"))
+                self.assertEqual([dump(backup) for backup in backups], [original])
+                events = [event["event_type"] for event in Store(path).history("legacy-active")]
+                self.assertEqual(events.count("stopped_by_migration"), 1)
 
     def test_init_race_keeps_one_database(self):
         path = self.dir / "new.db"
@@ -243,16 +315,65 @@ class TestInputAndOutput(CliTestCase):
         self.refused("prompt", "--project", "proj-a", "--out", saved, text="не будет перезаписан")
         self.assertEqual(saved.read_text(encoding="utf-8"), "Заметки владельца")
 
-    @unittest.skipUnless(os.path.exists("/dev/full"), "нужно устройство /dev/full")
-    def test_failed_output_is_reported_after_the_change(self):
+    def test_killed_while_saving_leaves_no_half_of_the_prompt(self):
         self.prepare()
-        file = self.answer_file("предложение")
-        with open("/dev/full", "wb") as full:
-            result = run_cli(self.db, "apply", "--file", file, stdout=full)
-        self.assertEqual(result.returncode, 4)
-        self.assertIn("изменения записаны", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertTrue(self.ok_json("apply", "--file", file)["duplicate"])  # безопасная проверка — повтор
+        saved = self.dir / "промпт.txt"
+        killed = subprocess.run([sys.executable, "-c", KILLED_WHILE_WRITING, "--db", str(self.db),
+                                 "prompt", "--project", "proj-a", "--out", str(saved)], cwd=ROOT, timeout=60)
+        self.assertEqual(killed.returncode, 9)
+        self.assertFalse(saved.exists())
+        self.assertEqual(len(list(self.dir.glob("prompt-*.partial"))), 1)  # черновик не спутать с промптом
+        self.ok("prompt", "--project", "proj-a", "--out", saved)
+        self.assertEqual(saved.read_text(encoding="utf-8-sig") + "\n", self.ok("prompt", "--project", "proj-a"))
+
+    def test_saved_prompt_never_replaces_a_file(self):
+        self.prepare()
+        prompt, saved = self.ok("prompt", "--project", "proj-a"), self.dir / "промпт.txt"
+
+        def save():
+            command = ["--db", str(self.db), "prompt", "--project", "proj-a", "--out", str(saved)]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                return main(command), err.getvalue()
+
+        before = files_in(self.dir)
+        with mock.patch("os.fsync", side_effect=OSError(errno.ENOSPC, "диск полон")):
+            self.assertEqual(save(), (2, f"Отказ: Не удалось сохранить промпт в {saved}: диск полон.\n"))
+        self.assertEqual(files_in(self.dir), before)
+        # Так отвечает файловая система без жёстких ссылок. В Windows программа обходится без них.
+        with mock.patch("os.link", side_effect=PermissionError(errno.EPERM, "нет жёстких ссылок")):
+            self.assertEqual(save(), (0, ""))
+            self.assertEqual(saved.read_text(encoding="utf-8-sig") + "\n", prompt)
+            saved.write_text("Заметки владельца", encoding="utf-8")
+            before = files_in(self.dir)
+            code, message = save()
+        self.assertEqual(code, 2)
+        self.assertIn("не будет перезаписан", message)
+        self.assertEqual(files_in(self.dir), before)
+
+    def test_repeat_after_lost_output_is_safe(self):
+        answer, project = self.dir / "ответ.json", ("--project", "proj-a")
+        (self.dir / "read-only").touch()
+        for command, code, text in (
+                (["init"], 0, '"created": false'),
+                (["project-create", "--name", "Проект", "--repo", REPO, "--id", "proj-a"], 2, "уже существует"),
+                (["new-mission", *project, "--goal", "Цель", "--base-sha", BASE], 2, "уже есть активная миссия"),
+                (["apply", "--file", answer], 0, '"duplicate": true'),
+                (["pause", *project], 2, "уже приостановлена"),
+                (["resume", *project], 2, "не приостановлена"),
+                (["stop", *project, "--reason", "Проверка"], 2, "нет активной миссии")):
+            with self.subTest(command=command[0]):
+                if command[0] == "apply":
+                    self.answer_file("ответ")
+                with open(self.dir / "read-only", "rb") as unwritable:  # вывод в такой файл не удастся
+                    lost = run_cli(self.db, *command, stdout=unwritable)
+                self.assertEqual(lost.returncode, 4, lost.stderr)
+                self.assertIn("изменения записаны", lost.stderr)
+                self.assertNotIn("Traceback", lost.stderr)
+                done = dump(self.db)
+                repeated = run_cli(self.db, *command)
+                self.assertEqual(repeated.returncode, code, repeated.stderr)
+                self.assertIn(text, repeated.stdout + repeated.stderr)
+                self.assertEqual(dump(self.db), done)
 
     def test_unknown_outcome_has_its_own_exit_codes(self):
         for error, code, text in ((KeyboardInterrupt, 130, "status и history"),

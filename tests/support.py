@@ -21,6 +21,7 @@ from arena_orchestrator.store import Store
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://example.invalid/fictional-widget"
 BASE = "b0" * 20
+LEGACY_SQL = (ROOT / "tests" / "legacy_0_1_0.sql").read_text(encoding="utf-8")  # база версии 0.1.0
 
 
 def card(card_id="card-1", code_change=True, criteria=("greet() возвращает «Привет»",)):
@@ -135,7 +136,7 @@ class StoreTestCase(TempDirTestCase):
 
 
 def run_cli(db, *args, **options):
-    """Запустить программу отдельным процессом. Вывод — байты, прочитанные как UTF-8."""
+    """Запустить программу отдельным процессом. Её вывод — всегда UTF-8, в Windows со строками ``CR LF``."""
     return finish(start_cli(db, *args, **options))
 
 
@@ -149,6 +150,6 @@ def start_cli(db, *args, env=None, stdout=subprocess.PIPE, stdin=b""):
 
 
 def finish(process):
-    out, err = process.communicate(process.input, timeout=60)
-    return subprocess.CompletedProcess(process.args, process.returncode,
-                                       (out or b"").decode("utf-8"), err.decode("utf-8"))
+    out, err = ((stream or b"").decode("utf-8").replace("\r\n", "\n")
+                for stream in process.communicate(process.input, timeout=60))
+    return subprocess.CompletedProcess(process.args, process.returncode, out, err)

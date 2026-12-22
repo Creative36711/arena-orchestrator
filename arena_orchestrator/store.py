@@ -255,13 +255,12 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
                  (step["id"], fingerprint(payload), json.dumps(payload, ensure_ascii=False), now()))
     conn.execute("UPDATE steps SET status = 'answered', closed_at = ? WHERE id = ?", (now(), step["id"]))
 
-    checked_sha = view["result"]["sha"] if view["result"] else view["mission"]["result_sha"]
-    opened = [_open_issue(conn, view, description, checked_sha) for description in transition.opened_issues]
+    opened = [_open_issue(conn, view, description) for description in transition.opened_issues]
     for issue_id, basis in transition.closed_issues.items():
         conn.execute(
             "UPDATE security_issues SET status = 'closed', closed_step_id = ?, closed_sha = ?, closed_basis = ?,"
             " closed_at = ? WHERE project_id = ? AND number = ?",
-            (step["id"], checked_sha, basis, now(), project_id, _issue_number(issue_id)))
+            (step["id"], view["result"]["sha"], basis, now(), project_id, _issue_number(issue_id)))
 
     changes: dict[str, Any] = {
         "stage": transition.stage,
@@ -316,15 +315,18 @@ def _open_step(conn: sqlite3.Connection, project_id: str, mission_id: str, stage
     return step_id
 
 
-def _open_issue(conn: sqlite3.Connection, view: dict[str, Any], description: str, sha: str | None) -> str:
+def _open_issue(conn: sqlite3.Connection, view: dict[str, Any], description: str) -> str:
     project_id = view["project"]["id"]
     number = conn.execute("SELECT COUNT(*) FROM security_issues WHERE project_id = ?",
                           (project_id,)).fetchone()[0] + 1
     card_id = view["current"]["card"]["id"] if view["current"] else None
+    # Аудитор смотрит один результат, итоговая приёмка — принятые результаты всех карточек.
+    checked = [view["result"]] if view["result"] else [record["accepted"] for record in view["cards"]]
     conn.execute(
         "INSERT INTO security_issues (project_id, number, mission_id, card_id, description, opened_step_id,"
         " opened_sha, opened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (project_id, number, view["mission"]["id"], card_id, description, view["step"]["id"], sha, now()))
+        (project_id, number, view["mission"]["id"], card_id, description, view["step"]["id"], _code_sha(checked),
+         now()))
     return f"sec-{number}"
 
 
@@ -374,17 +376,19 @@ def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
     """Где сейчас миссия и что делать дальше."""
     mission = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
     step = conn.execute("SELECT id FROM steps WHERE mission_id = ? AND status = 'open'", (mission_id,)).fetchone()
+    # Пауза есть только у активной миссии. Метка у законченной не должна звать к resume: он ей откажет.
+    paused = bool(mission["paused"]) and mission["status"] == "active"
     position = {
         "project_id": mission["project_id"],
         "mission_id": mission_id,
         "status": mission["status"],
         "stage": mission["stage"],
-        "paused": bool(mission["paused"]),
+        "paused": paused,
         "step_id": step["id"] if step else None,
     }
     if mission["stop_kind"]:
         position.update(stop_kind=mission["stop_kind"], stop_reason=mission["stop_reason"])
-    position["next_action"] = process.next_action(mission["stage"], bool(mission["paused"]))
+    position["next_action"] = process.next_action(mission["stage"], paused)
     return position
 
 
@@ -422,15 +426,42 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> 
         "current": None if step["card_index"] is None else records[step["card_index"]],
         "result": results.get(step["audited_step_id"]),
         "open_issues": _load_issues(conn, "project_id = ? AND status = 'open'", mission["project_id"]),
-        "closed_issues": _load_issues(
-            conn, "closed_step_id IN (SELECT id FROM steps WHERE mission_id = ?)", mission["id"]),
+        "closed_issues": _load_issues(conn, "project_id = ? AND status = 'closed'", mission["project_id"]),
     }
 
 
 def _load_issues(conn: sqlite3.Connection, condition: str, value: str) -> list[dict[str, Any]]:
-    rows = conn.execute(f"SELECT * FROM security_issues WHERE {condition} ORDER BY number", (value,))
-    return [{"id": f"sec-{row['number']}", **{name: row[name] for name in row.keys()
-                                              if name not in ("project_id", "number")}} for row in rows]
+    issues = []
+    for row in conn.execute(f"SELECT * FROM security_issues WHERE {condition} ORDER BY number", (value,)):
+        issue = {"id": f"sec-{row['number']}", **{name: row[name] for name in row.keys()
+                                                  if name not in ("project_id", "number")}}
+        issue["opened_sha"], issue["opened_context"] = _checked_at(conn, row["opened_step_id"])
+        issue["closed_sha"], issue["closed_context"] = (
+            _checked_at(conn, row["closed_step_id"]) if row["closed_step_id"] else (None, None))
+        issues.append(issue)
+    return issues
+
+
+def _checked_at(conn: sqlite3.Connection, step_id: str) -> tuple[str | None, str]:
+    """Что проверяли на шаге: SHA кода и описание — где именно и результаты каких шагов."""
+    event = conn.execute("SELECT mission_id, stage_from, details_json FROM events WHERE answer_step_id = ?",
+                         (step_id,)).fetchone()
+    role, checks = "проверка", [event]
+    if event["stage_from"] == process.FINAL:
+        role = "итоговая приёмка"
+        checks = conn.execute("SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'auditor_pass'"
+                              " ORDER BY id", (event["mission_id"],)).fetchall()
+    results = [json.loads(check["details_json"]) for check in checks]
+    described = "; ".join(
+        f"карточка {result['card_id']}, попытка {result['attempt']} — "
+        f"{'SHA ' + result['sha'] if result['sha'] else 'текст'} из шага {result['audited_step_id']}"
+        for result in results)
+    return _code_sha(results), f"миссия {event['mission_id']}, {role} на шаге {step_id}: {described}"
+
+
+def _code_sha(results: list[dict[str, Any]]) -> str | None:
+    """SHA проверенного кода. Если проверяли и текст, SHA не указал бы, где искать проблему: ``None``."""
+    return results[-1]["sha"] if all(result["sha"] for result in results) else None
 
 
 def _replay(conn: sqlite3.Connection,

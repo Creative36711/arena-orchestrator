@@ -10,6 +10,8 @@ import argparse
 import json
 import os
 import sys
+import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -191,13 +193,42 @@ def _save_prompt(prompt: str, name: str) -> dict[str, str]:
     # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
     encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
     try:
-        with open(name, "x", encoding=encoding) as file:
-            file.write(prompt)
+        _create_file(name, prompt, encoding)
     except FileExistsError as exc:
         raise ValidationError(f"Файл {name} уже существует и не будет перезаписан. Укажите другое имя.") from exc
     except OSError as exc:
         raise ValidationError(f"Не удалось сохранить промпт в {name}: {exc.strerror or exc}.") from exc
     return {"saved": name}
+
+
+def _create_file(name: str, text: str, encoding: str) -> None:
+    """Создать новый файл целиком: прерванная запись не оставит под этим именем обрывок.
+
+    Текст пишется в черновик рядом. Если процесс убьют, останется только черновик.
+    """
+    draft = os.path.join(os.path.dirname(name), f"prompt-{uuid.uuid4().hex}.partial")
+    file = open(draft, "x", encoding=encoding)
+    try:
+        with file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        _publish(draft, name)
+    finally:
+        with suppress(OSError):
+            os.remove(draft)
+
+
+def _publish(draft: str, name: str) -> None:
+    """Дать черновику имя, если оно свободно. ``os.replace`` не подходит: он затёр бы чужой файл."""
+    if os.name == "nt":
+        os.rename(draft, name)  # в Windows rename отказывает, если файл уже есть
+        return
+    try:
+        os.link(draft, name)
+    except OSError:  # имя занято или нет жёстких ссылок, например на exFAT: занять имя самим
+        open(name, "x").close()
+        os.replace(draft, name)
 
 
 def _write(stream: TextIO, text: str) -> bool:

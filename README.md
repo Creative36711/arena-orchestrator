@@ -298,8 +298,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\powershell_scenario.ps
 pwsh -NoProfile -File tests\powershell_scenario.ps1                                # версия 7
 ```
 
-После каждого push то и другое запускает GitHub Actions
+После каждого push и в каждом pull request то и другое запускает GitHub Actions
 (`.github/workflows/tests.yml`): набор — на Linux и Windows, сценарий — на
-Windows. Итог, версии и пропущенные тесты видны на странице запуска. Windows там
-серверная: на обычном компьютере программа ещё не проверялась. Успешный запуск не
-заменяет независимый аудит.
+Windows. Если ни один тест не выполнился, запуск считается неудачным. Итог, версии
+и пропущенные тесты видны на странице запуска. Windows там серверная: на обычном
+компьютере программа ещё не проверялась. Успешный запуск не заменяет независимый
+аудит.

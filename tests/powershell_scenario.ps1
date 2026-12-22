@@ -14,28 +14,53 @@ param([switch]$Clipboard)
 $ErrorActionPreference = 'Stop'
 $project = 'Żółw и ёж'
 $summary = 'Готово: «ёлочки», "кавычки", Żółć'
-$sha = '1' * 40
+$rejected = '1' * 40
+$sha = '2' * 40
+$leak = 'Токен «źródło» пишется в лог: app.py'
+$met = @(@{ criterion = 1; result = 'met'; basis = 'Проверено запуском' })
+# Отчёт верно описывает дефект кода: проверка текста проходит, но закрыть проблему может только проверка кода.
 $answers = @(
     @{
         goal = "Виджет для проекта «$project»"
-        cards = @(@{
-            id = 'card-1'; title = 'Приветствие'; description = 'Добавить greet()'
-            criteria = @('greet() возвращает «Привет, ёж»'); code_change = $true
-        })
+        cards = @(
+            @{
+                id = 'report'; title = 'Отчёт'; description = 'Описать журнал'
+                criteria = @('Отчёт полный'); code_change = $false
+            },
+            @{
+                id = 'fix'; title = 'Приветствие'; description = 'Добавить greet()'
+                criteria = @('greet() возвращает «Привет, ёж»'); code_change = $true
+            }
+        )
     },
-    @{ summary = $summary; files_changed = @('widget.py'); sha = $sha; branch = 'work'; pushed = $true },
+    @{ summary = $summary; result_text = "Отчёт:`n$leak" },
     @{
-        sha = $sha; verdict = 'pass'
-        criteria_results = @(@{ criterion = 1; result = 'met'; basis = 'Тест прошёл' })
-        remarks = @(); clarification_question = $null; critical_security_issues = @()
+        verdict = 'pass'; criteria_results = $met; remarks = @(); clarification_question = $null
+        critical_security_issues = @(@{ description = $leak; concerns = 'code' })
+    },
+    @{ summary = $summary; files_changed = @('app.py'); sha = $rejected; branch = 'work'; pushed = $true },
+    @{
+        sha = $rejected; verdict = 'rework'; criteria_results = $met; remarks = @('Токен «źródło» всё ещё в логе')
+        clarification_question = $null; critical_security_issues = @(); resolved_security_issues = @()
+    },
+    @{ summary = $summary; files_changed = @('app.py'); sha = $sha; branch = 'work'; pushed = $true },
+    @{
+        sha = $sha; unavailable_commits = @($rejected); verdict = 'pass'; criteria_results = $met; remarks = @()
+        clarification_question = $null; critical_security_issues = @()
+        resolved_remarks = @(@{ id = 'remark-1'; basis = 'В логе пусто' })
+        resolved_security_issues = @(@{ id = 'sec-1'; basis = 'Запустил, токена «źródło» в логе нет' })
     },
     @{
         decision = 'accept'
-        card_reviews = @(@{ card_id = 'card-1'; result = 'confirmed'; basis = 'Проверен diff' })
+        card_reviews = @(
+            @{ card_id = 'report'; result = 'confirmed'; basis = 'Сверен с кодом' },
+            @{ card_id = 'fix'; result = 'confirmed'; basis = 'Проверен diff' }
+        )
         remarks = @(); critical_security_issues = @()
     }
 )
-$stages = 'awaiting_executor', 'awaiting_auditor', 'awaiting_final_acceptance', 'completed'
+$stages = 'awaiting_executor', 'awaiting_auditor', 'awaiting_executor', 'awaiting_auditor', 'awaiting_executor',
+    'awaiting_auditor', 'awaiting_final_acceptance', 'completed'
 
 function Invoke-Orchestrator([string[]]$Arguments, [int]$Code = 0) {
     $output = & python -m arena_orchestrator $Arguments
@@ -110,6 +135,15 @@ try {
         $result = Invoke-Orchestrator 'apply', '--file', $answerFile | ConvertFrom-Json
         Confirm-That ($result.duplicate -and -not $result.applied) 'тот же ответ ещё раз — распознанный повтор'
         Confirm-That ($state.Equals((Get-State))) 'повтор не изменил состояние'
+
+        if ($i -eq 2) {
+            $issue = @((Invoke-Orchestrator 'status', '--project', 'proj-ps' | ConvertFrom-Json).security_issues)[0]
+            Confirm-That ($issue.status -eq 'open') 'текст принят, но проблема в коде осталась открытой'
+            Confirm-That ($leak.Equals($issue.description)) 'описание проблемы сохранено дословно'
+            $null = Invoke-Orchestrator 'pause', '--project', 'proj-ps'
+            $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps' -Code 2
+            $null = Invoke-Orchestrator 'resume', '--project', 'proj-ps'
+        }
     }
 
     # От этих двух путей README отговаривает: версия 5.1 портит в них ответ, и программа обязана отказать.
@@ -125,11 +159,23 @@ try {
     Confirm-That ($project.Equals($status.project.name)) 'название проекта сохранено дословно'
     Confirm-That ($status.mission.status -eq 'completed') 'миссия завершена'
     Confirm-That ($status.mission.result_sha -eq $sha) 'итоговый SHA верный'
+    $issue = @($status.security_issues)[0]
+    Confirm-That ($issue.status -eq 'closed' -and $issue.closed_sha -eq $sha) 'проблема закрыта на точном SHA кода'
+
+    # Историю проблемы владелец передаёт аудитору файлом: без объяснений исполнителя, но с пометкой о них.
+    $issueFile = Join-Path $work 'проблема sec-1.json'
+    $history = 'history', '--project', 'proj-ps', '--issue', 'sec-1'
+    $null = Invoke-Orchestrator ($history + '--for-auditor', '--out', $issueFile)
+    $text = Get-Content -Raw $issueFile  # без -Encoding: кодировку PowerShell узнаёт сама
+    Confirm-That ($text.Contains($leak) -and $text.Contains('hidden_from_auditor')) 'история проблемы: кириллица цела'
+    Confirm-That (-not $text.Contains('ёлочки')) 'объяснений исполнителя в ней нет'
+    Confirm-That ((Invoke-Orchestrator $history).Contains('ёлочки')) 'владельцу исходный ответ доступен'
+
     $events = Invoke-Orchestrator 'history', '--project', 'proj-ps' | ConvertFrom-Json
     $saved = @($events | ForEach-Object { $_ } | Where-Object { $_.answer } | ForEach-Object { $_.answer })
     Confirm-That ($saved.Count -eq $answers.Count) "в истории ответов: $($saved.Count)"
-    $executor = $saved | Where-Object { $_.type -eq 'executor_result' }
-    Confirm-That ($summary.Equals($executor.summary)) 'текст ответа сохранён дословно'
+    $executor = @($saved | Where-Object { $_.type -eq 'executor_result' })
+    Confirm-That ($executor.Count -eq 3 -and $summary.Equals($executor[0].summary)) 'текст ответа сохранён дословно'
 
     Write-Host "Сценарий пройден. $about"
     if ($env:GITHUB_ACTIONS) { Write-Host "::notice title=Сценарий PowerShell пройден::$about" }

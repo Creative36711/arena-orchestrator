@@ -6,7 +6,7 @@ import codecs
 import unittest
 
 from arena_orchestrator.errors import ValidationError
-from arena_orchestrator.validation import MAX_INPUT_BYTES, decode_text, parse_json, require_sha
+from arena_orchestrator.validation import MAX_INPUT_BYTES, check_payload, decode_text, parse_json, require_sha
 from support import BASE, REPO, StoreTestCase, card
 
 
@@ -26,10 +26,15 @@ class TestJson(unittest.TestCase):
 
     def test_malformed_and_excessive_json_is_refused(self):
         for text in ("{не json", "{} {}", "```json\n{}\n```", '{"a": NaN}', '{"a": 1, "a": 2}',
-                     '{"a": ' + "9" * 6000 + "}", "[" * 100_000 + "]" * 100_000,
-                     '{"a":' * 100_000 + "1" + "}" * 100_000, "[" * 100_000):
+                     '{"a": ' + "9" * 6000 + "}", "[" * 100_000):
             with self.subTest(text=text[:12]), self.assertRaises(ValidationError):
                 parse_json(text)
+
+    def test_deeply_nested_json_is_refused(self):
+        # Осилит ли такое сам json.loads, зависит от версии Python и размера стека. Отказ не должен зависеть.
+        for text in ("[" * 100_000 + "]" * 100_000, '{"a":' * 100_000 + "1" + "}" * 100_000):
+            with self.subTest(text=text[:12]), self.assertRaisesRegex(ValidationError, "глубже"):
+                check_payload(parse_json(text))
 
 
 class TestValues(StoreTestCase):

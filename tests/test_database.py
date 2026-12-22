@@ -314,7 +314,7 @@ class TestAtomicity(StoreTestCase):
         resource.setrlimit(resource.RLIMIT_FSIZE, limits)
         self.assertTrue(self.store.apply_result(answer)["applied"])
 
-    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "нужны права обычного пользователя POSIX")
+    @unittest.skipIf(os.name != "nt" and os.geteuid() == 0, "root может писать и в файл только для чтения")
     def test_read_only_database_is_refused(self):
         self.start()
         self.db.chmod(0o444)

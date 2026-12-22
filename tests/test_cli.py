@@ -278,10 +278,10 @@ class TestInputAndOutput(CliTestCase):
     def test_bad_answer_files_are_refused_without_traceback(self):
         self.prepare()
         before = dump(self.db)
-        (self.dir / "deep.json").write_text("[" * 200_000, encoding="utf-8")
+        answer = json.dumps(fill(self.ok("prompt", "--project", "proj-a"), goal="@"))
+        (self.dir / "deep.json").write_text(answer.replace('"@"', "[" * 200_000 + "]" * 200_000), encoding="utf-8")
         (self.dir / "number.json").write_text('{"attempt": ' + "9" * 6000 + "}", encoding="utf-8")
-        (self.dir / "surrogate.json").write_text(
-            json.dumps(fill(self.ok("prompt", "--project", "proj-a"), goal="\ud800")), encoding="utf-8")
+        (self.dir / "surrogate.json").write_text(answer.replace("@", "\\ud800"), encoding="utf-8")
         (self.dir / "fence.json").write_text("```json\n{}\n```", encoding="utf-8")
         for name in ("нет.json", "", "deep.json", "number.json", "surrogate.json", "fence.json"):
             with self.subTest(name=name):
@@ -383,6 +383,16 @@ class TestInputAndOutput(CliTestCase):
                 self.assertEqual(main(["--db", str(self.db), "project-list"]), code)
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn(text, err.getvalue())
+
+    def test_failed_commit_has_its_own_exit_code(self):
+        self.prepare()
+        with closing(sqlite3.connect(self.db)) as conn:  # ссылку в никуда SQLite обнаружит только при COMMIT
+            conn.executescript(
+                "CREATE TABLE broken (id TEXT REFERENCES projects (id) DEFERRABLE INITIALLY DEFERRED);"
+                "CREATE TRIGGER failure AFTER INSERT ON events BEGIN INSERT INTO broken VALUES ('нет'); END;")
+        before = dump(self.db)
+        self.refused("pause", "--project", "proj-a", code=5, text="SQLite не подтвердила запись")
+        self.assertEqual(dump(self.db), before)
 
     def test_busy_database_has_its_own_exit_code(self):
         initialize(self.db)

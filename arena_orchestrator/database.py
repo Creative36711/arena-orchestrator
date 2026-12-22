@@ -1,0 +1,413 @@
+"""Файл базы: проверка принадлежности, создание, миграция и транзакции.
+
+Программа работает только со своей базой и узнаёт её по метке
+``application_id`` в заголовке SQLite. Пока метка не проверена, файл
+открывается только для чтения. Чужая, повреждённая или более новая база —
+отказ без изменений. Новая база создаётся только явной командой ``init``.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import quote
+
+from .errors import ConcurrencyError, DatabaseFileError, UnconfirmedWriteError
+
+APPLICATION_ID = 0x41524F52  # «AROR»
+SCHEMA_VERSION = 2
+BUSY_TIMEOUT_MS = 5000
+
+MISSING = "missing"
+EMPTY = "empty"
+LEGACY = "legacy"    # база версии 0.1.0: без метки, распознаётся по точному набору таблиц
+CURRENT = "current"
+
+_LEGACY_COLUMNS = {
+    "projects": {"id", "name", "repo_url", "created_at"},
+    "settings": {"key", "value"},
+    "missions": {"id", "project_id", "goal", "cards_json", "status", "stage", "current_card_index",
+                 "attempt", "paused", "pending_sha", "pending_summary", "pending_files_json",
+                 "clarification_question", "accepted_cards_json", "created_at", "updated_at"},
+    "events": {"id", "project_id", "mission_id", "event_type", "stage_from", "stage_to",
+               "details_json", "created_at"},
+    "applied_results": {"project_id", "mission_id", "result_type", "fingerprint", "created_at"},
+}
+
+_BASE_TABLES = (
+    """
+    CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        repo_url TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE missions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        goal TEXT,
+        cards_json TEXT,
+        status TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        current_card_index INTEGER NOT NULL DEFAULT 0,
+        attempt INTEGER NOT NULL DEFAULT 1,
+        paused INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        mission_id TEXT,
+        event_type TEXT NOT NULL,
+        stage_from TEXT,
+        stage_to TEXT,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+    """,
+)
+
+# Всё, что добавила версия 2. Те же команды обновляют базу версии 0.1.0:
+# ни одна таблица, строка или колонка при этом не удаляется.
+_NEW_MISSION_COLUMNS = (
+    "ALTER TABLE missions ADD COLUMN owner_goal TEXT",
+    "ALTER TABLE missions ADD COLUMN base_sha TEXT",
+    "ALTER TABLE missions ADD COLUMN clarifications_used INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE missions ADD COLUMN stop_kind TEXT",
+    "ALTER TABLE missions ADD COLUMN stop_reason TEXT",
+)
+_NEW_TABLES = (
+    "CREATE UNIQUE INDEX one_active_mission ON missions(project_id) WHERE status = 'active'",
+    # Шаг — один выданный промпт. Его id агент обязан вернуть в ответе.
+    """
+    CREATE TABLE steps (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        mission_id TEXT NOT NULL REFERENCES missions(id),
+        number INTEGER NOT NULL,
+        stage TEXT NOT NULL,
+        card_index INTEGER,
+        attempt INTEGER,
+        audited_step_id TEXT REFERENCES steps(id),
+        status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'cancelled')),
+        created_at TEXT NOT NULL,
+        closed_at TEXT,
+        UNIQUE (mission_id, number),
+        CHECK (stage NOT IN ('awaiting_auditor', 'awaiting_clarification') OR audited_step_id IS NOT NULL)
+    )
+    """,
+    "CREATE UNIQUE INDEX one_open_step ON steps(mission_id) WHERE status = 'open'",
+    # Принятые ответы целиком: по ним восстанавливаются история и состояние карточек.
+    """
+    CREATE TABLE answers (
+        step_id TEXT PRIMARY KEY REFERENCES steps(id),
+        fingerprint TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "ALTER TABLE events ADD COLUMN answer_step_id TEXT REFERENCES answers(step_id)",
+    # Критичные проблемы принадлежат проекту: незакрытая переходит в следующую миссию.
+    """
+    CREATE TABLE security_issues (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        number INTEGER NOT NULL,
+        mission_id TEXT NOT NULL REFERENCES missions(id),
+        card_id TEXT,
+        description TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+        opened_step_id TEXT NOT NULL REFERENCES answers(step_id),
+        opened_sha TEXT,
+        opened_at TEXT NOT NULL,
+        closed_step_id TEXT REFERENCES answers(step_id),
+        closed_sha TEXT,
+        closed_basis TEXT,
+        closed_at TEXT,
+        PRIMARY KEY (project_id, number),
+        CHECK ((status = 'closed') = (closed_step_id IS NOT NULL AND closed_basis IS NOT NULL))
+    )
+    """,
+)
+
+
+def default_db_path() -> Path:
+    """Путь по умолчанию — вне репозитория программы.
+
+    Windows: ``%LOCALAPPDATA%\\arena-orchestrator\\orchestrator.db``.
+    Linux и macOS: ``$XDG_DATA_HOME/arena-orchestrator/orchestrator.db``,
+    иначе ``~/.local/share/arena-orchestrator/orchestrator.db``.
+    Другой путь задают ``--db`` или переменная ``ORCHESTRATOR_DB``.
+    """
+    override = os.environ.get("ORCHESTRATOR_DB")
+    if override:
+        return Path(os.path.expanduser(override))
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or "~/AppData/Local"
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or "~/.local/share"
+    return Path(os.path.expanduser(base)) / "arena-orchestrator" / "orchestrator.db"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# --- проверка принадлежности ------------------------------------------------------------
+
+def inspect(path: Path) -> str:
+    """Определить, что лежит по пути, ничего не изменяя и не создавая."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return MISSING
+    except OSError as exc:
+        raise DatabaseFileError(f"Не удалось открыть базу {path}: {exc.strerror or exc}.") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise DatabaseFileError(f"{path}: это не файл базы. Проверьте --db.")
+    if info.st_size == 0:
+        return EMPTY
+    try:
+        # immutable: SQLite не берёт блокировок, не применяет чужие журналы и не создаёт файлов
+        # рядом с базой. Обычный open() не подходит: его close() снимает блокировки процесса.
+        with closing(_connect(path, "ro&immutable=1", 0)) as conn:
+            # Заголовок можно прочитать и пока другой процесс дописывает файл; сам файл
+            # открыт только для чтения.
+            conn.execute("PRAGMA writable_schema = ON")
+            return _identify(conn, path)
+    except sqlite3.Error as exc:
+        raise DatabaseFileError(
+            f"{path}: файл не читается как база SQLite ({exc}). Он не изменён; проверьте --db."
+        ) from exc
+
+
+def _identify(conn: sqlite3.Connection, path: Path) -> str:
+    application_id, version = _marks(conn)
+    if application_id == APPLICATION_ID:
+        if version != SCHEMA_VERSION:
+            raise DatabaseFileError(
+                f"{path}: база создана другой версией программы (схема {version}, поддерживается "
+                f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
+            )
+        return CURRENT
+    if application_id == 0 and version == 0 and _has_legacy_schema(conn):
+        return LEGACY
+    message = f"{path}: в этом файле SQLite нет базы этой программы. Файл не изменён; проверьте --db."
+    if path.with_name(f"{path.name}-wal").exists():
+        message += (" Рядом есть журнал -wal, он не прочитан. Если это база версии 0.1.0, сначала выполните с "
+                    "ней project-list версии 0.1.0: SQLite перенесёт данные из журнала в файл базы.")
+    raise DatabaseFileError(message)
+
+
+def _marks(conn: sqlite3.Connection) -> tuple[int, int]:
+    return (conn.execute("PRAGMA application_id").fetchone()[0],
+            conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _has_legacy_schema(conn: sqlite3.Connection) -> bool:
+    tables = {row["name"] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")}
+    return tables == _LEGACY_COLUMNS.keys() and all(
+        {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")} == columns
+        for table, columns in _LEGACY_COLUMNS.items()
+    )
+
+
+def require_current(path: Path) -> None:
+    """Пропустить только готовую базу этой программы."""
+    state = inspect(path)
+    if state in (MISSING, EMPTY):
+        raise DatabaseFileError(
+            f"База {path} {'не найдена' if state == MISSING else 'пуста'}. "
+            "Проверьте --db или создайте новую базу командой init."
+        )
+    if state == LEGACY:
+        raise DatabaseFileError(
+            f"{path}: база версии 0.1.0. Файл не изменён. Обновите её командой migrate: программа "
+            "сначала сохранит резервную копию, история останется."
+        )
+
+
+# --- создание и миграция -----------------------------------------------------------------
+
+def initialize(path: Path) -> bool:
+    """Создать новую базу. ``False`` — здесь уже есть готовая база программы."""
+    if inspect(path) not in (MISSING, EMPTY):
+        _confirm_current(path)
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DatabaseFileError(f"Не удалось создать каталог {path.parent}: {exc.strerror or exc}.") from exc
+    with _open(path, "rwc", BUSY_TIMEOUT_MS) as conn, _transaction(conn, "IMMEDIATE"):
+        # Пока ждали блокировку, базу по этому пути мог создать другой процесс.
+        created = not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
+        if created:
+            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES):
+                conn.execute(statement)
+            _mark(conn)
+    if not created:
+        require_current(path)
+    return created
+
+
+def migrate(path: Path) -> dict[str, Any]:
+    """Обновить базу версии 0.1.0, сначала сохранив её копию рядом."""
+    if inspect(path) != LEGACY:
+        _confirm_current(path)
+        return {"migrated": False, "database": str(path)}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = path.with_name(f"{path.name}.backup-{stamp}")
+    with _open(path, "rw", BUSY_TIMEOUT_MS) as conn:
+        # Версия 0.1.0 включала WAL, и тогда часть данных лежит в соседнем файле. Режим можно
+        # сменить, только когда базу никто не использует, — заодно это и проверка.
+        conn.execute("PRAGMA journal_mode = DELETE")
+        with _transaction(conn, "IMMEDIATE"):
+            if _identify(conn, path) != LEGACY:  # базу только что обновил другой процесс
+                return {"migrated": False, "database": str(path)}
+            _back_up(path, backup)
+            for statement in _NEW_MISSION_COLUMNS:
+                conn.execute(statement)
+            stopped = _stop_legacy_missions(conn)
+            for statement in _NEW_TABLES:
+                conn.execute(statement)
+            _mark(conn)
+    return {"migrated": True, "database": str(path), "backup": str(backup), "stopped_missions": stopped}
+
+
+def _confirm_current(path: Path) -> None:
+    """Убедиться, что база готова, открыв её через SQLite.
+
+    ``inspect`` журналов не читает. Если ``init`` или ``migrate`` прервали в
+    момент записи, файл выглядит готовым, но SQLite откатит его при открытии.
+    """
+    with transaction(path, "DEFERRED", BUSY_TIMEOUT_MS):
+        pass
+
+
+def _back_up(source: Path, target: Path) -> None:
+    try:
+        with open(target, "xb"):
+            pass
+    except OSError as exc:
+        raise DatabaseFileError(
+            f"Не удалось создать резервную копию {target}: {exc.strerror or exc}. База не изменена."
+        ) from exc
+    # Копию снимает отдельное соединение: у соединения с открытой записью backup() ждёт само себя.
+    with closing(_connect(source, "ro", BUSY_TIMEOUT_MS)) as original, \
+            closing(_connect(target, "rw", BUSY_TIMEOUT_MS)) as copy:
+        original.backup(copy)
+        if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise DatabaseFileError(f"Резервная копия {target} не прошла проверку. База не изменена.")
+
+
+def _stop_legacy_missions(conn: sqlite3.Connection) -> list[str]:
+    """Остановить активные миссии 0.1.0: продолжить их безопасно нельзя.
+
+    Версия 0.1.0 не сохраняла шаги, базовый SHA, замечания и критичные
+    проблемы безопасности, поэтому восстановить их для проверки неоткуда.
+    """
+    reason = ("Остановлена при переходе с версии 0.1.0: в ней не сохранялись шаги, базовый SHA и "
+              "критичные проблемы безопасности. Начните новую миссию.")
+    rows = conn.execute(
+        "SELECT id, project_id, stage FROM missions WHERE status = 'active' ORDER BY rowid").fetchall()
+    for row in rows:
+        conn.execute(
+            "UPDATE missions SET status = 'stopped', stage = 'stopped', paused = 0, stop_kind = 'migrated',"
+            " stop_reason = ?, updated_at = ? WHERE id = ?", (reason, now(), row["id"]))
+        conn.execute(
+            "INSERT INTO events (project_id, mission_id, event_type, stage_from, stage_to, created_at)"
+            " VALUES (?, ?, 'stopped_by_migration', ?, 'stopped', ?)",
+            (row["project_id"], row["id"], row["stage"], now()))
+    return [row["id"] for row in rows]
+
+
+def _mark(conn: sqlite3.Connection) -> None:
+    conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+# --- соединения и транзакции ---------------------------------------------------------------
+
+@contextmanager
+def transaction(path: Path, kind: str, busy_timeout_ms: int) -> Iterator[sqlite3.Connection]:
+    """Одна транзакция готовой базы: либо записано всё, либо ничего.
+
+    ``IMMEDIATE`` сразу берёт блокировку записи, поэтому проверка состояния
+    и переход неделимы. ``DEFERRED`` даёт согласованный снимок для чтения.
+    """
+    require_current(path)
+    with _open(path, "rw", busy_timeout_ms) as conn, _transaction(conn, kind):
+        if _marks(conn) != (APPLICATION_ID, SCHEMA_VERSION):
+            raise DatabaseFileError(
+                f"{path}: при открытии состояние базы изменилось — вероятно, SQLite отменила запись, "
+                "которую прервали на середине. Повторите команду."
+            )
+        yield conn
+
+
+@contextmanager
+def _transaction(conn: sqlite3.Connection, kind: str) -> Iterator[None]:
+    conn.execute(f"BEGIN {kind}")
+    try:
+        yield
+        try:
+            conn.execute("COMMIT")
+        except sqlite3.Error as exc:
+            if _is_locked(exc):
+                raise
+            raise UnconfirmedWriteError(
+                f"SQLite не подтвердила запись ({exc}). Прежде чем повторять команду, проверьте "
+                "состояние командами status и history."
+            ) from exc
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass  # важнее исходная ошибка, а закрытие соединения тоже откатывает транзакцию
+        raise
+
+
+@contextmanager
+def _open(path: Path, mode: str, busy_timeout_ms: int) -> Iterator[sqlite3.Connection]:
+    """Соединение, ошибки SQLite которого превращаются в понятный отказ."""
+    try:
+        with closing(_connect(path, mode, busy_timeout_ms)) as conn:
+            yield conn
+    except sqlite3.Error as exc:
+        if _is_locked(exc):
+            raise ConcurrencyError(
+                "База занята другой операцией. Состояние не изменено, команду можно повторить."
+            ) from exc
+        raise DatabaseFileError(f"{path}: ошибка SQLite ({exc}). Состояние не изменено.") from exc
+
+
+def _is_locked(exc: sqlite3.Error) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc)
+
+
+def _connect(path: Path, mode: str, busy_timeout_ms: int) -> sqlite3.Connection:
+    location = path.absolute().as_posix()
+    if not location.startswith("/"):
+        location = f"/{location}"  # Windows: file:///C:/...
+    conn = sqlite3.connect(f"file://{quote(os.fsencode(location), safe='/:')}?mode={mode}", uri=True,
+                           timeout=busy_timeout_ms / 1000, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn

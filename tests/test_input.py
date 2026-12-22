@@ -1,0 +1,90 @@
+"""Внешний ввод: кодировки, повреждённый и слишком сложный JSON, строгие значения."""
+
+from __future__ import annotations
+
+import codecs
+import unittest
+
+from arena_orchestrator.errors import ValidationError
+from arena_orchestrator.validation import MAX_INPUT_BYTES, decode_text, parse_json, require_sha
+from support import BASE, REPO, StoreTestCase, card
+
+
+class TestJson(unittest.TestCase):
+    def test_text_encodings(self):
+        text = '{"ответ": "żółć"}'
+        for raw in (text.encode("utf-8"), text.encode("utf-8-sig"), codecs.BOM_UTF16_LE + text.encode("utf-16-le"),
+                    codecs.BOM_UTF16_BE + text.encode("utf-16-be")):
+            self.assertEqual(parse_json(decode_text(raw, "файл")), {"ответ": "żółć"})
+
+    def test_undecodable_text_is_refused(self):
+        text = '{"a": "ответ"}'
+        for raw in (text.encode("cp1251"), text.encode("cp866"), text.encode("utf-16-le"), text.encode("utf-32"),
+                    codecs.BOM_UTF16_LE + b"\x00", b"", b" \n", b"{}" + b" " * MAX_INPUT_BYTES):
+            with self.subTest(raw=raw[:12]), self.assertRaises(ValidationError):
+                decode_text(raw, "файл")
+
+    def test_malformed_and_excessive_json_is_refused(self):
+        for text in ("{не json", "{} {}", "```json\n{}\n```", '{"a": NaN}', '{"a": 1, "a": 2}',
+                     '{"a": ' + "9" * 6000 + "}", "[" * 100_000 + "]" * 100_000,
+                     '{"a":' * 100_000 + "1" + "}" * 100_000, "[" * 100_000):
+            with self.subTest(text=text[:12]), self.assertRaises(ValidationError):
+                parse_json(text)
+
+
+class TestValues(StoreTestCase):
+    def test_sha_is_exactly_forty_hex_digits(self):
+        self.assertEqual(require_sha("AB" * 20, "sha"), "ab" * 20)
+        for value in (BASE + "\n", BASE + " ", BASE[:-1], BASE + "0", "g" * 40, "٠" * 40, "0" * 40, None, 1, [BASE]):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                require_sha(value, "sha")
+
+    def test_every_id_is_checked_the_same_way(self):
+        self.start()
+        answer = self.answer()
+        for value in ("a\n", "a b", "a/b", "ид", "-a", "", "a\x00", "a" * 101):
+            with self.subTest(value=value):
+                self.assert_refused(lambda: self.store.create_project("Имя", REPO, value), "id", ValidationError)
+                self.assert_refused(lambda: self.store.new_mission("proj-a", "Цель", BASE, value), "id",
+                                    ValidationError)
+                self.assert_answer_refused({**answer, "step_id": value}, "step_id", ValidationError)
+        self.store.create_project("Второй", REPO, "proj-b")
+        self.store.new_mission("proj-b", "Цель", BASE)
+        for value in ("card\n", "карточка", "", None, 1):
+            with self.subTest(card_id=value):
+                self.assert_answer_refused(self.answer("proj-b", cards=[card(value)]), "cards[0].id", ValidationError)
+        self.assert_answer_refused(self.answer("proj-b", cards=[card(), card()]), "уникальными", ValidationError)
+
+    def test_bad_characters_are_refused_everywhere(self):
+        self.start()
+        for text in ("\ud800", "a\x00b", "\x1b[2J", "\x9b"):
+            with self.subTest(text=ascii(text)):
+                self.assert_answer_refused(self.answer(summary=text), "недопустимый символ", ValidationError)
+                self.assert_answer_refused({**self.answer(), text: 1}, "недопустимый символ", ValidationError)
+                self.assert_refused(lambda: self.store.stop_mission("proj-a", text), "reason", ValidationError)
+
+    def test_answer_must_be_an_object_with_known_fields_only(self):
+        self.start()
+        for payload in (["список"], "строка", None, 1, {}):
+            self.assert_answer_refused(payload, error=ValidationError)
+        self.assert_answer_refused({**self.answer(), "force": True}, "неизвестные поля: force", ValidationError)
+        nested = self.answer()
+        for _ in range(100):
+            nested = {**self.answer(), "summary": nested}
+        self.assert_answer_refused(nested, "глубже", ValidationError)
+
+    def test_other_languages_are_kept_exactly(self):
+        self.start()
+        summary = "Zażółć gęślą jaźń — Привет, 世界 🙂\n\tстрока"
+        self.apply(summary=summary)
+        self.assertEqual(self.store.history("proj-a")[0]["answer"]["summary"], summary)
+
+    def test_history_limit(self):
+        self.start()
+        self.assertEqual(len(self.store.history("proj-a", 1)), 1)
+        for limit in (0, -1, 10**30, True, "5"):
+            self.assert_refused(lambda: self.store.history("proj-a", limit), "limit", ValidationError)
+
+
+if __name__ == "__main__":
+    unittest.main()

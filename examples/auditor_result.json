@@ -1,12 +1,36 @@
 {
   "type": "auditor_result",
-  "project_id": "proj-example",
-  "mission_id": "mission-example",
+  "project_id": "<<ЗАПОЛНИ: id проекта из промпта>>",
+  "mission_id": "<<ЗАПОЛНИ: id миссии из промпта>>",
+  "step_id": "<<ЗАПОЛНИ: step_id из промпта>>",
   "card_id": "card-1",
   "attempt": 1,
-  "sha": "0123456789abcdef0123456789abcdef01234567",
-  "verdict": "pass",
-  "remarks": [],
-  "clarification_question": null,
-  "critical_security_issues": []
+  "sha": "<<ЗАПОЛНИ: SHA, который ты проверил: git rev-parse HEAD>>",
+  "verdict": "<<ЗАПОЛНИ: pass, rework или clarification>>",
+  "criteria_results": [
+    {
+      "criterion": 1,
+      "result": "<<ЗАПОЛНИ: met, not_met или not_checked>>",
+      "basis": "<<ЗАПОЛНИ: какая проверка выполнена и что она показала>>"
+    }
+  ],
+  "remarks": [
+    "<<ЗАПОЛНИ: замечание; если замечаний нет — пустой список []>>"
+  ],
+  "resolved_remarks": [
+    {
+      "id": "remark-1",
+      "basis": "<<ЗАПОЛНИ: при pass — чем подтверждено; при rework и clarification замени весь список на []>>"
+    }
+  ],
+  "clarification_question": "<<ЗАПОЛНИ: вопрос Reviewer при clarification, иначе null>>",
+  "critical_security_issues": [
+    "<<ЗАПОЛНИ: новая критичная проблема; если их нет — пустой список []>>"
+  ],
+  "resolved_security_issues": [
+    {
+      "id": "sec-1",
+      "basis": "<<ЗАПОЛНИ: при pass — чем подтверждено; при rework и clarification замени весь список на []>>"
+    }
+  ]
 }

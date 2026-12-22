@@ -1,141 +1,214 @@
-"""Простой CLI на стандартной библиотеке Python.
+"""Командная строка оркестратора.
 
-Локальный прототип: без GUI, автокопирования, сети, GitHub API, CI и моста.
-Владелец вручную копирует промпт в сессию Arena и вставляет JSON-ответ
-обратно в программу.
+Владелец вручную копирует промпт в сессию Arena и передаёт JSON-ответ обратно
+программе. Результат команды печатается в stdout, отказ — в stderr.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+from typing import Any, TextIO
 
-from .store import ConcurrencyError, OrchestratorError, Store, default_db_path
+from .database import default_db_path, initialize, migrate
+from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
+from .store import Store
+from .validation import MAX_INPUT_BYTES, decode_text, parse_json
 
-
-def _print_json(obj: object) -> None:
-    print(json.dumps(obj, ensure_ascii=False, indent=2))
-
-
-def _resolve_project(args: argparse.Namespace, store: Store) -> str:
-    if getattr(args, "project", None):
-        return args.project
-    selected = store.get_selected_project_id()
-    if selected:
-        return selected
-    raise OrchestratorError(
-        "Проект не выбран. Укажите --project <id> или выберите проект командой project-select."
-    )
-
-
-def _add_project_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--project", help="id проекта (иначе используется выбранный проект)")
+EXIT_REFUSED = 2      # отказ: состояние не изменено
+EXIT_BUSY = 3         # база занята: состояние не изменено, можно повторить
+EXIT_NO_OUTPUT = 4    # команда выполнена, но вывести её результат не удалось
+EXIT_UNCONFIRMED = 5  # сбой при завершении записи: результат неизвестен
+EXIT_INTERRUPTED = 130
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arena-orchestrator",
-        description="Локальный прототип многопроектного оркестратора (SQLite, stdlib Python).",
+        description="Локальный прототип многопроектного оркестратора: Python и SQLite, без сети.",
+        epilog="Коды выхода: 0 — выполнено (в том числе распознанный повтор ответа), 2 — отказ, 3 — база "
+               "занята, 4 — выполнено, но вывод не удался, 5 — запись не подтверждена. При 2 и 3 состояние "
+               "не изменено.",
     )
     parser.add_argument(
-        "--db", default=None,
-        help=f"Путь к SQLite-базе. По умолчанию: {default_db_path()} "
-             "(или переменная окружения ORCHESTRATOR_DB).",
+        "--db", metavar="ФАЙЛ",
+        help="файл базы; по умолчанию переменная ORCHESTRATOR_DB, иначе "
+             f"{default_db_path()}".replace("%", "%%"),
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="команда")
 
-    p = sub.add_parser("project-create", help="Создать проект")
-    p.add_argument("--name", required=True)
-    p.add_argument("--repo", required=True, help="Адрес репозитория (единственный для записи)")
-    p.add_argument("--id", default=None, help="Явный id (иначе генерируется)")
+    commands.add_parser("init", help="создать новую базу")
+    commands.add_parser("migrate", help="обновить базу версии 0.1.0, сохранив резервную копию")
 
-    sub.add_parser("project-list", help="Список проектов")
+    command = commands.add_parser("project-create", help="создать проект")
+    command.add_argument("--name", required=True, help="название в одну строку")
+    command.add_argument("--repo", required=True, help="адрес единственного репозитория проекта")
+    command.add_argument("--id", help="id проекта; без него создаётся случайный")
 
-    p = sub.add_parser("project-select", help="Выбрать проект по умолчанию")
-    p.add_argument("project_id")
+    commands.add_parser("project-list", help="список проектов")
 
-    p = sub.add_parser("project-show", help="Показать проект")
-    p.add_argument("project_id", nargs="?", default=None)
+    command = commands.add_parser("project-select", help="выбрать проект по умолчанию для команд чтения")
+    command.add_argument("project_id")
 
-    p = sub.add_parser("new-mission", help="Начать новую миссию (стадия: предложение Reviewer)")
-    p.add_argument("--id", default=None, help="Явный id миссии (иначе генерируется)")
-    _add_project_arg(p)
+    command = commands.add_parser("project-show", help="показать проект")
+    command.add_argument("project", nargs="?", help="id проекта; без него — выбранный")
 
-    p = sub.add_parser("prompt", help="Показать следующий промпт для текущей стадии")
-    _add_project_arg(p)
+    command = commands.add_parser("new-mission", help="начать миссию")
+    _require_project(command)
+    goal = command.add_mutually_exclusive_group(required=True)
+    goal.add_argument("--goal", help="цель миссии — запрос владельца")
+    goal.add_argument("--goal-file", metavar="ФАЙЛ", help="файл с целью миссии")
+    command.add_argument("--base-sha", required=True, help="полный SHA коммита, от которого начинается работа")
+    command.add_argument("--id", help="id миссии; без него создаётся случайный")
 
-    p = sub.add_parser("apply", help="Применить JSON-ответ агента (файл, --json или stdin)")
-    p.add_argument("--file", default=None, help="Файл с JSON-ответом")
-    p.add_argument("--json", default=None, help="JSON-ответ одной строкой")
+    command = commands.add_parser("prompt", help="показать промпт текущего шага")
+    _allow_project(command)
+    command.add_argument("--out", metavar="ФАЙЛ", help="сохранить промпт в новый файл UTF-8")
 
-    p = sub.add_parser("pause", help="Приостановить процесс проекта")
-    _add_project_arg(p)
+    command = commands.add_parser("apply", help="применить JSON-ответ агента; проект и шаг указаны в самом ответе")
+    source = command.add_mutually_exclusive_group()
+    source.add_argument("--file", metavar="ФАЙЛ", help="файл с ответом; без --file и --json — stdin")
+    source.add_argument("--json", help="ответ одной строкой")
 
-    p = sub.add_parser("resume", help="Возобновить приостановленный процесс")
-    _add_project_arg(p)
+    _require_project(commands.add_parser("pause", help="приостановить миссию"))
+    _require_project(commands.add_parser("resume", help="продолжить приостановленную миссию"))
 
-    p = sub.add_parser("status", help="Состояние проекта и активной миссии")
-    _add_project_arg(p)
+    command = commands.add_parser("stop", help="остановить миссию; история сохранится")
+    _require_project(command)
+    command.add_argument("--reason", required=True, help="причина остановки")
 
-    p = sub.add_parser("history", help="История событий проекта (новые сверху)")
-    p.add_argument("--limit", type=int, default=50)
-    _add_project_arg(p)
+    _allow_project(commands.add_parser("status", help="состояние проекта и миссии"))
 
+    command = commands.add_parser("history", help="события и принятые ответы, новые сверху")
+    _allow_project(command)
+    command.add_argument("--limit", type=int, default=50, help="сколько событий показать (по умолчанию 50)")
     return parser
 
 
+def _require_project(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--project", required=True, help="id проекта; выбранный проект здесь не используется")
+
+
+def _allow_project(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--project", help="id проекта; без него — выбранный командой project-select")
+
+
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # Кодировка перенаправленного вывода не должна зависеть от языка системы.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = build_parser().parse_args(argv)
-    store = Store(args.db or default_db_path())
     try:
-        if args.command == "project-create":
-            _print_json(store.create_project(args.name, args.repo, args.id))
-        elif args.command == "project-list":
-            _print_json(store.list_projects())
-        elif args.command == "project-select":
-            _print_json(store.select_project(args.project_id))
-        elif args.command == "project-show":
-            pid = args.project_id or store.get_selected_project_id()
-            if not pid:
-                raise OrchestratorError("Укажите id проекта или выберите его командой project-select.")
-            _print_json(store.get_project(pid))
-        elif args.command == "new-mission":
-            _print_json(store.new_mission(_resolve_project(args, store), args.id))
-        elif args.command == "prompt":
-            print(store.next_prompt(_resolve_project(args, store)))
-        elif args.command == "apply":
-            if args.json is not None:
-                raw = args.json
-            elif args.file:
-                raw = Path(args.file).read_text(encoding="utf-8")
-            elif not sys.stdin.isatty():
-                raw = sys.stdin.read()
-            else:
-                raise OrchestratorError("Укажите --file <path>, --json '<...>' или передайте JSON через stdin.")
-            try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise OrchestratorError(f"Некорректный JSON: {exc}") from exc
-            _print_json(store.apply_result(payload))
-        elif args.command == "pause":
-            _print_json(store.pause(_resolve_project(args, store)))
-        elif args.command == "resume":
-            _print_json(store.resume(_resolve_project(args, store)))
-        elif args.command == "status":
-            _print_json(store.status(_resolve_project(args, store)))
-        elif args.command == "history":
-            _print_json(store.history(_resolve_project(args, store), args.limit))
-        else:  # pragma: no cover - argparse required=True
-            raise OrchestratorError(f"Неизвестная команда: {args.command}")
-        return 0
+        result = _run(args)
     except ConcurrencyError as exc:
-        print(f"Ошибка (конфликт): {exc}", file=sys.stderr)
-        return 3
+        _write(sys.stderr, f"Конфликт: {exc}")
+        return EXIT_BUSY
+    except UnconfirmedWriteError as exc:
+        _write(sys.stderr, f"Результат неизвестен: {exc}")
+        return EXIT_UNCONFIRMED
     except OrchestratorError as exc:
-        print(f"Ошибка: {exc}", file=sys.stderr)
-        return 2
+        _write(sys.stderr, f"Отказ: {exc}")
+        return EXIT_REFUSED
+    except KeyboardInterrupt:
+        _write(sys.stderr, "Прервано. Прежде чем повторять команду, проверьте состояние: status и history.")
+        return EXIT_INTERRUPTED
+    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2)
+    if _write(sys.stdout, text):
+        return 0
+    _write(sys.stderr, "Команда выполнена, и её изменения записаны, но вывести результат не удалось. "
+                       "Не повторяйте её вслепую: проверьте status и history.")
+    return EXIT_NO_OUTPUT
+
+
+def _run(args: argparse.Namespace) -> Any:
+    # Пустой --db или --project — ошибка вызова (например, незаданная переменная), а не «по умолчанию».
+    path = default_db_path() if args.db is None else Path(os.path.expanduser(args.db))
+    if args.command == "init":
+        return {"created": initialize(path), "database": str(path)}
+    if args.command == "migrate":
+        return migrate(path)
+
+    store = Store(path)
+    if args.command == "project-create":
+        return store.create_project(args.name, args.repo, args.id)
+    if args.command == "project-list":
+        return store.list_projects()
+    if args.command == "project-select":
+        return store.select_project(args.project_id)
+    if args.command == "new-mission":
+        goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
+        return store.new_mission(args.project, goal, args.base_sha, args.id)
+    if args.command == "apply":
+        return store.apply_result(parse_json(_read_answer(args)))
+    if args.command == "pause":
+        return store.pause(args.project)
+    if args.command == "resume":
+        return store.resume(args.project)
+    if args.command == "stop":
+        return store.stop_mission(args.project, args.reason)
+
+    project_id = store.get_selected_project_id() if args.project is None else args.project
+    if project_id is None:
+        raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
+    if args.command == "project-show":
+        return store.get_project(project_id)
+    if args.command == "status":
+        return store.status(project_id)
+    if args.command == "history":
+        return store.history(project_id, args.limit)
+    prompt = store.next_prompt(project_id)
+    return prompt if args.out is None else _save_prompt(prompt, args.out)
+
+
+def _read_answer(args: argparse.Namespace) -> str:
+    if args.json is not None:
+        return args.json
+    if args.file is not None:
+        return _read_file(args.file)
+    if sys.stdin is None or sys.stdin.isatty():
+        raise ValidationError("Нет ответа. Укажите --file <путь> к файлу с JSON.")
+    text = decode_text(sys.stdin.buffer.read(MAX_INPUT_BYTES + 1), "stdin")
+    if "???" in text and text.isascii():
+        # Конвейер Windows PowerShell 5.1 молча заменяет кириллицу вопросительными знаками.
+        raise ValidationError("stdin: похоже, оболочка заменила буквы на «?». Передайте файл через --file.")
+    return text
+
+
+def _read_file(name: str) -> str:
+    try:
+        with open(name, "rb") as file:
+            raw = file.read(MAX_INPUT_BYTES + 1)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать файл {name}: {exc.strerror or exc}.") from exc
+    return decode_text(raw, name)
+
+
+def _save_prompt(prompt: str, name: str) -> dict[str, str]:
+    # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
+    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
+    try:
+        with open(name, "x", encoding=encoding) as file:
+            file.write(prompt)
+    except FileExistsError as exc:
+        raise ValidationError(f"Файл {name} уже существует и не будет перезаписан. Укажите другое имя.") from exc
+    except OSError as exc:
+        raise ValidationError(f"Не удалось сохранить промпт в {name}: {exc.strerror or exc}.") from exc
+    return {"saved": name}
+
+
+def _write(stream: TextIO, text: str) -> bool:
+    """Вывести строку. ``False`` — вывод не удался: закрыт канал, полон диск."""
+    try:
+        print(text, file=stream, flush=True)
+        return True
+    except OSError:
+        # Иначе Python повторит вывод при завершении и подменит код выхода.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        return False
 
 
 if __name__ == "__main__":

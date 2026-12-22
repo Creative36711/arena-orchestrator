@@ -1,435 +1,530 @@
-"""Тесты прототипа на стандартном unittest, только временные БД, без сети."""
+"""Процесс: шаги, доработка, разъяснения, критичные проблемы, история и остановка."""
 
 from __future__ import annotations
 
-import json
 import sqlite3
-import subprocess
-import sys
-import tempfile
 import unittest
-from pathlib import Path
+from contextlib import closing
 
-from arena_orchestrator.store import (
-    ConcurrencyError,
-    OrchestratorError,
-    StateError,
-    ValidationError,
-    default_db_path,
-    Store,
-)
+from arena_orchestrator.errors import StateError, ValidationError
+from arena_orchestrator.process import MAX_ATTEMPTS, MAX_CLARIFICATIONS
+from arena_orchestrator.store import Store
+from support import BASE, REPO, StoreTestCase, card
 
-SHA_A = "0123456789abcdef0123456789abcdef01234567"
-SHA_B = "fedcba9876543210fedcba9876543210fedcba98"
-REPO_A = "https://example.invalid/project-a"
-REPO_B = "https://example.invalid/project-b"
+QUESTION = {"verdict": "clarification", "clarification_question": "Нужна ли точка в конце?"}
+REWORK = {"verdict": "rework", "remarks": ["Нет теста на пустое имя"]}
+LEAK = "Токен пишется в лог открытым текстом"
 
 
-def card(cid="card-1", code_change=True):
-    return {
-        "id": cid,
-        "title": f"Title {cid}",
-        "description": f"Description {cid}",
-        "criteria": ["Критерий проверяемый"],
-        "code_change": code_change,
-    }
+class TestStepBinding(StoreTestCase):
+    def test_stale_pass_after_clarification_is_refused(self):
+        for code_change in (True, False):
+            project = f"code-{code_change}"
+            with self.subTest(code_change=code_change):
+                self.start([card(code_change=code_change)], project, f"m-{code_change}")
+                self.apply(project)
+                stale_pass = self.answer(project)
+                self.apply(project, **QUESTION)
+                self.assert_answer_refused(stale_pass, "устарел", StateError)
+                self.apply(project)
+                self.assertEqual(self.stage(project), "awaiting_auditor")
+                self.assert_answer_refused(stale_pass, "устарел", StateError)
+                fresh_pass = self.answer(project)
+                self.assertNotEqual(fresh_pass["step_id"], stale_pass["step_id"])
+                self.assertEqual({**fresh_pass, "step_id": ""}, {**stale_pass, "step_id": ""})
+                self.store.apply_result(fresh_pass)
+                self.assertEqual(self.stage(project), "awaiting_final_acceptance")
+
+    def test_same_text_on_different_steps_is_not_a_duplicate(self):
+        self.start([card(code_change=False)])
+        for stage in ("awaiting_auditor", "awaiting_executor", "awaiting_auditor"):  # тот же текст дважды
+            result = self.apply(**(REWORK if stage == "awaiting_executor" else {}))
+            self.assertTrue(result["applied"])
+            self.assertEqual(result["stage"], stage)
+        for _ in range(2):  # тот же вопрос и тот же ответ дважды
+            self.assertEqual(self.apply(**QUESTION)["stage"], "awaiting_clarification")
+            self.assertEqual(self.apply()["stage"], "awaiting_auditor")
+
+    def test_repeat_of_applied_answer_changes_nothing_at_any_time(self):
+        self.start()
+        executor_answer = self.answer()
+        self.store.apply_result(executor_answer)
+        final_answer = None
+        for changes in (None, REWORK, {}, {}, {}):
+            if changes is not None:
+                final_answer = self.answer(**changes)
+                self.store.apply_result(final_answer)
+            before = self.store.history("proj-a")
+            repeated = self.store.apply_result(dict(reversed(executor_answer.items())))
+            self.assertEqual((repeated["applied"], repeated["duplicate"]), (False, True))
+            self.assertIn("Нового перехода нет", repeated["message"])
+            self.assertEqual(self.store.history("proj-a"), before)
+        self.assertEqual(self.stage(), "completed")
+        self.assertTrue(self.store.apply_result(final_answer)["duplicate"])
+
+    def test_different_answer_to_closed_step_is_refused(self):
+        self.start()
+        self.apply()
+        first = self.answer()
+        second = self.answer(**REWORK)
+        self.store.apply_result(first)
+        self.assert_answer_refused(second, "уже закрыт другим ответом", StateError)
+
+    def test_step_id_is_required_and_must_exist(self):
+        self.start()
+        answer = self.answer()
+        self.assert_answer_refused({**answer, "step_id": "step-2-0000000000000000"}, "такого шага", StateError)
+        del answer["step_id"]
+        self.assert_answer_refused(answer, "step_id: обязательное поле", ValidationError)
+
+    def test_other_project_mission_card_and_attempt_are_refused(self):
+        self.start()
+        self.start(project="proj-b", mission="mission-b")
+        answer = self.answer()
+        for field, value in (("mission_id", "mission-b"), ("mission_id", "mission-x"), ("project_id", "proj-b"),
+                             ("card_id", "card-2"), ("attempt", 2), ("attempt", True), ("attempt", "1")):
+            with self.subTest(field=field, value=value):
+                self.assert_answer_refused({**answer, field: value}, field, ValidationError)
+        self.assert_answer_refused({**answer, "project_id": "proj-b", "mission_id": "mission-b"}, "project_id")
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+        self.assertEqual(self.stage("proj-b"), "awaiting_executor")
+
+    def test_answer_of_wrong_type_is_refused(self):
+        self.start()
+        self.assert_answer_refused({**self.answer(), "type": "final_acceptance"}, "ожидается ответ executor_result")
+        self.assert_answer_refused({**self.answer(), "type": "unknown"}, "type")
+
+    def test_auditor_must_name_the_checked_sha(self):
+        self.start()
+        self.apply(sha="AB" * 20)
+        self.assert_answer_refused(self.answer(sha=BASE), "на проверку передан", ValidationError)
+        self.assertEqual(self.apply(sha="ab" * 20)["stage"], "awaiting_final_acceptance")
 
 
-def proposal(project_id="proj-a", mission_id="mission-a", cards=None):
-    return {
-        "type": "mission_proposal",
-        "project_id": project_id,
-        "mission_id": mission_id,
-        "goal": "Цель миссии",
-        "cards": cards or [card()],
-    }
-
-
-def executor(project_id="proj-a", mission_id="mission-a", card_id="card-1",
-             attempt=1, sha=SHA_A, code_change=True, summary="Выполнено"):
-    payload = {
-        "type": "executor_result",
-        "project_id": project_id,
-        "mission_id": mission_id,
-        "card_id": card_id,
-        "attempt": attempt,
-        "summary": summary,
-        "files_changed": ["widget.py"] if code_change else [],
-    }
-    if code_change:
-        payload["sha"] = sha
-    else:
-        payload["sha"] = None
-    return payload
-
-
-def auditor(project_id="proj-a", mission_id="mission-a", card_id="card-1",
-            attempt=1, verdict="pass", sha=SHA_A, code_change=True,
-            remarks=None, question=None, critical=None):
-    payload = {
-        "type": "auditor_result",
-        "project_id": project_id,
-        "mission_id": mission_id,
-        "card_id": card_id,
-        "attempt": attempt,
-        "verdict": verdict,
-        "remarks": [] if remarks is None else remarks,
-        "clarification_question": question,
-        "critical_security_issues": [] if critical is None else critical,
-    }
-    if code_change:
-        payload["sha"] = sha
-    return payload
-
-
-class OrchestratorTestCase(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self._tmp.name) / "orch.db"
-        self.store = Store(self.db_path)
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def make_project(self, pid="proj-a", repo=REPO_A):
-        return self.store.create_project("Проект А", repo, pid)
-
-    def start_mission(self, pid="proj-a", mid="mission-a", cards=None):
-        self.make_project(pid) if pid == "proj-a" else self.store.create_project("Проект Б", REPO_B, pid)
-        self.store.new_mission(pid, mid)
-        self.store.apply_result(proposal(pid, mid, cards))
-        return self.store.status(pid)
-
-    def mission(self, pid="proj-a"):
-        return self.store.status(pid)["active_mission"]
-
-    def assert_state(self, pid, stage, attempt=None):
-        m = self.mission(pid)
-        self.assertIsNotNone(m)
-        self.assertEqual(m["stage"], stage)
-        if attempt is not None:
-            self.assertEqual(m["attempt"], attempt)
-        return m
-
-
-class TestIsolationAndTransitions(OrchestratorTestCase):
-    def test_two_projects_isolated(self):
-        self.store.create_project("А", REPO_A, "proj-a")
-        self.store.create_project("Б", REPO_B, "proj-b")
-        self.store.new_mission("proj-a", "mission-a")
-        self.store.apply_result(proposal("proj-a", "mission-a"))
-        self.assert_state("proj-a", "awaiting_executor", 1)
-        # У второго проекта нет активной миссии и промпта.
-        self.assertIsNone(self.store.status("proj-b")["active_mission"])
-        with self.assertRaises(StateError):
-            self.store.next_prompt("proj-b")
-        # Результат проекта А не применим к проекту Б.
-        with self.assertRaises(OrchestratorError):
-            self.store.apply_result(executor(project_id="proj-b", mission_id="mission-a"))
-        self.assert_state("proj-a", "awaiting_executor", 1)
-        # История отдельная.
-        self.assertEqual(len(self.store.history("proj-a")) > 0, True)
-        # У проекта Б нет событий миссии — только собственное создание проекта.
-        self.assertEqual([e["event_type"] for e in self.store.history("proj-b")], ["project_created"])
-
-    def test_invalid_transition_wrong_type(self):
-        self.store.create_project("А", REPO_A, "proj-a")
-        self.store.new_mission("proj-a", "mission-a")
-        before = len(self.store.history("proj-a"))
-        with self.assertRaises(StateError):
-            self.store.apply_result(executor())  # на стадии proposal нужен mission_proposal
-        self.assertEqual(self.store.status("proj-a")["active_mission"]["stage"], "mission_proposal")
-        self.assertEqual(len(self.store.history("proj-a")), before)
-
-    def test_wrong_card_and_attempt_rejected(self):
-        self.start_mission()
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(executor(card_id="other-card"))
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(executor(attempt=2))
-        self.assert_state("proj-a", "awaiting_executor", 1)
-
-    def test_non_dict_and_bad_json_type_rejected(self):
-        self.start_mission()
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(["not", "a", "dict"])  # type: ignore[arg-type]
-        with self.assertRaises(ValidationError):
-            self.store.apply_result({"type": "unknown", "project_id": "proj-a"})
-        self.assert_state("proj-a", "awaiting_executor", 1)
-
-    def test_new_mission_blocked_while_active(self):
-        self.start_mission()
-        with self.assertRaises(StateError):
-            self.store.new_mission("proj-a", "mission-2")
-
-    def test_code_card_requires_full_sha_and_noncode_rejects_sha(self):
-        self.start_mission(cards=[card(code_change=True)])
-        bad = executor()
-        bad["sha"] = "abc123"
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(bad)
-        missing = executor()
-        del missing["sha"]
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(missing)
-        self.assert_state("proj-a", "awaiting_executor", 1)
-
-        # Некодовая карточка: sha=null допустим, настоящий SHA — нет.
-        self.store.create_project("Б", REPO_B, "proj-b")
-        self.store.new_mission("proj-b", "mission-b")
-        self.store.apply_result(proposal("proj-b", "mission-b", [card("card-doc", code_change=False)]))
-        self.store.apply_result(executor(project_id="proj-b", mission_id="mission-b",
-                                         card_id="card-doc", code_change=False))
-        self.assert_state("proj-b", "awaiting_auditor", 1)
-
-
-class TestDuplicateAndSha(OrchestratorTestCase):
-    def test_duplicate_result_not_applied_twice(self):
-        self.start_mission()
-        self.store.apply_result(executor())
-        events_before = len(self.store.history("proj-a"))
-        again = self.store.apply_result(executor())
-        self.assertTrue(again["duplicate"])
-        self.assertFalse(again["applied"])
-        self.assert_state("proj-a", "awaiting_auditor", 1)
-        self.assertEqual(len(self.store.history("proj-a")), events_before)
-
-    def test_mismatched_auditor_sha_rejected(self):
-        self.start_mission()
-        self.store.apply_result(executor(sha=SHA_A))
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(auditor(sha=SHA_B))
-        self.assert_state("proj-a", "awaiting_auditor", 1)
-        # Правильный SHA проходит.
-        self.store.apply_result(auditor(sha=SHA_A))
-        self.assert_state("proj-a", "awaiting_final_acceptance", 1)
-
-    def test_auditor_sha_case_insensitive_but_normalized(self):
-        self.start_mission()
-        self.store.apply_result(executor(sha=SHA_A.upper()))
-        self.store.apply_result(auditor(sha=SHA_A))
-        self.assert_state("proj-a", "awaiting_final_acceptance", 1)
-
-    def test_empty_rework_rejected(self):
-        self.start_mission()
-        self.store.apply_result(executor())
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(auditor(verdict="rework", remarks=[]))
-        self.assert_state("proj-a", "awaiting_auditor", 1)
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(auditor(verdict="rework", remarks=["  "]))
-        self.assert_state("proj-a", "awaiting_auditor", 1)
-
-    def test_critical_security_issue_blocks_pass(self):
-        self.start_mission()
-        self.store.apply_result(executor())
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(auditor(verdict="pass", critical=["незакрытый SQL-инъекционный ввод"]))
-        self.assert_state("proj-a", "awaiting_auditor", 1)
-
-
-class TestAttemptsAndCompletion(OrchestratorTestCase):
-    def _rework_cycle(self, attempt):
-        self.store.apply_result(executor(attempt=attempt))
-        self.store.apply_result(auditor(attempt=attempt, verdict="rework", remarks=["Некорректная реализация"]))
-
-    def test_three_failed_attempts_stop(self):
-        self.start_mission()
-        self._rework_cycle(1)
-        self.assert_state("proj-a", "awaiting_executor", 2)
-        self._rework_cycle(2)
-        self.assert_state("proj-a", "awaiting_executor", 3)
-        self._rework_cycle(3)
-        st = self.store.status("proj-a")
-        self.assertIsNone(st["active_mission"])
-        self.assertEqual(st["latest_mission"]["stage"], "stopped")
-        self.assertEqual(st["latest_mission"]["attempt"], 3)
-        with self.assertRaises(StateError):
-            self.store.next_prompt("proj-a")
-
-    def test_mission_acceptance_stops_and_history_preserved(self):
-        self.start_mission()
-        self.store.apply_result(executor())
-        self.store.apply_result(auditor(verdict="pass"))
-        self.assert_state("proj-a", "awaiting_final_acceptance", 1)
-        self.store.apply_result({"type": "final_acceptance", "project_id": "proj-a",
-                                 "mission_id": "mission-a", "decision": "accept", "remarks": []})
-        st = self.store.status("proj-a")
-        self.assertIsNone(st["active_mission"])
-        self.assertEqual(st["latest_mission"]["stage"], "completed")
-        with self.assertRaises(StateError):
-            self.store.next_prompt("proj-a")
-        # Владелец вручную начинает новую миссию; история не удалена.
-        events_before = len(self.store.history("proj-a", limit=100))
-        self.store.new_mission("proj-a", "mission-2")
-        self.assertGreater(len(self.store.history("proj-a", limit=100)), events_before)
-        self.assert_state("proj-a", "mission_proposal", 1)
-
-    def test_final_reject_requires_remarks_and_stops(self):
-        self.start_mission()
-        self.store.apply_result(executor())
-        self.store.apply_result(auditor(verdict="pass"))
-        with self.assertRaises(ValidationError):
-            self.store.apply_result({"type": "final_acceptance", "project_id": "proj-a",
-                                     "mission_id": "mission-a", "decision": "reject", "remarks": []})
-        self.assert_state("proj-a", "awaiting_final_acceptance", 1)
-        self.store.apply_result({"type": "final_acceptance", "project_id": "proj-a",
-                                 "mission_id": "mission-a", "decision": "reject",
-                                 "remarks": ["Требуется доработка критериев"]})
-        self.assertEqual(self.store.status("proj-a")["latest_mission"]["stage"], "stopped")
-
-
-class TestClarification(OrchestratorTestCase):
-    def test_clarification_path_to_reviewer_and_back(self):
-        self.start_mission()
-        self.store.apply_result(executor(summary="Секретное защитное объяснение исполнителя"))
-        self.store.apply_result(auditor(verdict="clarification", question="Что значит «приветствие»?",
-                                        remarks=[]))
-        # Не pass и не rework: попытка не потрачена, стадия — разъяснение.
-        self.assert_state("proj-a", "awaiting_clarification", 1)
+class TestRework(StoreTestCase):
+    def test_executor_and_next_auditor_get_what_to_recheck(self):
+        self.start([card(criteria=("Приветствие верное", "Есть тест"))])
+        rejected = self.answer()["sha"]
+        self.apply(summary="ОПРАВДАНИЕ")
+        self.apply(**REWORK, criteria_results=[
+            {"criterion": 1, "result": "met", "basis": "Запустил"},
+            {"criterion": 2, "result": "not_met", "basis": "Файла с тестом нет"}])
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Reviewer", prompt)
-        self.assertIn("Что значит", prompt)
-        # Пустой ответ отклоняется.
-        with self.assertRaises(ValidationError):
-            self.store.apply_result({"type": "clarification_answer", "project_id": "proj-a",
-                                      "mission_id": "mission-a", "card_id": "card-1",
-                                      "attempt": 1, "answer": "  "})
-        self.store.apply_result({"type": "clarification_answer", "project_id": "proj-a",
-                                 "mission_id": "mission-a", "card_id": "card-1",
-                                 "attempt": 1, "answer": "Строка начинается с «Привет»."})
-        self.assert_state("proj-a", "awaiting_executor", 1)
+        for text in ("Попытка: 2 из 3", "remark-1 (попытка 1): Нет теста на пустое имя",
+                     f"Отклонённый SHA: {rejected}", "2 (not_met): Файла с тестом нет"):
+            self.assertIn(text, prompt)
+        self.apply(summary="ОПРАВДАНИЕ")
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("Пункты для перепроверки", prompt)
+        self.assertIn("remark-1 (попытка 1): Нет теста на пустое имя", prompt)
+        self.assertNotIn("ОПРАВДАНИЕ", prompt)
 
-    def test_clarification_requires_question(self):
-        self.start_mission()
-        self.store.apply_result(executor())
-        with self.assertRaises(ValidationError):
-            self.store.apply_result(auditor(verdict="clarification", question=None))
-        self.assert_state("proj-a", "awaiting_auditor", 1)
+    def test_result_must_be_a_new_commit(self):
+        self.start([card("one"), card("two")])
+        self.assert_answer_refused(self.answer(sha=BASE), "базовый", ValidationError)
+        rejected = self.answer()["sha"]
+        self.apply()
+        self.apply(**REWORK)
+        self.assert_answer_refused(self.answer(sha=rejected.upper()), "уже отклонён", ValidationError)
+        accepted = self.answer()["sha"]
+        self.apply()
+        self.apply()
+        self.assertIn(f"Базовый SHA: {accepted} (принятый результат карточки one)", self.store.next_prompt("proj-a"))
+        self.assert_answer_refused(self.answer(sha=accepted), "уже принятый", ValidationError)
+        self.apply()
+        self.assertIn(f"git diff {accepted} ", self.store.next_prompt("proj-a"))
+
+    def test_next_card_starts_afresh_and_sees_previous_results(self):
+        self.start([card("one"), card("two", code_change=False), card("three")])
+        self.apply()
+        self.apply(**REWORK)
+        accepted = self.answer()["sha"]
+        self.apply()
+        self.apply()
+        self.assertEqual((self.answer()["card_id"], self.answer()["attempt"]), ("two", 1))
+        self.assertNotIn("Нет теста на пустое имя", self.store.next_prompt("proj-a"))
+        self.apply(result_text="Решение: хранить имя в UTF-8")
+        self.apply()
+        for role in ("Executor", "Auditor"):
+            prompt = self.store.next_prompt("proj-a")
+            self.assertIn(role, prompt)
+            self.assertIn(f"one — Карточка one: {accepted}", prompt)
+            self.assertIn("Решение: хранить имя в UTF-8", prompt)
+            self.assertIn(f"Базовый SHA: {accepted} (принятый результат карточки one)", prompt)
+            self.apply()
+
+    def test_pass_needs_every_criterion_and_remark_confirmed(self):
+        self.start([card(criteria=("Первый", "Второй"))])
+        self.apply()
+        self.apply(**REWORK)
+        self.apply()
+        good = self.answer()
+        met = good["criteria_results"]
+        for changes, text in (
+                ({"criteria_results": met[:1]}, "нет для: 2"),
+                ({"criteria_results": [met[0], {**met[1], "result": "not_checked"}]}, "нет для: 2"),
+                ({"criteria_results": [met[0], met[0]]}, "указан дважды"),
+                ({"criteria_results": [met[0], {**met[1], "criterion": 3}]}, "критерии с 1 по 2"),
+                ({"criteria_results": [met[0], {**met[1], "basis": " "}]}, "basis"),
+                ({"resolved_remarks": []}, "нет для: remark-1"),
+                ({"resolved_remarks": [{"id": "remark-1", "basis": ""}]}, "basis"),
+                ({"resolved_remarks": [*good["resolved_remarks"], {"id": "remark-9", "basis": "x"}]}, "remark-9")):
+            with self.subTest(text=text):
+                self.assert_answer_refused({**good, **changes}, text, ValidationError)
+        self.assertTrue(self.store.apply_result(good)["applied"])
+
+    def test_rework_needs_a_remark(self):
+        self.start()
+        self.apply()
+        for remarks in ([], ["  "], "замечание", None):
+            with self.subTest(remarks=remarks):
+                self.assert_answer_refused(self.answer(verdict="rework", remarks=remarks), "remarks")
+
+    def test_attempts_run_out_and_owner_decides(self):
+        self.start()
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            self.assertEqual(self.answer()["attempt"], attempt)
+            self.apply()
+            last = self.apply(**REWORK)
+        self.assertEqual((last["status"], last["stop_kind"], last["step_id"]), ("stopped", "attempts_exhausted", None))
+        self.assert_refused(lambda: self.store.next_prompt("proj-a"), "нет активной миссии", StateError)
+        self.store.new_mission("proj-a", "Другая цель", BASE, "mission-2")
+        self.assertEqual(self.stage(), "mission_proposal")
 
 
-class TestPauseResume(OrchestratorTestCase):
-    def test_pause_blocks_and_resume_restores_after_restart(self):
-        self.start_mission()
-        self.store.apply_result(executor())
+class TestClarification(StoreTestCase):
+    def test_reviewer_and_auditor_get_question_and_answer(self):
+        self.start([card(criteria=("Приветствие верное",))])
+        checked = self.answer()["sha"]
+        audited_step = self.answer()["step_id"]
+        self.apply()
+        self.apply(**QUESTION, remarks=["Проверить регистр букв"])
+        prompt = self.store.next_prompt("proj-a")
+        for text in ("Нужна ли точка в конце?", "Описание card-1", "Приветствие верное", "Проверить регистр букв",
+                     f"Проверяемый SHA: {checked}", f"Базовый SHA: {BASE}", "ТОЛЬКО ЧТЕНИЕ"):
+            self.assertIn(text, prompt)
+        self.assertEqual(self.apply(answer="Точка не нужна.")["stage"], "awaiting_auditor")
+        prompt = self.store.next_prompt("proj-a")
+        for text in ("Нужна ли точка в конце?", "Точка не нужна.", f"Проверяемый SHA: {checked}",
+                     f"результат шага: {audited_step}", "remark-1 (попытка 1): Проверить регистр букв"):
+            self.assertIn(text, prompt)
+        self.apply(**REWORK)  # исправление — только через явный rework
+        prompt = self.store.next_prompt("proj-a")
+        for text in ("Точка не нужна.", "Проверить регистр букв", "Нет теста на пустое имя", "Попытка: 2 из 3"):
+            self.assertIn(text, prompt)
+
+    def test_clarifications_and_attempts_are_counted_separately(self):
+        self.start([card("one"), card("two")])
+        self.apply()
+        for _ in range(MAX_CLARIFICATIONS):
+            self.assertEqual(self.apply(**QUESTION)["stage"], "awaiting_clarification")
+            self.assertEqual(self.answer()["attempt"], 1)
+            self.apply()
+        self.assertEqual(self.apply(**REWORK)["stage"], "awaiting_executor")
+        self.assertEqual(self.apply()["stage"], "awaiting_auditor")
+        progress = self.store.status("proj-a")["mission"]["current_card"]
+        self.assertEqual((progress["attempt"], progress["clarifications"]), ("2 из 3", "3 из 3"))
+        stopped = self.apply(**QUESTION)  # новая попытка не вернула разъяснения
+        self.assertEqual((stopped["status"], stopped["stop_kind"]), ("stopped", "clarifications_exhausted"))
+        self.assertEqual(self.store.history("proj-a")[0]["answer"]["clarification_question"],
+                         QUESTION["clarification_question"])
+
+    def test_next_card_has_its_own_clarifications(self):
+        self.start([card("one"), card("two")])
+        self.apply()
+        for _ in range(MAX_CLARIFICATIONS):
+            self.apply(**QUESTION)
+            self.apply()
+        self.apply()
+        self.apply()
+        self.assertEqual(self.apply(**QUESTION)["stage"], "awaiting_clarification")
+
+    def test_all_clarifications_of_the_card_are_kept(self):
+        self.start()
+        self.apply()
+        for number in (1, 2):
+            self.apply(verdict="clarification", clarification_question=f"Вопрос номер {number}?")
+            self.apply(answer=f"Ответ номер {number}.")
+        for_auditor = self.store.next_prompt("proj-a")
+        self.apply(**REWORK)
+        for prompt in (for_auditor, self.store.next_prompt("proj-a")):
+            for text in ("Вопрос номер 1?", "Ответ номер 1.", "Вопрос номер 2?", "Ответ номер 2."):
+                self.assertIn(text, prompt)
+
+    def test_question_and_answer_cannot_be_empty(self):
+        self.start()
+        self.apply()
+        self.assert_answer_refused(self.answer(verdict="clarification"), "clarification_question")
+        self.assert_answer_refused(self.answer(**REWORK, clarification_question="Вопрос?"), "clarification_question")
+        self.apply(**QUESTION)
+        self.assert_answer_refused(self.answer(answer="  "), "answer")
+
+
+class TestSecurityIssues(StoreTestCase):
+    def test_issue_blocks_pass_until_audit_confirms_closure(self):
+        for verdict in (REWORK, QUESTION):
+            project = verdict["verdict"]
+            with self.subTest(verdict=project):
+                self.start(project=project, mission=f"m-{project}")
+                found_on = self.answer(project)["sha"]
+                self.apply(project)
+                opened = self.apply(project, **verdict, critical_security_issues=[LEAK])
+                self.assertEqual(opened["opened_security_issues"], ["sec-1"])
+                self.assertIn(LEAK, self.store.next_prompt(project))
+                fixed = self.answer(project).get("sha", found_on)
+                self.apply(project)
+                self.assertIn(LEAK, self.store.next_prompt(project))
+                good = self.answer(project)
+                self.assert_answer_refused({**good, "resolved_security_issues": []},
+                                           "(sec-1). Аудитору нужно вернуть валидный rework или clarification",
+                                           ValidationError)
+                self.assert_answer_refused(
+                    {**good, "resolved_security_issues": [{"id": "sec-1", "basis": " "}]}, "basis", ValidationError)
+                self.assertEqual(self.issues(project), {"sec-1": "open"})
+                good["resolved_security_issues"] = [{"id": "sec-1", "basis": "grep по логам пуст"}]
+                closed = self.store.apply_result(good)
+                self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+                issue = self.store.status(project)["security_issues"][0]
+                self.assertEqual((issue["status"], issue["opened_sha"], issue["closed_sha"], issue["closed_basis"],
+                                  issue["closed_step_id"]),
+                                 ("closed", found_on, fixed, "grep по логам пуст", good["step_id"]))
+                final = self.store.next_prompt(project)
+                self.assertIn(LEAK, final)
+                self.assertIn("grep по логам пуст", final)
+                self.assertEqual(self.apply(project)["stage"], "completed")
+
+    def test_refused_pass_saves_nothing_and_says_what_to_return(self):
+        self.start()
+        self.apply()
+        self.assert_answer_refused(self.answer(critical_security_issues=[LEAK]), "rework или clarification",
+                                   ValidationError)
+        self.assertEqual(self.issues(), {})
+        self.apply(verdict="rework", critical_security_issues=[LEAK])  # отдельное замечание не требуется
+        self.assertEqual(self.issues(), {"sec-1": "open"})
+
+    def test_closure_is_recorded_only_with_pass_and_only_for_open_issues(self):
+        self.start()
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.apply()
+        closure = [{"id": "sec-1", "basis": "Проверено"}]
+        for verdict in (REWORK, QUESTION):
+            self.assert_answer_refused(self.answer(**verdict, resolved_security_issues=closure), "только вместе с pass")
+        for wrong in ([*closure, {"id": "sec-2", "basis": "x"}], closure * 2):
+            self.assert_answer_refused(self.answer(resolved_security_issues=wrong), "resolved_security_issues")
+        self.assertEqual(self.issues(), {"sec-1": "open"})
+
+    def test_open_issue_survives_stop_and_blocks_next_mission(self):
+        self.start()
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.store.stop_mission("proj-a", "Меняем план")
+        self.store.new_mission("proj-a", "Исправить утечку", BASE, "mission-2")
+        self.assertIn(LEAK, self.store.next_prompt("proj-a"))
+        self.apply()
+        self.assertIn(LEAK, self.store.next_prompt("proj-a"))
+        self.apply()
+        self.assert_answer_refused(self.answer(resolved_security_issues=[]), "sec-1", ValidationError)
+        self.apply()
+        self.assertEqual(self.issues(), {"sec-1": "closed"})
+
+    def test_issues_of_different_projects_are_independent(self):
+        self.start()
+        self.start(project="proj-b", mission="mission-b")
+        self.start(project="proj-c", mission="mission-c")
+        for project in ("proj-a", "proj-b"):
+            self.apply(project)
+            self.apply(project, **REWORK, critical_security_issues=[LEAK])
+        self.apply("proj-b")
+        self.apply("proj-b")
+        self.assertEqual((self.issues("proj-a"), self.issues("proj-b")), ({"sec-1": "open"}, {"sec-1": "closed"}))
+        self.apply("proj-c")
+        self.assertNotIn(LEAK, self.store.next_prompt("proj-c"))
+        self.assertEqual(self.apply("proj-c")["stage"], "awaiting_final_acceptance")
+
+    def test_issue_closed_on_first_card_stays_visible_until_the_end(self):
+        self.start([card("one"), card("two")])
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.apply()
+        self.assertEqual(self.apply()["closed_security_issues"], ["sec-1"])
+        self.assertEqual(self.issues(), {"sec-1": "closed"})
+        self.assertNotIn(LEAK, self.store.next_prompt("proj-a"))
+        self.apply()
+        self.assertIn(LEAK, self.store.next_prompt("proj-a"))  # аудитор следит, чтобы она не вернулась
+        self.apply()
+        self.assertIn(LEAK, self.store.next_prompt("proj-a"))
+
+    def test_issue_from_the_answer_that_stops_the_mission_is_saved(self):
+        for verdict, limit, kind in ((REWORK, MAX_ATTEMPTS - 1, "attempts_exhausted"),
+                                     (QUESTION, MAX_CLARIFICATIONS, "clarifications_exhausted")):
+            project = verdict["verdict"]
+            with self.subTest(verdict=project):
+                self.start(project=project, mission=f"m-{project}")
+                self.apply(project)
+                for _ in range(limit):
+                    self.apply(project, **verdict)
+                    self.apply(project)
+                stopped = self.apply(project, **verdict, critical_security_issues=[LEAK])
+                self.assertEqual((stopped["stop_kind"], stopped["opened_security_issues"]), (kind, ["sec-1"]))
+                self.assertEqual(self.issues(project), {"sec-1": "open"})
+
+    def test_accept_is_refused_while_any_issue_is_open(self):
+        self.start()
+        self.apply()
+        audit = self.answer()["step_id"]
+        self.apply()
+        # Обычным путём сюда с открытой проблемой не попасть: pass её не пропустит.
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO security_issues (project_id, number, mission_id, description, opened_step_id,"
+                         " opened_at) VALUES ('proj-a', 1, 'mission-a', ?, ?, '')", (LEAK, audit))
+        self.assertIn(LEAK, self.store.next_prompt("proj-a"))
+        self.assert_answer_refused(self.answer(), "accept невозможен", ValidationError)
+        self.assertEqual(self.apply(decision="reject", remarks=["Утечка"])["status"], "stopped")
+        self.assertEqual(self.issues(), {"sec-1": "open"})
+
+    def test_final_reject_saves_new_issue_for_next_mission(self):
+        self.start()
+        self.apply()
+        self.apply()
+        self.assert_answer_refused(self.answer(critical_security_issues=[LEAK]), "accept невозможен", ValidationError)
+        rejected = self.apply(decision="reject", critical_security_issues=[LEAK])
+        self.assertEqual((rejected["status"], rejected["stop_kind"]), ("stopped", "final_rejected"))
+        self.store.new_mission("proj-a", "Исправить утечку", BASE)
+        self.assertIn(LEAK, self.store.next_prompt("proj-a"))
+
+    def test_code_issue_on_card_without_code_warns_owner(self):
+        self.start([card(code_change=False)])
+        self.apply()
+        self.assertIn("stop", self.apply(**REWORK, critical_security_issues=[LEAK])["warning"])
+        self.assertIn("сообщи владельцу", self.store.next_prompt("proj-a"))
+
+
+class TestHistoryStopAndPause(StoreTestCase):
+    def test_every_accepted_answer_is_kept_in_full(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Исходный запрос", BASE, "mission-a")
+        sent = []
+        for changes in ({}, {"summary": "Подробный рассказ"}, {**REWORK, "critical_security_issues": [LEAK]}, {},
+                        QUESTION, {"answer": "Пояснение"}, {"remarks": ["Можно короче"]}, {}):
+            sent.append(self.answer(**changes))
+            self.store.apply_result(sent[-1])
+        events = self.store.history("proj-a")[::-1]
+        self.assertEqual([event["answer"] for event in events if event["answer"]], sent)
+        self.assertEqual([event["event_type"] for event in events], [
+            "project_created", "mission_started", "mission_proposal_applied", "executor_result_applied",
+            "auditor_rework", "executor_result_applied", "auditor_clarification", "clarification_answer_applied",
+            "auditor_pass", "final_acceptance_applied"])
+        self.assertEqual(events[1]["details"]["goal"], "Исходный запрос")
+        self.assertEqual(events[4]["details"]["opened_security_issues"], ["sec-1"])
+        self.assertEqual(events[8]["details"]["closed_security_issues"], ["sec-1"])
+        self.assertEqual(events[4]["stage_to"], "awaiting_executor")
+
+    def test_owner_stops_mission_and_starts_another(self):
+        self.start()
+        unused = self.answer()
+        for reason in ("", "   ", None):
+            self.assert_refused(lambda: self.store.stop_mission("proj-a", reason), "reason", ValidationError)
         self.store.pause("proj-a")
-        # Перезапуск программы: новый Store на той же БД.
-        reopened = Store(self.db_path)
-        self.assertTrue(reopened.status("proj-a")["active_mission"]["paused"])
-        self.assertEqual(reopened.status("proj-a")["active_mission"]["stage"], "awaiting_auditor")
-        self.assertEqual(reopened.status("proj-a")["active_mission"]["attempt"], 1)
-        with self.assertRaises(StateError):
-            reopened.next_prompt("proj-a")
-        with self.assertRaises(StateError):
-            reopened.apply_result(auditor(verdict="pass"))
-        reopened.resume("proj-a")
-        reopened.apply_result(auditor(verdict="pass"))
-        self.assertEqual(reopened.status("proj-a")["active_mission"]["stage"], "awaiting_final_acceptance")
+        before = self.store.history("proj-a")
+        stopped = self.store.stop_mission("proj-a", "Задача больше не нужна")
+        self.assertEqual((stopped["status"], stopped["stop_kind"], stopped["paused"]), ("stopped", "owner", False))
+        event, *rest = self.store.history("proj-a")
+        self.assertEqual(rest, before)
+        self.assertEqual((event["event_type"], event["details"]["reason"], event["details"]["cancelled_step_id"]),
+                         ("stopped_by_owner", "Задача больше не нужна", unused["step_id"]))
+        self.assert_answer_refused(unused, "отменён остановкой", StateError)
+        self.assert_refused(lambda: self.store.stop_mission("proj-a", "Ещё раз"), "нет активной миссии", StateError)
+        self.store.new_mission("proj-a", "Новая цель", BASE, "mission-2")
+        self.assertEqual(self.store.history("proj-a")[1:], [event, *before])
+        self.assert_answer_refused(unused, "отменён остановкой", StateError)
+        self.assertEqual(self.stage(), "mission_proposal")
+
+    def test_pause_keeps_the_step(self):
+        self.start()
+        self.apply()
+        self.apply(**QUESTION)
+        answer = self.answer()
+        paused = self.store.pause("proj-a")
+        self.assertEqual((paused["step_id"], paused["stage"]), (answer["step_id"], "awaiting_clarification"))
+        self.assert_answer_refused(answer, "приостановлен", StateError)
+        self.assert_refused(lambda: self.store.next_prompt("proj-a"), "приостановлен", StateError)
+        self.assert_refused(lambda: self.store.pause("proj-a"), "уже приостановлена", StateError)
+        resumed = Store(self.db).resume("proj-a")
+        self.assertEqual((resumed["step_id"], resumed["paused"]), (answer["step_id"], False))
+        self.assert_refused(lambda: self.store.resume("proj-a"), "не приостановлена", StateError)
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+
+    def test_final_reject_needs_remarks_and_stops(self):
+        self.start()
+        self.apply()
+        self.apply()
+        self.assert_answer_refused(self.answer(decision="reject"), "reject требует", ValidationError)
+        self.assert_answer_refused(self.answer(card_reviews=[]), "нет для: card-1", ValidationError)
+        review = {"card_id": "card-1", "result": "not_confirmed", "basis": "Нет теста"}
+        self.assert_answer_refused(self.answer(card_reviews=[review]), "нет для: card-1", ValidationError)
+        rejected = self.apply(decision="reject", card_reviews=[review], remarks=["Нет теста"])
+        self.assertEqual(rejected["status"], "stopped")
+
+    def test_only_one_active_mission_with_explicit_goal_and_base(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        for goal, base, text in (("", BASE, "goal"), ("Цель", "", "base-sha"), ("Цель", BASE[:-1], "base-sha")):
+            self.assert_refused(lambda: self.store.new_mission("proj-a", goal, base), text, ValidationError)
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        self.assert_refused(lambda: self.store.new_mission("proj-a", "Цель", BASE), "уже есть активная", StateError)
+
+    def test_projects_are_independent(self):
+        self.start()
+        second = self.store.create_project("Тот же репозиторий", f"{REPO}-proj-a.git/", "proj-b")
+        self.assertIn("proj-a", second["warning"])
+        self.assertIsNone(self.store.status("proj-b")["mission"])
+        self.assert_refused(lambda: self.store.next_prompt("proj-b"), "нет активной миссии", StateError)
+        self.assertEqual([event["event_type"] for event in self.store.history("proj-b")], ["project_created"])
+        self.assertEqual(self.stage(), "awaiting_executor")
 
 
-class TestAtomicityAndConcurrency(OrchestratorTestCase):
-    def test_atomicity_event_failure_rolls_back_transition(self):
-        self.start_mission()
-        original = Store._insert_event
+class TestCardsWithoutCode(StoreTestCase):
+    def test_auditor_gets_the_whole_text(self):
+        self.start([card(code_change=False)])
+        self.apply(result_text="Первая строка\n\n  Третья строка")
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("(строк: 3, символов: 30):\n| Первая строка\n|\n|   Третья строка\n", prompt)
+        self.assertNotIn("sha", self.answer())
+        self.assert_answer_refused(self.answer(sha=BASE), "sha", ValidationError)
+        self.assertEqual(self.apply()["stage"], "awaiting_final_acceptance")
+        self.assertIn("|   Третья строка", self.store.next_prompt("proj-a"))
 
-        def boom(self_, *args, **kwargs):
-            raise RuntimeError("сбой записи события")
+    def test_rework_returns_the_last_rejected_text_to_the_executor(self):
+        self.start([card(code_change=False)])
+        self.apply(result_text="Верный абзац\nПервая ошибка")
+        self.apply(**REWORK)
+        self.assertIn("(попытка 1) — исправь его и верни целиком:\n| Верный абзац\n| Первая ошибка\n",
+                      self.store.next_prompt("proj-a"))
+        self.apply(result_text="Верный абзац\nВторая ошибка")
+        self.assertNotIn("текст не изменился", self.store.next_prompt("proj-a"))
+        self.apply(**REWORK)
+        self.assertIn("(попытка 2) — исправь", self.store.next_prompt("proj-a"))
+        self.assertNotIn("Первая ошибка", self.store.next_prompt("proj-a"))
+        self.apply(result_text="Верный абзац\nВторая ошибка")
+        self.assertIn("текст не изменился", self.store.next_prompt("proj-a"))
 
-        Store._insert_event = boom  # type: ignore[method-assign]
-        try:
-            with self.assertRaises(RuntimeError):
-                self.store.apply_result(executor())
-        finally:
-            Store._insert_event = original  # type: ignore[method-assign]
-        # Переход не сохранился и событие не записано.
-        self.assert_state("proj-a", "awaiting_executor", 1)
-        self.assertEqual([e["event_type"] for e in self.store.history("proj-a")],
-                         ["mission_proposal_applied", "mission_started", "project_created"])
+    def test_code_fields_are_refused(self):
+        self.start([card(code_change=False)])
+        for changes, text in (({"sha": BASE}, "sha"), ({"branch": "work"}, "branch"), ({"pushed": False}, "pushed"),
+                              ({"files_changed": ["widget.py"]}, "files_changed"),
+                              ({"result_text": " "}, "result_text")):
+            with self.subTest(text=text):
+                self.assert_answer_refused(self.answer(**changes), text, ValidationError)
 
-    def test_concurrent_writer_conflict_is_safe_refusal(self):
-        self.make_project()
-        # Держим эксклюзивную писательскую блокировку отдельным соединением.
-        holder = sqlite3.connect(str(self.db_path), isolation_level=None)
-        try:
-            holder.execute("BEGIN IMMEDIATE")
-            locked_store = Store(self.db_path, busy_timeout_ms=100)
-            with self.assertRaises(ConcurrencyError):
-                locked_store.apply_result(proposal())
-            with self.assertRaises(ConcurrencyError):
-                locked_store.create_project("Другой", REPO_B, "proj-x")
-        finally:
-            holder.execute("ROLLBACK")
-            holder.close()
-        # Состояние не изменилось: проекта proj-x нет, миссии нет.
-        self.assertEqual([p["id"] for p in self.store.list_projects()], ["proj-a"])
-        self.assertIsNone(self.store.status("proj-a")["active_mission"])
-
-
-class TestPrompts(OrchestratorTestCase):
-    def test_prompts_roles_repo_and_auditor_readonly_without_executor_summary(self):
-        self.start_mission()
-        executor_prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Executor", executor_prompt)
-        self.assertIn(REPO_A, executor_prompt)
-        self.store.apply_result(executor(summary="UNIQUE_EXECUTOR_DEFENCE_SENTINEL"))
-        auditor_prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Auditor", auditor_prompt)
-        self.assertIn("ТОЛЬКО ЧТЕНИЕ", auditor_prompt)
-        self.assertIn(REPO_A, auditor_prompt)
-        self.assertIn(SHA_A, auditor_prompt)
-        self.assertIn("Критерий проверяемый", auditor_prompt)
-        self.assertNotIn("UNIQUE_EXECUTOR_DEFENCE_SENTINEL", auditor_prompt)
-        self.assertIn("critical_security_issues", auditor_prompt)
-
-    def test_default_db_path_outside_repo(self):
-        path = default_db_path()
-        self.assertTrue(path.is_absolute())
-        self.assertNotIn(str(Path.cwd()), str(path))
-
-
-class TestCLI(unittest.TestCase):
-    def run_cli(self, db, *args, input_text=None):
-        return subprocess.run(
-            [sys.executable, "-m", "arena_orchestrator", "--db", str(db), *args],
-            input=input_text, text=True, capture_output=True, timeout=30,
-        )
-
-    def test_cli_full_walkthrough_via_stdin_and_files(self):
-        root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "cli.db"
-            r = self.run_cli(db, "project-create", "--name", "Пример", "--repo", REPO_A,
-                             "--id", "proj-example")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(json.loads(r.stdout)["id"], "proj-example")
-            self.assertEqual(self.run_cli(db, "project-select", "proj-example").returncode, 0)
-            r = self.run_cli(db, "new-mission", "--id", "mission-example")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            r = self.run_cli(db, "prompt")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("Reviewer", r.stdout)
-
-            def apply_file(name):
-                return self.run_cli(db, "apply", "--file", str(root / "examples" / name))
-
-            self.assertEqual(apply_file("mission_proposal.json").returncode, 0)
-            self.assertEqual(apply_file("executor_result.json").returncode, 0)
-            auditor_prompt = self.run_cli(db, "prompt")
-            self.assertIn("ТОЛЬКО ЧТЕНИЕ", auditor_prompt.stdout)
-            self.assertEqual(apply_file("auditor_result.json").returncode, 0)
-            r = self.run_cli(db, "apply", input_text=(root / "examples" / "final_acceptance.json").read_text())
-            self.assertEqual(r.returncode, 0, r.stderr)
-            status = json.loads(self.run_cli(db, "status").stdout)
-            self.assertEqual(status["latest_mission"]["stage"], "completed")
-            self.assertIsNone(status["active_mission"])
-
-    def test_cli_rejects_bad_json_without_state_change(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "cli.db"
-            self.run_cli(db, "project-create", "--name", "Пример", "--repo", REPO_A, "--id", "proj-example")
-            r = self.run_cli(db, "apply", input_text="{не json")
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIsNone(json.loads(self.run_cli(db, "status", "--project", "proj-example").stdout)["active_mission"])
+    def test_code_card_needs_commit_branch_and_files(self):
+        self.start()
+        for changes, text in (({"sha": None}, "sha"), ({"branch": "a b"}, "branch"), ({"branch": "$(id)"}, "branch"),
+                              ({"pushed": "да"}, "pushed"), ({"files_changed": []}, "files_changed"),
+                              ({"result_text": "текст"}, "result_text")):
+            with self.subTest(text=text):
+                self.assert_answer_refused(self.answer(**changes), text, ValidationError)
+        self.assertIn("не отправил ветку", self.apply(pushed=False)["warning"])
+        self.assertIn("отправлена: НЕТ", self.store.next_prompt("proj-a"))
 
 
 if __name__ == "__main__":

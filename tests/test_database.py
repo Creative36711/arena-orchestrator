@@ -10,9 +10,10 @@ from contextlib import closing
 from unittest import mock
 
 from arena_orchestrator import database
-from arena_orchestrator.errors import ConcurrencyError, DatabaseFileError, StateError, UnconfirmedWriteError
+from arena_orchestrator.errors import (ConcurrencyError, DatabaseFileError, StateError, UnconfirmedWriteError,
+                                       ValidationError)
 from arena_orchestrator.store import Store
-from support import BASE, LEGACY_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill
+from support import BASE, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill
 
 try:
     import resource
@@ -32,6 +33,9 @@ EVERY_OPERATION = {
     "stop": lambda store: store.stop_mission("proj-a", "Причина"),
     "status": lambda store: store.status("proj-a"),
     "history": lambda store: store.history("proj-a"),
+    "history --step": lambda store: store.step_history("proj-a", "step-1"),
+    "history --issue": lambda store: store.issue_history("proj-a", "sec-1"),
+    "issue-type": lambda store: store.set_issue_type("proj-a", "sec-1", "code", "Причина"),
     "migrate": lambda store: database.migrate(store.path),
 }
 
@@ -122,12 +126,14 @@ class TestOwnership(TempDirTestCase):
         self.assertTrue(database.initialize(self.db))
 
 
-class TestMigration(TempDirTestCase):
+class AnyMigration:
+    """Обновление базы любой прежней версии: ``SQL`` — её дамп, ``STATE`` — как её узнаёт программа."""
+
     def setUp(self):
         super().setUp()
         with closing(sqlite3.connect(self.db)) as conn:
-            conn.executescript(LEGACY_SQL)
-            conn.execute("PRAGMA journal_mode = WAL")  # как у настоящей базы 0.1.0
+            conn.executescript(self.SQL)
+            conn.execute(f"PRAGMA journal_mode = {self.JOURNAL}")
         self.original = dump(self.db)
 
     def rows(self, path, table):
@@ -135,13 +141,153 @@ class TestMigration(TempDirTestCase):
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
 
-    def test_legacy_database_is_used_only_after_migrate(self):
+    def test_old_database_is_used_only_after_migrate(self):
         before = files_in(self.dir)
         operations = {name: action for name, action in EVERY_OPERATION.items() if name != "migrate"}
         for name, operation in {**operations, "init": lambda store: database.initialize(store.path)}.items():
             with self.subTest(operation=name), self.assertRaisesRegex(DatabaseFileError, "migrate"):
                 operation(Store(self.db))
         self.assertEqual(files_in(self.dir), before)
+
+    def test_migration_killed_while_writing_is_not_reported_as_done(self):
+        mark, journal = database._mark, self.dir / "journal"
+
+        def mark_and_keep_journal(conn):
+            mark(conn)
+            shutil.copy(f"{self.db}-journal", journal)
+
+        with mock.patch.object(database, "_mark", mark_and_keep_journal):
+            database.migrate(self.db)
+        # Так файлы выглядят, если процесс убит во время COMMIT: страницы уже новые, но журнал
+        # отката ещё на месте. Метку журнала и число страниц SQLite вписывает тоже при COMMIT.
+        written, undo = self.db.read_bytes(), bytearray(journal.read_bytes())
+        undo[:12] = bytes.fromhex("d9d505f920a163d7") + b"\xff" * 4
+        for operation in (database.migrate, database.initialize):
+            with self.subTest(operation=operation.__name__):
+                self.db.write_bytes(written)
+                self.db.with_name("orch.db-journal").write_bytes(undo)
+                self.assertEqual(database.inspect(self.db), database.CURRENT)
+                with self.assertRaisesRegex(DatabaseFileError, "Повторите команду"):
+                    operation(self.db)
+                self.assertEqual(database.inspect(self.db), self.STATE)
+                self.assertEqual(dump(self.db), self.original)
+        self.assertTrue(database.migrate(self.db)["migrated"])
+
+    def test_interrupted_migration_leaves_data_as_it_was(self):
+        with mock.patch.object(database, "_mark", side_effect=sqlite3.OperationalError("сбой")), \
+                self.assertRaisesRegex(DatabaseFileError, "сбой"):
+            database.migrate(self.db)
+        self.assertEqual(dump(self.db), self.original)
+        self.assertEqual(database.inspect(self.db), self.STATE)
+        self.assertTrue(database.migrate(self.db)["migrated"])
+
+    def test_database_in_use_is_not_migrated(self):
+        self.addCleanup(setattr, database, "BUSY_TIMEOUT_MS", database.BUSY_TIMEOUT_MS)
+        database.BUSY_TIMEOUT_MS = 50
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as other:
+            other.execute("BEGIN")
+            other.execute("SELECT * FROM projects").fetchall()
+            with self.assertRaises(ConcurrencyError):
+                database.migrate(self.db)
+        self.assertEqual(dump(self.db), self.original)
+
+
+class TestMigrationFrom021(AnyMigration, TempDirTestCase):
+    """База настоящей версии 0.2.1, проблемы в ней без типа.
+
+    open — проблема в коде открыта, миссия ждёт проверки текста; formal — такую же закрыла проверка текста,
+    миссия ждёт приёмки; mixed — sec-1 из текста закрыта на тексте, sec-2 и sec-3 закрыты на коммите.
+    """
+
+    SQL, STATE, JOURNAL = PREVIOUS_SQL, database.PREVIOUS, "DELETE"
+
+    def migrated(self):
+        self.report = database.migrate(self.db)
+        return Store(self.db)
+
+    def issues(self, store):
+        return {(project, issue["id"]): issue["status"] for project in ("formal", "mixed", "open")
+                for issue in store.status(project)["security_issues"]}
+
+    def refuse(self, store, answer, text):
+        before = dump(self.db)
+        with self.assertRaises(ValidationError) as caught:
+            store.apply_result(answer)
+        self.assertIn(text, str(caught.exception))
+        self.assertEqual(dump(self.db), before)
+
+    def close_on_code(self, store, project):
+        """Новая миссия с кодом: только она закрывает проблему, и миссию можно принять."""
+        store.new_mission(project, "Исправить утечку", BASE)
+        store.apply_result(fill(store.next_prompt(project)))
+        fixed = fill(store.next_prompt(project))
+        store.apply_result(fixed)
+        self.assertEqual(store.apply_result(fill(store.next_prompt(project)))["closed_security_issues"], ["sec-1"])
+        self.assertEqual(store.status(project)["security_issues"][0]["closed_sha"], fixed["sha"])
+        self.assertEqual(store.apply_result(fill(store.next_prompt(project)))["status"], "completed")
+
+    def test_every_row_is_kept_and_types_are_not_guessed(self):
+        tables = ("projects", "settings", "missions", "steps", "answers", "events", "security_issues")
+        old = {table: self.rows(self.db, table) for table in tables}
+        store = self.migrated()
+        self.assertEqual((self.report["migrated"], self.report["stopped_missions"]), (True, []))
+        self.assertEqual(dump(self.report["backup"]), self.original)
+        self.assertEqual(sorted(files_in(self.dir)), sorted([self.db.name, os.path.basename(self.report["backup"])]))
+        old["security_issues"] = [{**row, "concerns": "unclear", "concerns_reason": None}
+                                  for row in old["security_issues"]]
+        self.assertEqual({table: self.rows(self.db, table) for table in tables}, old)
+        # Открыты и те, что 0.2.1 закрыла проверкой текста: кода она не видела. migrate называет ровно их.
+        self.assertEqual(self.issues(store), {
+            ("formal", "sec-1"): "open", ("mixed", "sec-1"): "open", ("mixed", "sec-2"): "closed",
+            ("mixed", "sec-3"): "closed", ("open", "sec-1"): "open"})
+        self.assertEqual(
+            {(issue["project_id"], issue["issue"]): issue["status_before"] for issue in self.report["unclear_issues"]},
+            {("formal", "sec-1"): "closed", ("mixed", "sec-1"): "closed", ("open", "sec-1"): "open"})
+        self.assertIn("issue-type", self.report["warning"])
+        self.assertEqual(database.migrate(self.db), {"migrated": False, "database": str(self.db)})
+
+    def test_mission_goes_on_but_a_text_does_not_close_the_old_issue(self):
+        step_id = next(row["id"] for row in self.rows(self.db, "steps")
+                       if (row["project_id"], row["status"]) == ("open", "open"))
+        store = self.migrated()
+        answer = fill(store.next_prompt("open"))
+        self.assertEqual(answer["step_id"], step_id)
+        # Так ответил бы агент на промпт 0.2.1: формально закрыл проблему или вернул новую одной строкой.
+        self.refuse(store, {**answer, "resolved_security_issues": [{"id": "sec-1", "basis": "В тексте токена нет"}]},
+                    "sec-1 — карточка этого не проверяет")
+        self.refuse(store, {**answer, "verdict": "rework", "critical_security_issues": ["Токен"]},
+                    "промпт прежней версии программы")
+        self.assertIn("sec-1", store.apply_result(answer)["warning"])
+        self.refuse(store, fill(store.next_prompt("open")), "(sec-1)")
+        store.stop_mission("open", "Нужна карточка с кодом")
+        self.close_on_code(store, "open")
+
+    def test_formal_closing_no_longer_lets_the_mission_through(self):
+        store = self.migrated()
+        prompt = store.next_prompt("formal")
+        self.assertIn("|   Прежнее закрытие не засчитано: проверяли только текст", prompt)
+        self.refuse(store, fill(prompt), "(sec-1)")
+        store.apply_result(fill(prompt, decision="reject", remarks=["Код не проверяли"]))
+        self.close_on_code(store, "formal")
+        found, formal, closed = (step for step in store.issue_history("formal", "sec-1")["steps"]
+                                 if step["stage"] == "awaiting_auditor")
+        self.assertEqual(found["events"][0]["answer"]["critical_security_issues"], ["Токен в app.py"])
+        self.assertIsNone(formal["events"][0]["details"]["sha"])  # прежнее закрытие осталось в истории
+        self.assertIsNotNone(closed["events"][0]["details"]["sha"])
+
+    def test_owner_decision_restores_the_closing_of_an_issue_in_a_text(self):
+        store = self.migrated()
+        restored = store.set_issue_type("mixed", "sec-1", "text", "Токен был только в отчёте")
+        self.assertEqual((restored["status"], restored["note"]), ("closed", None))
+        self.assertEqual(self.issues(store)[("mixed", "sec-1")], "closed")
+        self.assertEqual(self.issues(store)[("formal", "sec-1")], "open")  # чужой проект решение не затронуло
+        reopened = store.set_issue_type("mixed", "sec-2", "text", "Пароль был только в отчёте")
+        self.assertEqual(reopened["status"], "open")  # её закрыли, глядя только на код
+        self.assertIn("проверяли только код, а проблема в тексте", reopened["note"])
+
+
+class TestMigration(AnyMigration, TempDirTestCase):
+    SQL, STATE, JOURNAL = LEGACY_SQL, database.LEGACY, "WAL"  # WAL — как у настоящей базы 0.1.0
 
     def test_migration_keeps_every_row_and_a_backup(self):
         old = {table: self.rows(self.db, table) for table in
@@ -211,30 +357,6 @@ class TestMigration(TempDirTestCase):
             conn.execute("SELECT * FROM projects").fetchall()
         self.assertTrue(database.migrate(crashed)["migrated"])
 
-    def test_migration_killed_while_writing_is_not_reported_as_done(self):
-        mark, journal = database._mark, self.dir / "journal"
-
-        def mark_and_keep_journal(conn):
-            mark(conn)
-            shutil.copy(f"{self.db}-journal", journal)
-
-        with mock.patch.object(database, "_mark", mark_and_keep_journal):
-            database.migrate(self.db)
-        # Так файлы выглядят, если процесс убит во время COMMIT: страницы уже новые, но журнал
-        # отката ещё на месте. Метку журнала и число страниц SQLite вписывает тоже при COMMIT.
-        written, undo = self.db.read_bytes(), bytearray(journal.read_bytes())
-        undo[:12] = bytes.fromhex("d9d505f920a163d7") + b"\xff" * 4
-        for operation in (database.migrate, database.initialize):
-            with self.subTest(operation=operation.__name__):
-                self.db.write_bytes(written)
-                self.db.with_name("orch.db-journal").write_bytes(undo)
-                self.assertEqual(database.inspect(self.db), database.CURRENT)
-                with self.assertRaisesRegex(DatabaseFileError, "Повторите команду"):
-                    operation(self.db)
-                self.assertEqual(database.inspect(self.db), database.LEGACY)
-                self.assertEqual(dump(self.db), self.original)
-        self.assertTrue(database.migrate(self.db)["migrated"])
-
     def test_failed_migration_leaves_data_as_it_was(self):
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("CREATE TRIGGER failure BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'сбой'); END")
@@ -243,15 +365,6 @@ class TestMigration(TempDirTestCase):
             database.migrate(self.db)
         self.assertEqual(dump(self.db), original)
         self.assertEqual(database.inspect(self.db), database.LEGACY)
-
-    def test_database_in_use_is_not_migrated(self):
-        self.addCleanup(setattr, database, "BUSY_TIMEOUT_MS", database.BUSY_TIMEOUT_MS)
-        database.BUSY_TIMEOUT_MS = 50
-        with closing(sqlite3.connect(self.db)) as other:
-            other.execute("SELECT * FROM projects").fetchone()
-            with self.assertRaises(ConcurrencyError):
-                database.migrate(self.db)
-        self.assertEqual(dump(self.db), self.original)
 
     def test_mission_added_by_old_version_can_be_stopped(self):
         database.migrate(self.db)

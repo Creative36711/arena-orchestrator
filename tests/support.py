@@ -22,11 +22,16 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://example.invalid/fictional-widget"
 BASE = "b0" * 20
 LEGACY_SQL = (ROOT / "tests" / "legacy_0_1_0.sql").read_text(encoding="utf-8")  # база версии 0.1.0
+PREVIOUS_SQL = (ROOT / "tests" / "legacy_0_2_1.sql").read_text(encoding="utf-8")  # база версии 0.2.1
 
 
 def card(card_id="card-1", code_change=True, criteria=("greet() возвращает «Привет»",)):
     return {"id": card_id, "title": f"Карточка {card_id}", "description": f"Описание {card_id}",
             "criteria": list(criteria), "code_change": code_change}
+
+
+def new_issue(description, concerns="code"):
+    return {"description": description, "concerns": concerns}
 
 
 def template_of(prompt):
@@ -53,8 +58,10 @@ def _fill_auditor(answer, prompt, verdict):
     def confirmed(items):
         return [{**item, "basis": "Проверено запуском"} for item in items] if verdict == "pass" else []
     checked = {"sha": re.search(r"Проверяемый SHA: (\w+)", prompt).group(1)} if "sha" in answer else {}
+    compared = {"unavailable_commits": []} if "unavailable_commits" in answer else {}
     return {
         **checked,
+        **compared,
         "verdict": verdict,
         "criteria_results": [{**item, "result": "met", "basis": "Тесты прошли"}
                              for item in answer["criteria_results"]],

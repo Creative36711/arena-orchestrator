@@ -5,17 +5,15 @@ from __future__ import annotations
 import json
 import unittest
 
+from arena_orchestrator.answers import KINDS
 from arena_orchestrator.errors import ValidationError
-from support import BASE, ROOT, StoreTestCase, card, template_of
+from support import BASE, ROOT, StoreTestCase, card, new_issue, template_of
 
-STAGES = {
-    "mission_proposal": {},
-    "executor_result": {},
-    "auditor_result": {"verdict": "clarification", "clarification_question": "Вопрос?", "remarks": ["Замечание"],
-                       "critical_security_issues": ["Утечка"]},
-    "clarification_answer": {},
-    "final_acceptance": {},
-}
+AUDITS = (
+    {"verdict": "clarification", "clarification_question": "Вопрос?"},
+    {"verdict": "rework", "remarks": ["Замечание"], "critical_security_issues": [new_issue("Утечка")]},
+    {},
+)
 
 
 def shape(value):
@@ -30,12 +28,12 @@ class TestTemplates(StoreTestCase):
         """Пройти все стадии, отдавая промпт каждой до ответа на него."""
         self.store.create_project("Проект", "https://example.invalid/r", "proj-a")
         self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a")
+        audits = iter(AUDITS)
         while self.store.status("proj-a")["mission"]["status"] == "active":
             prompt = self.store.next_prompt("proj-a")
             kind = template_of(prompt)["type"]
             yield kind, prompt
-            self.apply(**(STAGES[kind] if self.store.status("proj-a")["mission"].get("current_card", {}).get(
-                "clarifications") == "0 из 3" else {}))
+            self.apply(**(next(audits) if kind == "auditor_result" else {}))
 
     def test_unfilled_template_is_refused_at_every_stage(self):
         seen = set()
@@ -43,7 +41,7 @@ class TestTemplates(StoreTestCase):
             seen.add(kind)
             with self.subTest(kind=kind):
                 self.assert_answer_refused(template_of(prompt), "незаполненные заглушки", ValidationError)
-        self.assertEqual(seen, set(STAGES))
+        self.assertEqual(seen, set(KINDS))
 
     def test_one_forgotten_placeholder_is_enough_to_refuse(self):
         for kind, prompt in self.walk():
@@ -56,7 +54,7 @@ class TestTemplates(StoreTestCase):
     def test_examples_have_the_real_format_and_are_refused(self):
         templates = {}
         for kind, prompt in self.walk():
-            templates[kind] = shape(template_of(prompt))  # для аудитора — последний, с пунктами перепроверки
+            templates[kind] = shape(template_of(prompt))  # для аудитора — последний, со всеми полями
         for kind, expected in templates.items():
             with self.subTest(kind=kind):
                 example = json.loads((ROOT / "examples" / f"{kind}.json").read_text(encoding="utf-8"))
@@ -87,14 +85,15 @@ class TestContent(StoreTestCase):
         sha = self.answer()["sha"]
         self.apply()
         prompt = self.store.next_prompt("proj-a")
-        for command in (f"git checkout --detach {sha}", f"git merge-base --is-ancestor {BASE} {sha}",
+        for command in (f"git fetch origin {sha}", "Если отказал, получи ветку:\n   git fetch origin work.",
+                        f"git checkout --detach {sha}", f"git merge-base --is-ancestor {BASE} {sha}",
                         f"git diff {BASE} {sha}"):
             self.assertIn(command, prompt)
 
     def test_final_review_sees_the_whole_mission(self):
         self.start([card("one", criteria=("Приветствие верное",)), card("two", code_change=False)])
         self.apply()
-        self.apply(verdict="rework", remarks=["Нет теста"], critical_security_issues=["Токен в логе"])
+        self.apply(verdict="rework", remarks=["Нет теста"], critical_security_issues=[new_issue("Токен в логе")])
         self.apply()
         self.apply(verdict="clarification", clarification_question="Нужна ли точка?")
         self.apply(answer="Точка не нужна.")

@@ -20,13 +20,16 @@ from urllib.parse import quote
 from .errors import ConcurrencyError, DatabaseFileError, UnconfirmedWriteError
 
 APPLICATION_ID = 0x41524F52  # «AROR»
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 5000
 
 MISSING = "missing"
 EMPTY = "empty"
 LEGACY = "legacy"    # база версии 0.1.0: без метки, распознаётся по точному набору таблиц
+PREVIOUS = "previous"  # база версий 0.2.0 и 0.2.1: схема 2
 CURRENT = "current"
+
+_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2"}
 
 _LEGACY_COLUMNS = {
     "projects": {"id", "name", "repo_url", "created_at"},
@@ -145,6 +148,14 @@ _NEW_TABLES = (
     """,
 )
 
+# Всё, что добавила версия 3: чего касается критичная проблема. Прежние версии этого не
+# записывали, поэтому их проблемы получают «неясно» — тип не угадывается.
+_ISSUE_COLUMNS = (
+    "ALTER TABLE security_issues ADD COLUMN concerns TEXT NOT NULL DEFAULT 'unclear'"
+    " CHECK (concerns IN ('code', 'text', 'unclear'))",
+    "ALTER TABLE security_issues ADD COLUMN concerns_reason TEXT",  # если тип указал владелец
+)
+
 
 def default_db_path() -> Path:
     """Путь по умолчанию — вне репозитория программы.
@@ -199,12 +210,14 @@ def inspect(path: Path) -> str:
 def _identify(conn: sqlite3.Connection, path: Path) -> str:
     application_id, version = _marks(conn)
     if application_id == APPLICATION_ID:
-        if version != SCHEMA_VERSION:
-            raise DatabaseFileError(
-                f"{path}: база создана другой версией программы (схема {version}, поддерживается "
-                f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
-            )
-        return CURRENT
+        if version == SCHEMA_VERSION:
+            return CURRENT
+        if version == 2:
+            return PREVIOUS
+        raise DatabaseFileError(
+            f"{path}: база создана другой версией программы (схема {version}, поддерживается "
+            f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
+        )
     if application_id == 0 and version == 0 and _has_legacy_schema(conn):
         return LEGACY
     message = f"{path}: в этом файле SQLite нет базы этой программы. Файл не изменён; проверьте --db."
@@ -236,10 +249,10 @@ def require_current(path: Path) -> None:
             f"База {path} {'не найдена' if state == MISSING else 'пуста'}. "
             "Проверьте --db или создайте новую базу командой init."
         )
-    if state == LEGACY:
+    if state in _OLD_VERSIONS:
         raise DatabaseFileError(
-            f"{path}: база версии 0.1.0. Файл не изменён. Обновите её командой migrate: программа "
-            "сначала сохранит резервную копию, история останется."
+            f"{path}: база версии {_OLD_VERSIONS[state]}. Файл не изменён. Обновите её командой migrate: "
+            "программа сначала сохранит резервную копию, история останется."
         )
 
 
@@ -258,7 +271,7 @@ def initialize(path: Path) -> bool:
         # Пока ждали блокировку, базу по этому пути мог создать другой процесс.
         created = not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
         if created:
-            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES):
+            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS):
                 conn.execute(statement)
             _mark(conn)
     if not created:
@@ -267,8 +280,8 @@ def initialize(path: Path) -> bool:
 
 
 def migrate(path: Path) -> dict[str, Any]:
-    """Обновить базу версии 0.1.0, сначала сохранив её копию рядом."""
-    if inspect(path) != LEGACY:
+    """Обновить базу прежней версии, сначала сохранив её копию рядом."""
+    if inspect(path) not in _OLD_VERSIONS:
         _confirm_current(path)
         return {"migrated": False, "database": str(path)}
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -278,16 +291,16 @@ def migrate(path: Path) -> dict[str, Any]:
         # сменить, только когда базу никто не использует, — заодно это и проверка.
         conn.execute("PRAGMA journal_mode = DELETE")
         with _transaction(conn, "IMMEDIATE"):
-            if _identify(conn, path) != LEGACY:  # базу только что обновил другой процесс
+            state = _identify(conn, path)
+            if state == CURRENT:  # базу только что обновил другой процесс
                 return {"migrated": False, "database": str(path)}
             _back_up(path, backup)
-            for statement in _NEW_MISSION_COLUMNS:
-                conn.execute(statement)
-            stopped = _stop_legacy_missions(conn)
-            for statement in _NEW_TABLES:
+            stopped = _upgrade_from_0_1_0(conn) if state == LEGACY else []
+            for statement in _ISSUE_COLUMNS:
                 conn.execute(statement)
             _mark(conn)
-    return {"migrated": True, "database": str(path), "backup": str(backup), "stopped_missions": stopped}
+            unclear = _unclear_issues(conn)
+    return {"migrated": True, "database": str(path), "backup": str(backup), "stopped_missions": stopped, **unclear}
 
 
 def _confirm_current(path: Path) -> None:
@@ -314,6 +327,34 @@ def _back_up(source: Path, target: Path) -> None:
         original.backup(copy)
         if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise DatabaseFileError(f"Резервная копия {target} не прошла проверку. База не изменена.")
+
+
+def _upgrade_from_0_1_0(conn: sqlite3.Connection) -> list[str]:
+    for statement in _NEW_MISSION_COLUMNS:
+        conn.execute(statement)
+    stopped = _stop_legacy_missions(conn)
+    for statement in _NEW_TABLES:
+        conn.execute(statement)
+    return stopped
+
+
+def _unclear_issues(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Проблемы без типа, которые теперь открыты: и не закрытые, и закрытые проверкой текста."""
+    issues = [
+        {"project_id": row["project_id"], "issue": f"sec-{row['number']}", "status_before": row["status"]}
+        for row in conn.execute("SELECT project_id, number, status FROM security_issues"
+                                " WHERE status = 'open' OR closed_sha IS NULL ORDER BY project_id, number")
+    ]
+    if not issues:
+        return {}
+    return {
+        "unclear_issues": issues,
+        "warning": "Прежняя версия не записывала, чего касаются критичные проблемы, и позволяла закрыть проблему "
+                   "в коде проверкой текста. Поэтому проблемы из этого списка считаются открытыми, даже если были "
+                   "закрыты: код тогда не проверяли. Закроет их только аудит карточки с кодом. Если проблема точно "
+                   "была лишь в тексте, укажите это командой issue-type: закрытие, которое проверяло текст, снова "
+                   "станет действительным. Сами записи не изменены.",
+    }
 
 
 def _stop_legacy_missions(conn: sqlite3.Connection) -> list[str]:

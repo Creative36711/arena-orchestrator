@@ -35,6 +35,20 @@ KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
 _CARD_ENVELOPE = _ENVELOPE | {"card_id", "attempt"}
 _IF_NOT_PASS = "при pass — чем подтверждено; при rework и clarification замени весь список на []"
+_IF_OLD_PROMPT = ("Если ответ дан на промпт прежней версии программы, получите промпт этого шага заново: "
+                  "step_id не изменится")
+
+# Чего касается критичная проблема. Это называет тот, кто её нашёл: сообщить о дефекте кода может и
+# проверка текста, и итоговая приёмка, поэтому по источнику ответа тип не определить.
+CODE, TEXT, UNCLEAR = CONCERNS = ("code", "text", "unclear")
+
+
+def audit_checks(code_change: bool, concerns: str) -> bool:
+    """Проверяет ли аудит карточки то, чего касается проблема. Только такой аудит её закрывает.
+
+    Неясная проблема может оказаться в коде, поэтому проверки текста для неё мало.
+    """
+    return code_change == (concerns != TEXT)
 
 
 def fingerprint(payload: dict[str, Any]) -> str:
@@ -82,12 +96,16 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
 
 
 def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids: list[str],
-                     open_issue_ids: list[str]) -> dict[str, Any]:
+                     issue_ids: list[str], *, concerns: tuple[str, ...], compare: bool) -> dict[str, Any]:
     sha = {"sha": placeholder("SHA, который ты проверил: git rev-parse HEAD")} if card["code_change"] else {}
+    unavailable = {"unavailable_commits": [
+        placeholder("отклонённый SHA, который не удалось получить; если сравнил все — пустой список []")
+    ]} if compare else {}
     return {
         "type": "auditor_result",
         **envelope,
         **sha,
+        **unavailable,
         "verdict": placeholder("pass, rework или clarification"),
         "criteria_results": [
             {
@@ -100,13 +118,18 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
         "remarks": [placeholder("замечание; если замечаний нет — пустой список []")],
         "resolved_remarks": [{"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in remark_ids],
         "clarification_question": placeholder("вопрос Reviewer при clarification, иначе null"),
-        "critical_security_issues": [
-            placeholder("новая критичная проблема; если их нет — пустой список []")
-        ],
+        "critical_security_issues": _new_issues_template(concerns),
         "resolved_security_issues": [
-            {"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in open_issue_ids
+            {"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in issue_ids
         ],
     }
+
+
+def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
+    return [{
+        "description": placeholder("новая критичная проблема и её место; если новых нет — замени весь список на []"),
+        "concerns": placeholder(f"чего она касается: {', '.join(concerns[:-1])} или {concerns[-1]}"),
+    }]
 
 
 def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -117,7 +140,7 @@ def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def final_template(envelope: dict[str, Any], card_ids: list[str]) -> dict[str, Any]:
+def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tuple[str, ...]) -> dict[str, Any]:
     return {
         "type": "final_acceptance",
         **envelope,
@@ -131,9 +154,7 @@ def final_template(envelope: dict[str, Any], card_ids: list[str]) -> dict[str, A
             for card_id in card_ids
         ],
         "remarks": [placeholder("замечание; если замечаний нет — пустой список []")],
-        "critical_security_issues": [
-            placeholder("новая критичная проблема; если их нет — пустой список []")
-        ],
+        "critical_security_issues": _new_issues_template(concerns),
     }
 
 
@@ -203,11 +224,11 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
 
 
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
-                        audited_sha: str | None, remark_ids: list[str],
-                        open_issue_ids: list[str]) -> dict[str, Any]:
+                        audited_sha: str | None, remark_ids: list[str], open_issues: list[dict[str, Any]],
+                        concerns: tuple[str, ...], rejected_shas: list[str]) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                             "critical_security_issues", "resolved_security_issues"},
-                 {"sha", "clarification_question"}, "auditor_result")
+                 {"sha", "clarification_question", "unavailable_commits"}, "auditor_result")
     _check_card(payload, card, attempt)
     if card["code_change"]:
         sha = require_sha(payload.get("sha"), "sha")
@@ -215,11 +236,12 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             raise ValidationError(f"sha: аудитор проверил {sha}, а на проверку передан {audited_sha}")
     else:
         _require_absent(payload, ("sha",), "карточка не меняет код, поле должно отсутствовать или быть null")
+    unavailable = _read_unavailable(payload, rejected_shas)
 
     verdict = require_choice(payload["verdict"], "verdict", ("pass", "rework", "clarification"))
     criteria = _read_criteria(payload["criteria_results"], len(card["criteria"]))
     remarks = require_texts(payload["remarks"], "remarks", allow_empty=True)
-    critical = require_texts(payload["critical_security_issues"], "critical_security_issues", allow_empty=True)
+    critical = _read_new_issues(payload["critical_security_issues"], concerns)
     resolved_remarks = _read_confirmations(payload["resolved_remarks"], "resolved_remarks")
     resolved_issues = _read_confirmations(payload["resolved_security_issues"], "resolved_security_issues")
     question = payload.get("clarification_question")
@@ -229,7 +251,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
         raise ValidationError("clarification_question: вопрос допустим только при verdict=clarification")
 
     if verdict == "pass":
-        _reject_pass_with_critical(critical, [item for item in open_issue_ids if item not in resolved_issues])
+        issue_ids = _check_issues_of_pass(card, critical, resolved_issues, open_issues)
         failed = [str(number) for number in range(1, len(card["criteria"]) + 1)
                   if criteria.get(number) != "met"]
         if failed:
@@ -237,15 +259,20 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
                 f"criteria_results: pass требует результата met по каждому критерию; нет для: {', '.join(failed)}"
             )
         _require_exactly(resolved_remarks, remark_ids, "resolved_remarks")
-        _require_exactly(resolved_issues, open_issue_ids, "resolved_security_issues")
+        _require_exactly(resolved_issues, issue_ids, "resolved_security_issues")
     elif resolved_remarks or resolved_issues:
         raise ValidationError(
             "resolved_remarks и resolved_security_issues: закрытие фиксируется только вместе с pass; "
             f"при {verdict} оба списка должны быть пустыми"
         )
-    elif verdict == "rework" and not remarks and not critical:
-        raise ValidationError("rework требует хотя бы одно конкретное замечание в remarks")
-    return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues}
+    elif verdict == "rework" and not remarks and not _about_result(card, critical):
+        raise ValidationError(
+            "rework требует хотя бы одно конкретное замечание в remarks или критичную проблему в самом результате. "
+            "Проблема вне его верному результату не мешает: её можно вернуть вместе с pass, она останется открытой"
+            if critical else "rework требует хотя бы одно конкретное замечание в remarks"
+        )
+    return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues,
+            "unavailable_commits": unavailable}
 
 
 def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> None:
@@ -254,8 +281,8 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
     require_text(payload["answer"], "answer")
 
 
-def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str],
-                          open_issue_ids: list[str]) -> dict[str, Any]:
+def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
+                          concerns: tuple[str, ...]) -> dict[str, Any]:
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"},
                  set(), "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
@@ -269,7 +296,7 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str],
         reviews[card_id] = require_choice(item["result"], f"{where}.result", ("confirmed", "not_confirmed"))
         require_text(item["basis"], f"{where}.basis")
     remarks = require_texts(payload["remarks"], "remarks", allow_empty=True)
-    critical = require_texts(payload["critical_security_issues"], "critical_security_issues", allow_empty=True)
+    critical = _read_new_issues(payload["critical_security_issues"], concerns)
 
     if decision == "accept":
         if critical or open_issue_ids:
@@ -322,19 +349,79 @@ def _read_confirmations(value: Any, field: str) -> dict[str, str]:
     return confirmations
 
 
-def _reject_pass_with_critical(critical: list[str], unconfirmed: list[str]) -> None:
-    if critical:
+def _read_new_issues(value: Any, concerns: tuple[str, ...]) -> list[dict[str, str]]:
+    field = "critical_security_issues"
+    if isinstance(value, list) and any(isinstance(item, str) for item in value):
         raise ValidationError(
-            "pass несовместим с критичными проблемами безопасности из этого же ответа. Попросите аудитора "
-            "вернуть валидный rework или clarification с тем же списком critical_security_issues: "
-            "только тогда проблемы будут зафиксированы"
+            f"{field}: у каждой проблемы нужны два поля: description и concerns — чего она касается "
+            f"({', '.join(concerns)}). {_IF_OLD_PROMPT}"
         )
+    issues = []
+    for index, item in enumerate(require_objects(value, field, {"description", "concerns"})):
+        where = f"{field}[{index}]"
+        if item["concerns"] == TEXT and TEXT not in concerns:
+            raise ValidationError(
+                f"{where}.concerns: «{TEXT}» — это проблема в тексте из ответа исполнителя, а здесь такого текста "
+                f"нет. Проблема в файле репозитория, в том числе в документации, — «{CODE}»; если место не "
+                f"установлено — «{UNCLEAR}»"
+            )
+        issues.append({"description": require_text(item["description"], f"{where}.description"),
+                       "concerns": require_choice(item["concerns"], f"{where}.concerns", concerns)})
+    return issues
+
+
+def _read_unavailable(payload: dict[str, Any], rejected_shas: list[str]) -> list[str]:
+    """Отклонённые коммиты, с которыми аудитор не смог сравнить результат. Молчать об этом нельзя."""
+    field = "unavailable_commits"
+    if not rejected_shas:
+        _require_absent(payload, (field,), "сравнивать не с чем, поле должно отсутствовать или быть null")
+        return []
+    if payload.get(field) is None:
+        raise ValidationError(
+            f"{field}: обязательное поле, потому что в миссии есть отклонённые коммиты. Перечислите те, которые не "
+            f"удалось получить, а если результат сравнён со всеми — верните []. {_IF_OLD_PROMPT}"
+        )
+    shas = [require_sha(item, f"{field}[{index}]")
+            for index, item in enumerate(require_texts(payload[field], field, allow_empty=True))]
+    _require_unique(shas, f"{field}: SHA")
+    unknown = [sha for sha in shas if sha not in rejected_shas]
+    if unknown:
+        raise ValidationError(f"{field}: в этой миссии не отклоняли {', '.join(unknown)}")
+    return shas
+
+
+def _about_result(card: dict[str, Any], critical: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Новые проблемы, которые есть или могут быть в самом проверяемом результате."""
+    return [issue for issue in critical
+            if issue["concerns"] == UNCLEAR or audit_checks(card["code_change"], issue["concerns"])]
+
+
+def _check_issues_of_pass(card: dict[str, Any], critical: list[dict[str, str]], resolved: dict[str, str],
+                          open_issues: list[dict[str, Any]]) -> list[str]:
+    """Проверить, что pass не обходит критичные проблемы. Возвращает id тех, что он обязан закрыть."""
+    if _about_result(card, critical):
+        raise ValidationError(
+            "pass несовместим с критичной проблемой безопасности, которая есть или может быть в проверяемом "
+            "результате. Попросите аудитора вернуть валидный rework или clarification с тем же списком "
+            "critical_security_issues: только тогда проблемы будут зафиксированы"
+        )
+    required = [issue["id"] for issue in open_issues if audit_checks(card["code_change"], issue["concerns"])]
+    others = [issue["id"] for issue in open_issues if issue["id"] not in required and issue["id"] in resolved]
+    if others:
+        raise ValidationError(
+            f"resolved_security_issues: {', '.join(others)} — карточка этого не проверяет. "
+            + ("Проблему в коде и неясную закрывает только аудит карточки с кодом, на точном SHA. "
+               if not card["code_change"] else "Проблему в тексте закрывает только аудит карточки с текстом. ")
+            + "Уберите её из списка: она останется открытой и этому pass не мешает"
+        )
+    unconfirmed = [item for item in required if item not in resolved]
     if unconfirmed:
         raise ValidationError(
             f"pass невозможен: не подтверждено закрытие критичных проблем{_listing(unconfirmed)}. Аудитору "
             "нужно вернуть валидный rework или clarification либо подтвердить закрытие каждой "
             "в resolved_security_issues с основанием"
         )
+    return required
 
 
 def _require_exactly(given: dict[str, str], expected: list[str], field: str) -> None:

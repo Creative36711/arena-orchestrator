@@ -20,10 +20,10 @@ from arena_orchestrator.cli import main
 from arena_orchestrator.database import initialize
 from arena_orchestrator.errors import UnconfirmedWriteError
 from arena_orchestrator.store import Store
-from support import (BASE, LEGACY_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill, finish,
-                     run_cli, start_cli)
+from support import (BASE, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill,
+                     finish, new_issue, run_cli, start_cli)
 
-UNRESOLVED = {"verdict": "rework", "remarks": ["Нет теста"], "critical_security_issues": ["Токен в логе"]}
+UNRESOLVED = {"verdict": "rework", "remarks": ["Нет теста"], "critical_security_issues": [new_issue("Токен в логе")]}
 QUESTION = {"verdict": "clarification", "clarification_question": "Нужна ли точка?"}
 
 # Программа, которую убили, когда она успела записать половину файла.
@@ -177,14 +177,14 @@ class TestCompetingProcesses(StoreTestCase):
                          ["awaiting_auditor", "awaiting_auditor", "awaiting_executor", "mission_proposal"])
 
     def test_competing_migrate_upgrades_once(self):
-        for journal in ("DELETE", "WAL"):
+        for sql, journal in ((LEGACY_SQL, "DELETE"), (LEGACY_SQL, "WAL"), (PREVIOUS_SQL, "TRUNCATE")):
             with self.subTest(journal=journal):
                 path = self.dir / f"{journal}.db"
                 with closing(sqlite3.connect(path)) as conn:
-                    conn.executescript(LEGACY_SQL)
+                    conn.executescript(sql)
                     conn.execute(f"PRAGMA journal_mode = {journal}")
                 original = dump(path)
-                if journal == "DELETE":  # все процессы дошли до блокировки, и только потом один её получил
+                if journal != "WAL":  # все процессы дошли до блокировки, и только потом один её получил
                     results = self.race(*[("migrate",)] * 3, db=path)
                     self.assertEqual([result.returncode for result in results], [0] * 3,
                                      [result.stderr for result in results])
@@ -200,8 +200,11 @@ class TestCompetingProcesses(StoreTestCase):
                 self.assertEqual(sum(report["migrated"] for report in reports), 1)
                 backups = list(self.dir.glob(f"{journal}.db.backup-*"))
                 self.assertEqual([dump(backup) for backup in backups], [original])
-                events = [event["event_type"] for event in Store(path).history("legacy-active")]
-                self.assertEqual(events.count("stopped_by_migration"), 1)
+                if sql is LEGACY_SQL:
+                    events = [event["event_type"] for event in Store(path).history("legacy-active")]
+                    self.assertEqual(events.count("stopped_by_migration"), 1)
+                else:
+                    self.assertEqual(Store(path).status("mixed")["security_issues"][-1]["concerns"], "unclear")
 
     def test_init_race_keeps_one_database(self):
         path = self.dir / "new.db"
@@ -315,41 +318,6 @@ class TestInputAndOutput(CliTestCase):
         self.refused("prompt", "--project", "proj-a", "--out", saved, text="не будет перезаписан")
         self.assertEqual(saved.read_text(encoding="utf-8"), "Заметки владельца")
 
-    def test_killed_while_saving_leaves_no_half_of_the_prompt(self):
-        self.prepare()
-        saved = self.dir / "промпт.txt"
-        killed = subprocess.run([sys.executable, "-c", KILLED_WHILE_WRITING, "--db", str(self.db),
-                                 "prompt", "--project", "proj-a", "--out", str(saved)], cwd=ROOT, timeout=60)
-        self.assertEqual(killed.returncode, 9)
-        self.assertFalse(saved.exists())
-        self.assertEqual(len(list(self.dir.glob("prompt-*.partial"))), 1)  # черновик не спутать с промптом
-        self.ok("prompt", "--project", "proj-a", "--out", saved)
-        self.assertEqual(saved.read_text(encoding="utf-8-sig") + "\n", self.ok("prompt", "--project", "proj-a"))
-
-    def test_saved_prompt_never_replaces_a_file(self):
-        self.prepare()
-        prompt, saved = self.ok("prompt", "--project", "proj-a"), self.dir / "промпт.txt"
-
-        def save():
-            command = ["--db", str(self.db), "prompt", "--project", "proj-a", "--out", str(saved)]
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
-                return main(command), err.getvalue()
-
-        before = files_in(self.dir)
-        with mock.patch("os.fsync", side_effect=OSError(errno.ENOSPC, "диск полон")):
-            self.assertEqual(save(), (2, f"Отказ: Не удалось сохранить промпт в {saved}: диск полон.\n"))
-        self.assertEqual(files_in(self.dir), before)
-        # Так отвечает файловая система без жёстких ссылок. В Windows программа обходится без них.
-        with mock.patch("os.link", side_effect=PermissionError(errno.EPERM, "нет жёстких ссылок")):
-            self.assertEqual(save(), (0, ""))
-            self.assertEqual(saved.read_text(encoding="utf-8-sig") + "\n", prompt)
-            saved.write_text("Заметки владельца", encoding="utf-8")
-            before = files_in(self.dir)
-            code, message = save()
-        self.assertEqual(code, 2)
-        self.assertIn("не будет перезаписан", message)
-        self.assertEqual(files_in(self.dir), before)
-
     def test_repeat_after_lost_output_is_safe(self):
         answer, project = self.dir / "ответ.json", ("--project", "proj-a")
         (self.dir / "read-only").touch()
@@ -398,6 +366,132 @@ class TestInputAndOutput(CliTestCase):
         initialize(self.db)
         with Store(self.db)._write():
             self.refused("project-create", "--name", "Проект", "--repo", REPO, code=3, text="занята")
+
+
+class TestSaving(CliTestCase):
+    """``--out``: файл появляется сразу целиком или не появляется, а чужие данные остаются целы."""
+
+    PUBLISH = "os.rename" if os.name == "nt" else "os.link"  # чем система даёт черновику имя
+
+    def setUp(self):
+        super().setUp()
+        self.prepare()
+        self.prompt, self.saved = self.ok("prompt", "--project", "proj-a"), self.dir / "промпт.txt"
+        self.before = files_in(self.dir)
+
+    def drafts(self):
+        return list(self.dir.glob("prompt-*.partial"))
+
+    def save(self):
+        """Та же команда внутри теста: в отдельный процесс сбой не подставить."""
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            code = main(["--db", str(self.db), "prompt", "--project", "proj-a", "--out", str(self.saved)])
+        return code, err.getvalue()
+
+    def assert_saved(self):
+        self.assertEqual(self.save(), (0, ""))
+        self.assertEqual(self.saved.read_text(encoding="utf-8-sig") + "\n", self.prompt)
+        self.assertEqual(self.drafts(), [])
+
+    def test_killed_while_saving_leaves_no_half_of_the_prompt(self):
+        killed = subprocess.run([sys.executable, "-c", KILLED_WHILE_WRITING, "--db", str(self.db),
+                                 "prompt", "--project", "proj-a", "--out", str(self.saved)], cwd=ROOT, timeout=60)
+        self.assertEqual(killed.returncode, 9)
+        self.assertFalse(self.saved.exists())
+        self.assertEqual(len(self.drafts()), 1)  # черновик не спутать с промптом
+        self.ok("prompt", "--project", "proj-a", "--out", self.saved)
+        self.assertEqual(self.saved.read_text(encoding="utf-8-sig") + "\n", self.prompt)
+
+    def test_failure_leaves_nothing_and_the_command_can_be_repeated(self):
+        for broken, error in (("os.fsync", OSError(errno.ENOSPC, "диск полон")),
+                              (self.PUBLISH, OSError(errno.EIO, "сбой диска"))):
+            with self.subTest(broken=broken):
+                with mock.patch(broken, side_effect=error):
+                    self.assertEqual(self.save(), (2, f"Отказ: Не удалось сохранить {self.saved}: {error.strerror}.\n"))
+                self.assertEqual(files_in(self.dir), self.before)
+        self.assert_saved()
+
+    def test_file_system_without_hard_links(self):
+        for number in (errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP):  # так об этом сообщают разные системы
+            with self.subTest(errno=number), mock.patch("os.link", side_effect=OSError(number, "нет ссылок")):
+                if os.name == "nt":  # программа обходится без них
+                    self.assert_saved()
+                    self.saved.unlink()
+                    continue
+                code, message = self.save()
+                self.assertEqual(code, 2)
+                self.assertIn("нет жёстких ссылок", message)
+                self.assertIn("без --out", message)
+                self.assertEqual(files_in(self.dir), self.before)
+
+    def test_file_that_appears_at_the_last_moment_survives(self):
+        publish = getattr(os, self.PUBLISH.removeprefix("os."))
+
+        def foreign_first(draft, name):
+            Path(name).write_text("Чужие данные", encoding="utf-8")
+            publish(draft, name)  # настоящая операция: отказать должна сама система
+
+        with mock.patch(self.PUBLISH, foreign_first):
+            code, message = self.save()
+        self.assertEqual(code, 2)
+        self.assertIn("не будет перезаписан", message)
+        self.assertEqual(self.saved.read_text(encoding="utf-8"), "Чужие данные")
+        self.assertEqual(self.drafts(), [])
+
+    def test_draft_changed_by_someone_else_is_not_deleted(self):
+        def foreign_write(draft, name):
+            with open(draft, "ab") as file:
+                file.write("Чужие данные".encode())
+            raise OSError(errno.EIO, "сбой диска")
+
+        with mock.patch(self.PUBLISH, foreign_write):
+            self.assertEqual(self.save()[0], 2)
+        self.assertFalse(self.saved.exists())
+        draft, = self.drafts()
+        self.assertTrue(draft.read_bytes().endswith("Чужие данные".encode()))
+
+    def test_competing_processes_save_one_whole_file(self):
+        running = [start_cli(self.db, "prompt", "--project", "proj-a", "--out", self.saved) for _ in range(6)]
+        results = [finish(process) for process in running]
+        self.assertEqual(sorted(result.returncode for result in results), [0, *[2] * 5],
+                         [result.stderr for result in results])
+        self.assertEqual(sum("не будет перезаписан" in result.stderr for result in results), 5)
+        self.assertEqual(self.saved.read_text(encoding="utf-8-sig") + "\n", self.prompt)
+        self.assertEqual(self.drafts(), [])
+
+
+class TestIssueCommands(CliTestCase):
+    def test_owner_reads_the_issue_and_sets_its_type(self):
+        self.prepare()
+        text_card = {"id": "card-1", "title": "Отчёт", "description": "Описать", "criteria": ["Полный"],
+                     "code_change": False}
+        self.ok("apply", "--file", self.answer_file("план", cards=[text_card]))
+        result = self.answer_file("отчёт", summary="ОПРАВДАНИЕ")
+        self.ok("apply", "--file", result)
+        found = {"verdict": "rework", "critical_security_issues": [new_issue("Чей-то токен, źródło: ёж", "unclear")]}
+        self.ok("apply", "--file", self.answer_file("проверка", **found))
+        about = ("--project", "proj-a", "--issue", "sec-1")
+
+        saved = self.dir / "история.json"
+        self.assertEqual(self.ok_json("history", *about, "--for-auditor", "--out", saved), {"saved": str(saved)})
+        record = json.loads(saved.read_text(encoding="utf-8-sig"))
+        self.assertEqual(record, self.ok_json("history", *about, "--for-auditor"))
+        self.assertEqual(record["issue"]["description"], "Чей-то токен, źródło: ёж")
+        self.assertNotIn("ОПРАВДАНИЕ", saved.read_text(encoding="utf-8-sig"))
+        self.refused("history", *about, "--out", saved, text="не будет перезаписан")
+        step_id = record["steps"][0]["step_id"]
+        step = self.ok_json("history", "--project", "proj-a", "--step", step_id)
+        self.assertEqual(step["events"][0]["answer"], json.loads(result.read_text(encoding="utf-8")))
+        for one in ((), ("--step", step_id)):
+            self.assertIn("ОПРАВДАНИЕ", self.ok("history", "--project", "proj-a", *one))
+            self.assertNotIn("ОПРАВДАНИЕ", self.ok("history", "--project", "proj-a", *one, "--for-auditor"))
+        self.refused("history", "--project", "proj-a", "--step", step_id, "--limit", "5", text="--limit")
+
+        self.refused("issue-type", "--issue", "sec-1", "--concerns", "text", "--reason", "Причина", text="--project")
+        self.refused("issue-type", *about, "--concerns", "unclear", "--reason", "Причина", text="--concerns")
+        changed = self.ok_json("issue-type", *about, "--concerns", "text", "--reason", "Токен из примера")
+        self.assertEqual((changed["concerns"], changed["concerns_reason"]), ("text", "Токен из примера"))
+        self.assertIn("указал владелец: Токен из примера", self.ok("prompt", "--project", "proj-a"))
 
 
 class TestDocumentation(unittest.TestCase):

@@ -8,3 +8,4 @@ __pycache__/
 /prompt-*.txt
 /prompt-*.partial
 /answer-*.json
+/history-*.json

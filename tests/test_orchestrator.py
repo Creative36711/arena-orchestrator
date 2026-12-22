@@ -9,7 +9,7 @@ from contextlib import closing
 from arena_orchestrator.errors import StateError, ValidationError
 from arena_orchestrator.process import MAX_ATTEMPTS, MAX_CLARIFICATIONS
 from arena_orchestrator.store import Store
-from support import BASE, REPO, StoreTestCase, card, dump
+from support import BASE, REPO, StoreTestCase, card, dump, new_issue
 
 QUESTION = {"verdict": "clarification", "clarification_question": "Нужна ли точка в конце?"}
 REWORK = {"verdict": "rework", "remarks": ["Нет теста на пустое имя"]}
@@ -321,7 +321,7 @@ class TestSecurityIssues(StoreTestCase):
                 self.start(project=project, mission=f"m-{project}")
                 found_on = self.answer(project)["sha"]
                 self.apply(project)
-                opened = self.apply(project, **verdict, critical_security_issues=[LEAK])
+                opened = self.apply(project, **verdict, critical_security_issues=[new_issue(LEAK)])
                 self.assertEqual(opened["opened_security_issues"], ["sec-1"])
                 self.assertIn(LEAK, self.store.next_prompt(project))
                 fixed = self.answer(project).get("sha", found_on)
@@ -349,16 +349,16 @@ class TestSecurityIssues(StoreTestCase):
     def test_refused_pass_saves_nothing_and_says_what_to_return(self):
         self.start()
         self.apply()
-        self.assert_answer_refused(self.answer(critical_security_issues=[LEAK]), "rework или clarification",
+        self.assert_answer_refused(self.answer(critical_security_issues=[new_issue(LEAK)]), "rework или clarification",
                                    ValidationError)
         self.assertEqual(self.issues(), {})
-        self.apply(verdict="rework", critical_security_issues=[LEAK])  # отдельное замечание не требуется
+        self.apply(verdict="rework", critical_security_issues=[new_issue(LEAK)])  # отдельное замечание не требуется
         self.assertEqual(self.issues(), {"sec-1": "open"})
 
     def test_closure_is_recorded_only_with_pass_and_only_for_open_issues(self):
         self.start()
         self.apply()
-        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.apply(**REWORK, critical_security_issues=[new_issue(LEAK)])
         self.apply()
         closure = [{"id": "sec-1", "basis": "Проверено"}]
         for verdict in (REWORK, QUESTION):
@@ -370,7 +370,7 @@ class TestSecurityIssues(StoreTestCase):
     def test_open_issue_survives_stop_and_blocks_next_mission(self):
         self.start()
         self.apply()
-        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.apply(**REWORK, critical_security_issues=[new_issue(LEAK)])
         self.store.stop_mission("proj-a", "Меняем план")
         self.store.new_mission("proj-a", "Исправить утечку", BASE, "mission-2")
         self.assertIn(LEAK, self.store.next_prompt("proj-a"))
@@ -387,7 +387,7 @@ class TestSecurityIssues(StoreTestCase):
         self.start(project="proj-c", mission="mission-c")
         for project in ("proj-a", "proj-b"):
             self.apply(project)
-            self.apply(project, **REWORK, critical_security_issues=[LEAK])
+            self.apply(project, **REWORK, critical_security_issues=[new_issue(LEAK)])
         self.apply("proj-b")
         self.apply("proj-b")
         self.assertEqual((self.issues("proj-a"), self.issues("proj-b")), ({"sec-1": "open"}, {"sec-1": "closed"}))
@@ -398,7 +398,7 @@ class TestSecurityIssues(StoreTestCase):
     def test_issue_closed_on_first_card_stays_visible_until_the_end(self):
         self.start([card("one"), card("two")])
         self.apply()
-        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.apply(**REWORK, critical_security_issues=[new_issue(LEAK)])
         self.apply()
         self.assertEqual(self.apply()["closed_security_issues"], ["sec-1"])
         self.assertEqual(self.issues(), {"sec-1": "closed"})
@@ -411,7 +411,7 @@ class TestSecurityIssues(StoreTestCase):
     def test_issue_closed_in_an_earlier_mission_is_still_checked(self):
         self.start()
         self.apply()
-        self.apply(**REWORK, critical_security_issues=[LEAK])
+        self.apply(**REWORK, critical_security_issues=[new_issue(LEAK)])
         result = self.answer()
         self.store.apply_result(result)
         audit = self.answer()
@@ -430,7 +430,7 @@ class TestSecurityIssues(StoreTestCase):
             self.assertIn(role, prompt)
             for text in (LEAK, f"Закрыта (миссия mission-a, проверка на шаге {audit['step_id']}: карточка card-1, "
                                f"попытка 2 — SHA {result['sha']} из шага {result['step_id']}), основание: "
-                               "grep по логам пуст", "команда history", 'но без поля "summary"'):
+                               "grep по логам пуст", "history --issue <id> --for-auditor"):
                 self.assertIn(text, prompt)
             self.assertTrue(self.apply()["applied"])  # закрытая проблема не мешает ни pass, ни accept
         self.assertEqual(self.stage(), "completed")
@@ -440,44 +440,49 @@ class TestSecurityIssues(StoreTestCase):
         self.start([card("one", code_change=False), card("two")])
         first = self.answer(result_text="Токен abc")
         self.store.apply_result(first)
-        found = self.answer(**REWORK, critical_security_issues=[LEAK])
+        found = self.answer(**REWORK, critical_security_issues=[new_issue(LEAK, "text")])
         self.store.apply_result(found)
+        repository = f"; состояние репозитория для сверки — {BASE}"
         opened = (f"миссия mission-a, проверка на шаге {found['step_id']}: карточка one, попытка 1 — текст из шага "
-                  f"{first['step_id']}")
-        self.assertIn(f"| sec-1 ({opened}): {LEAK}\n", self.store.next_prompt("proj-a"))  # исполнителю
+                  f"{first['step_id']}{repository}")
+        self.assertIn(f"| sec-1 (касается текста; {opened}): {LEAK}\n", self.store.next_prompt("proj-a"))  # исполнителю
         fixed = self.answer(result_text="Без токена")
         self.store.apply_result(fixed)
-        self.assertIn(f"| sec-1 ({opened}): {LEAK}\n", self.store.next_prompt("proj-a"))  # следующему аудитору
+        self.assertIn(f"| sec-1 (касается текста; {opened}): {LEAK}\n", self.store.next_prompt("proj-a"))  # аудитору
         closed = self.answer()
         self.store.apply_result(closed)
         issue = self.store.status("proj-a")["security_issues"][0]
-        self.assertEqual((issue["opened_sha"], issue["opened_context"], issue["closed_sha"], issue["closed_context"]),
-                         (None, opened, None, f"миссия mission-a, проверка на шаге {closed['step_id']}: карточка one, "
-                                              f"попытка 2 — текст из шага {fixed['step_id']}"))
+        # Базовый SHA — отдельным полем: это не SHA текста, у текста его нет.
+        self.assertEqual((issue["opened_sha"], issue["opened_repo_sha"], issue["opened_context"]), (None, BASE, opened))
+        self.assertEqual((issue["closed_sha"], issue["closed_repo_sha"], issue["closed_context"]),
+                         (None, BASE, f"миссия mission-a, проверка на шаге {closed['step_id']}: карточка one, "
+                                      f"попытка 2 — текст из шага {fixed['step_id']}{repository}"))
 
         commit = self.answer()
         self.store.apply_result(commit)
         self.apply()
-        final = self.answer(decision="reject", critical_security_issues=["Пароль в отчёте"])
+        final = self.answer(decision="reject", critical_security_issues=[new_issue("Пароль в отчёте", "text")])
         self.store.apply_result(final)  # приёмка смотрела и коммит, и текст: одного SHA мало
         issue = self.store.status("proj-a")["security_issues"][0]
         context = (f"миссия mission-a, итоговая приёмка на шаге {final['step_id']}: "
                    f"карточка one, попытка 2 — текст из шага {fixed['step_id']}; "
-                   f"карточка two, попытка 1 — SHA {commit['sha']} из шага {commit['step_id']}")
-        self.assertEqual((issue["id"], issue["opened_sha"], issue["opened_context"], issue["closed_context"]),
-                         ("sec-2", None, context, None))
+                   f"карточка two, попытка 1 — SHA {commit['sha']} из шага {commit['step_id']}; "
+                   f"состояние репозитория для сверки — {commit['sha']}")
+        self.assertEqual((issue["id"], issue["opened_sha"], issue["opened_repo_sha"], issue["opened_context"],
+                          issue["closed_context"]), ("sec-2", None, commit["sha"], context, None))
         self.assertEqual(self.stored_shas(), [(None, None), (None, None)])
         self.store.new_mission("proj-a", "Исправить", BASE)
-        self.assertIn(f"| sec-2 ({context}): Пароль в отчёте\n", self.store.next_prompt("proj-a"))
+        self.assertIn(f"| sec-2 (касается текста; {context}): Пароль в отчёте\n", self.store.next_prompt("proj-a"))
 
     def test_issue_found_by_final_review_of_code_keeps_the_final_commit(self):
         self.start([card("one"), card("two")])
         for _ in range(4):
             self.apply()
         final_sha = self.store.status("proj-a")["mission"]["result_sha"]
-        self.apply(decision="reject", critical_security_issues=[LEAK])
+        self.apply(decision="reject", critical_security_issues=[new_issue(LEAK)])
         issue = self.store.status("proj-a")["security_issues"][0]
-        self.assertEqual(issue["opened_sha"], final_sha)
+        self.assertEqual((issue["opened_sha"], issue["opened_repo_sha"]), (final_sha, final_sha))
+        self.assertNotIn("состояние репозитория", issue["opened_context"])  # проверяли сам коммит
         self.assertIn(f"карточка two, попытка 1 — SHA {final_sha}", issue["opened_context"])
 
     def test_issue_from_the_answer_that_stops_the_mission_is_saved(self):
@@ -490,19 +495,14 @@ class TestSecurityIssues(StoreTestCase):
                 for _ in range(limit):
                     self.apply(project, **verdict)
                     self.apply(project)
-                stopped = self.apply(project, **verdict, critical_security_issues=[LEAK])
+                stopped = self.apply(project, **verdict, critical_security_issues=[new_issue(LEAK)])
                 self.assertEqual((stopped["stop_kind"], stopped["opened_security_issues"]), (kind, ["sec-1"]))
                 self.assertEqual(self.issues(project), {"sec-1": "open"})
 
     def test_accept_is_refused_while_any_issue_is_open(self):
-        self.start()
+        self.start([card(code_change=False)])
         self.apply()
-        audit = self.answer()["step_id"]
-        self.apply()
-        # Обычным путём сюда с открытой проблемой не попасть: pass её не пропустит.
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("INSERT INTO security_issues (project_id, number, mission_id, description, opened_step_id,"
-                         " opened_at) VALUES ('proj-a', 1, 'mission-a', ?, ?, '')", (LEAK, audit))
+        self.apply(critical_security_issues=[new_issue(LEAK)])
         self.assertIn(LEAK, self.store.next_prompt("proj-a"))
         self.assert_answer_refused(self.answer(), "accept невозможен", ValidationError)
         self.assertEqual(self.apply(decision="reject", remarks=["Утечка"])["status"], "stopped")
@@ -512,25 +512,20 @@ class TestSecurityIssues(StoreTestCase):
         self.start()
         self.apply()
         self.apply()
-        self.assert_answer_refused(self.answer(critical_security_issues=[LEAK]), "accept невозможен", ValidationError)
-        rejected = self.apply(decision="reject", critical_security_issues=[LEAK])
+        self.assert_answer_refused(self.answer(critical_security_issues=[new_issue(LEAK)]), "accept невозможен",
+                                   ValidationError)
+        rejected = self.apply(decision="reject", critical_security_issues=[new_issue(LEAK)])
         self.assertEqual((rejected["status"], rejected["stop_kind"]), ("stopped", "final_rejected"))
         self.store.new_mission("proj-a", "Исправить утечку", BASE)
         self.assertIn(LEAK, self.store.next_prompt("proj-a"))
-
-    def test_code_issue_on_card_without_code_warns_owner(self):
-        self.start([card(code_change=False)])
-        self.apply()
-        self.assertIn("stop", self.apply(**REWORK, critical_security_issues=[LEAK])["warning"])
-        self.assertIn("сообщи владельцу", self.store.next_prompt("proj-a"))
-
 
 class TestHistoryStopAndPause(StoreTestCase):
     def test_every_accepted_answer_is_kept_in_full(self):
         self.store.create_project("Проект", REPO, "proj-a")
         self.store.new_mission("proj-a", "Исходный запрос", BASE, "mission-a")
         sent = []
-        for changes in ({}, {"summary": "Подробный рассказ"}, {**REWORK, "critical_security_issues": [LEAK]}, {},
+        for changes in ({}, {"summary": "Подробный рассказ"},
+                        {**REWORK, "critical_security_issues": [new_issue(LEAK)]}, {},
                         QUESTION, {"answer": "Пояснение"}, {"remarks": ["Можно короче"]}, {}):
             sent.append(self.answer(**changes))
             self.store.apply_result(sent[-1])

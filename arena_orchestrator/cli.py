@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import sys
@@ -15,6 +16,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, TextIO
 
+from .answers import CODE, TEXT
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
 from .store import Store
@@ -43,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="команда")
 
     commands.add_parser("init", help="создать новую базу")
-    commands.add_parser("migrate", help="обновить базу версии 0.1.0, сохранив резервную копию")
+    commands.add_parser("migrate", help="обновить базу прежней версии, сохранив резервную копию")
 
     command = commands.add_parser("project-create", help="создать проект")
     command.add_argument("--name", required=True, help="название в одну строку")
@@ -84,9 +86,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     _allow_project(commands.add_parser("status", help="состояние проекта и миссии"))
 
-    command = commands.add_parser("history", help="события и принятые ответы, новые сверху")
+    command = commands.add_parser("history", help="события и принятые ответы, новые сверху; один шаг или проблема")
     _allow_project(command)
-    command.add_argument("--limit", type=int, default=50, help="сколько событий показать (по умолчанию 50)")
+    what = command.add_mutually_exclusive_group()
+    what.add_argument("--limit", type=int, default=50, help="сколько событий показать (по умолчанию 50)")
+    what.add_argument("--step", metavar="ID", help="один шаг целиком, как бы давно он ни был")
+    what.add_argument("--issue", metavar="sec-N", help="критичная проблема и все шаги, где её нашли и закрыли")
+    command.add_argument("--for-auditor", action="store_true",
+                         help="скрыть объяснения исполнителя (summary и files_changed)")
+    command.add_argument("--out", metavar="ФАЙЛ", help="сохранить вывод в новый файл UTF-8")
+
+    command = commands.add_parser("issue-type", help="указать, чего касается критичная проблема")
+    _require_project(command)
+    command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
+    command.add_argument("--concerns", required=True, choices=(CODE, TEXT),
+                         help="code — файлов или истории репозитория, text — только текста из ответа исполнителя")
+    command.add_argument("--reason", required=True, help="почему; это увидят агенты")
     return parser
 
 
@@ -118,12 +133,15 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         _write(sys.stderr, "Прервано. Прежде чем повторять команду, проверьте состояние: status и history.")
         return EXIT_INTERRUPTED
-    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2)
-    if _write(sys.stdout, text):
+    if _write(sys.stdout, _as_text(result)):
         return 0
     _write(sys.stderr, "Команда выполнена, и её изменения записаны, но вывести результат не удалось. "
                        "Не повторяйте её вслепую: проверьте status и history.")
     return EXIT_NO_OUTPUT
+
+
+def _as_text(result: Any) -> str:
+    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2)
 
 
 def _run(args: argparse.Namespace) -> Any:
@@ -152,6 +170,8 @@ def _run(args: argparse.Namespace) -> Any:
         return store.resume(args.project)
     if args.command == "stop":
         return store.stop_mission(args.project, args.reason)
+    if args.command == "issue-type":
+        return store.set_issue_type(args.project, args.issue, args.concerns, args.reason)
 
     project_id = store.get_selected_project_id() if args.project is None else args.project
     if project_id is None:
@@ -160,10 +180,16 @@ def _run(args: argparse.Namespace) -> Any:
         return store.get_project(project_id)
     if args.command == "status":
         return store.status(project_id)
-    if args.command == "history":
-        return store.history(project_id, args.limit)
-    prompt = store.next_prompt(project_id)
-    return prompt if args.out is None else _save_prompt(prompt, args.out)
+    result = _history(store, project_id, args) if args.command == "history" else store.next_prompt(project_id)
+    return result if args.out is None else _save(_as_text(result), args.out)
+
+
+def _history(store: Store, project_id: str, args: argparse.Namespace) -> Any:
+    if args.step is not None:
+        return store.step_history(project_id, args.step, for_auditor=args.for_auditor)
+    if args.issue is not None:
+        return store.issue_history(project_id, args.issue, for_auditor=args.for_auditor)
+    return store.history(project_id, args.limit, for_auditor=args.for_auditor)
 
 
 def _read_answer(args: argparse.Namespace) -> str:
@@ -189,46 +215,59 @@ def _read_file(name: str) -> str:
     return decode_text(raw, name)
 
 
-def _save_prompt(prompt: str, name: str) -> dict[str, str]:
+def _save(text: str, name: str) -> dict[str, str]:
     # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
     encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
     try:
-        _create_file(name, prompt, encoding)
+        _create_file(name, f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding))
     except FileExistsError as exc:
         raise ValidationError(f"Файл {name} уже существует и не будет перезаписан. Укажите другое имя.") from exc
     except OSError as exc:
-        raise ValidationError(f"Не удалось сохранить промпт в {name}: {exc.strerror or exc}.") from exc
+        raise ValidationError(f"Не удалось сохранить {name}: {exc.strerror or exc}.") from exc
     return {"saved": name}
 
 
-def _create_file(name: str, text: str, encoding: str) -> None:
+def _create_file(name: str, data: bytes) -> None:
     """Создать новый файл целиком: прерванная запись не оставит под этим именем обрывок.
 
-    Текст пишется в черновик рядом. Если процесс убьют, останется только черновик.
+    Данные пишутся в черновик рядом. Если процесс убьют, останется только черновик.
     """
     draft = os.path.join(os.path.dirname(name), f"prompt-{uuid.uuid4().hex}.partial")
-    file = open(draft, "x", encoding=encoding)
+    file = open(draft, "xb")
     try:
         with file:
-            file.write(text)
+            file.write(data)
             file.flush()
             os.fsync(file.fileno())
         _publish(draft, name)
     finally:
-        with suppress(OSError):
-            os.remove(draft)
+        _discard(draft, data)
 
 
 def _publish(draft: str, name: str) -> None:
-    """Дать черновику имя, если оно свободно. ``os.replace`` не подходит: он затёр бы чужой файл."""
+    """Дать черновику имя, если оно свободно, — одним действием системы, которое не может затереть чужой файл."""
     if os.name == "nt":
         os.rename(draft, name)  # в Windows rename отказывает, если файл уже есть
         return
     try:
         os.link(draft, name)
-    except OSError:  # имя занято или нет жёстких ссылок, например на exFAT: занять имя самим
-        open(name, "x").close()
-        os.replace(draft, name)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        # Обходной путь — занять имя и потом заменить файл — в промежутке затёр бы чужую запись.
+        raise ValidationError(
+            f"Файл {name} не создан: на этом диске нет жёстких ссылок ({exc.strerror}), а без них сохранение могло "
+            "бы затереть чужой файл. Укажите папку на другом диске или повторите команду без --out."
+        ) from exc
+
+
+def _discard(draft: str, data: bytes) -> None:
+    """Удалить черновик, если в нём только то, что записали мы. Чужую правку оставить."""
+    with suppress(OSError):
+        with open(draft, "rb") as file:
+            ours = data.startswith(file.read(len(data) + 1))
+        if ours:
+            os.remove(draft)
 
 
 def _write(stream: TextIO, text: str) -> bool:

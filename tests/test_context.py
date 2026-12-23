@@ -77,7 +77,8 @@ class TestHistoryOfOneStep(ContextTestCase):
         rejected = [self.send(**HIDDEN),
                     self.send(**REWORK, critical_security_issues=[new_issue("Пароль в app.py")])]
         accepted = [self.send(**HIDDEN), self.send()]
-        for issue_id, sent in (("sec-1", [*text, *accepted]), ("sec-2", [*rejected, *accepted])):
+        # sec-2 нашли на коммите, но принятый текст аудитор тоже видел: он идёт первым.
+        for issue_id, sent in (("sec-1", [*text, *accepted]), ("sec-2", [text[0], *rejected, *accepted])):
             with self.subTest(issue=issue_id):
                 full = self.store.issue_history("proj-a", issue_id)
                 self.assertEqual([step["events"][0]["answer"] for step in full["steps"]], sent)
@@ -108,9 +109,12 @@ class TestHistoryOfOneStep(ContextTestCase):
         text, _, code, _ = (self.send() for _ in range(4))
         final = self.send(decision="reject", critical_security_issues=[new_issue("Чей-то токен", "unclear")])
         self.store.set_issue_type("proj-a", "sec-1", "code", "Нашёлся в app.py")
+        self.store.explain_issue("proj-a", "sec-1", "Токен отозван")
         record = self.store.issue_history("proj-a", "sec-1")
         self.assertEqual([step["events"][0]["answer"] for step in record["steps"]], [text, code, final])
-        self.assertEqual([event["details"]["reason"] for event in record["owner_decisions"]], ["Нашёлся в app.py"])
+        self.assertEqual([[event["details"]["reason"] for event in record[words]]
+                          for words in ("owner_decisions", "owner_explanations")],
+                         [["Нашёлся в app.py"], ["Токен отозван"]])
 
 
 class TestClosedIssues(ContextTestCase):
@@ -144,6 +148,16 @@ class TestClosedIssues(ContextTestCase):
                     else:
                         self.assertTrue(line.endswith("КОНЕЦ"))
             self.assertEqual(prompt.count("), основание: Проверено запуском"), FULL_CLOSED)
+
+    def test_note_about_a_closing_is_kept_in_the_short_form(self):
+        self.start([card("text", code_change=False)])
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[new_issue(f"Ключ {number}", "text")
+                                                       for number in range(FULL_CLOSED + 1)])
+        self.apply()  # тот же текст ещё раз
+        self.apply()
+        self.assertIn("| sec-1 (касается текста — со слов агента. Закрыта на том же тексте, где её нашли: возможно, "
+                      "это ложная тревога, но исправление не доказано): Ключ 0\n", self.store.next_prompt("proj-a"))
 
     def test_short_list_is_shown_in_full(self):
         self.start()

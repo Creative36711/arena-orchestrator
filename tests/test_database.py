@@ -19,8 +19,8 @@ from arena_orchestrator.cli import main
 from arena_orchestrator.errors import (ConcurrencyError, DatabaseFileError, StateError, UnconfirmedWriteError,
                                        ValidationError)
 from arena_orchestrator.store import Store
-from support import (BASE, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, SAME_SCHEMA_SQL, StoreTestCase, TempDirTestCase, card,
-                     dump, files_in, fill)
+from support import (BASE, EXPLAINED_SQL, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, SAME_SCHEMA_SQL, StoreTestCase,
+                     TempDirTestCase, card, dump, files_in, fill)
 
 try:
     import resource
@@ -58,6 +58,8 @@ EVERY_OPERATION = {
     "history --issue": lambda store: store.issue_history("proj-a", "sec-1"),
     "issue-type": lambda store: store.set_issue_type("proj-a", "sec-1", "code", "Причина"),
     "issue-type both": lambda store: store.set_issue_type("proj-a", "sec-1", "both", "Причина"),
+    "issue-type --confirm": lambda store: store.set_issue_type("proj-a", "sec-1", "code", "Причина", confirm=True),
+    "issue-explain": lambda store: store.explain_issue("proj-a", "sec-1", "Пояснение"),
     "migrate": lambda store: database.migrate(store.path),
 }
 
@@ -287,37 +289,70 @@ class AnyMigration:
                 self.assert_no_ready_copy(str(caught.exception))
         self.assert_repeat_succeeds()
 
-    def test_foreign_file_under_the_name_of_the_copy_survives(self):
-        name = "rename" if os.name == "nt" else "link"  # чем система даёт черновику имя
-        publish = getattr(os, name)
+    def test_foreign_file_that_takes_the_name_at_the_last_moment_survives(self):
+        """Чужой файл появляется между проверкой и публикацией копии — при любом способе дать ей имя."""
+        link, foreign, taken = os.link, "Чужие данные".encode(), []
 
-        def foreign_first(draft, target, hard_links=True):
-            Path(target).write_bytes("Чужие данные".encode())
-            if not hard_links:
-                raise OSError(errno.EPERM, "нет ссылок")
-            publish(draft, target)  # настоящая операция: отказать должна сама система
+        def foreign_first(operation):
+            def race(draft, target):
+                if ".backup-" in str(target):
+                    Path(target).write_bytes(foreign)
+                    taken.append(Path(target))
+                operation(draft, target)  # настоящая операция: отказать должна сама система
+            return race
 
-        ways = {"имя занято": foreign_first}
-        if os.name != "nt":
-            ways["и нет жёстких ссылок"] = lambda draft, target: foreign_first(draft, target, hard_links=False)
-        for way, operation in ways.items():
-            with self.subTest(way), mock.patch.object(os, name, operation):
+        def no_links(draft, target):
+            raise OSError(errno.EPERM, "нет ссылок")
+
+        def links_until_the_copy(draft, target):
+            (no_links if ".backup-" in str(target) else link)(draft, target)
+
+        for way, operation, races in (("обычный диск", link, 1), ("жёстких ссылок нет", no_links, 0),
+                                      ("жёсткие ссылки пропали по дороге", links_until_the_copy, 1)):
+            # В Windows имя даёт rename, а в Linux и macOS он затёр бы чужой файл, поэтому не должен вызываться вовсе.
+            with self.subTest(way), mock.patch("os.link", foreign_first(operation) if races else operation), \
+                    mock.patch("os.rename", foreign_first(os.rename)):
+                taken.clear()
                 with self.assertRaisesRegex(DatabaseFileError, "Не удалось сделать резервную копию") as caught:
                     database.migrate(self.db)
-                foreign, = self.copies("backup")
-                self.assertEqual(foreign.read_bytes(), "Чужие данные".encode())
-                foreign.unlink()
-                self.assert_no_ready_copy(str(caught.exception))
+                self.assertEqual(self.copies("backup"), taken)
+                self.assertEqual(len(taken), 1 if os.name == "nt" else races)
+                for path in taken:
+                    self.assertEqual(path.read_bytes(), foreign)
+                    path.unlink()
+                self.assertIn("База не изменена", str(caught.exception))
+                self.assertEqual((dump(self.db), database.inspect(self.db)), (self.original, self.STATE))
+                if taken:
+                    self.assert_no_ready_copy(str(caught.exception))
         self.assert_repeat_succeeds()
 
-    def test_copy_is_made_where_there_are_no_hard_links(self):
+    def test_nothing_is_touched_where_the_copy_cannot_be_named_safely(self):
+        before = files_in(self.dir)
         for number in (errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP):  # так об этом сообщают разные системы
-            shutil.copy(self.db, self.dir / f"{number}.db")
             with self.subTest(errno=number), mock.patch("os.link", side_effect=OSError(number, "нет ссылок")):
-                report = database.migrate(self.dir / f"{number}.db")
-                self.assertNotIn(".partial-", report.get("warning", ""))
-                self.assertEqual(dump(report["backup"]), self.original)
-        self.assertEqual(list(self.dir.glob("*.partial-*")), [])
+                if os.name == "nt":  # там программа обходится без ссылок
+                    self.assert_repeat_succeeds()
+                    return
+                with self.assertRaisesRegex(DatabaseFileError, "нет жёстких ссылок.*База не изменена.*--db"):
+                    database.migrate(self.db)
+                self.assertEqual(files_in(self.dir), before)  # ни базы другой, ни копии, ни временных файлов
+        for error, code in ((KeyboardInterrupt(), 130), (OSError(errno.EIO, "сбой диска"), 2)):
+            with self.subTest(code=code), mock.patch("os.link", side_effect=error), \
+                    redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(["--db", str(self.db), "migrate"]), code)
+                self.assertIn("команду", err.getvalue())
+                self.assertEqual(files_in(self.dir), before)
+        self.assert_repeat_succeeds()
+
+    def test_temporary_files_that_could_not_be_deleted_are_named(self):
+        with mock.patch("os.remove", side_effect=PermissionError(errno.EACCES, "нет прав")):
+            report = database.migrate(self.db)
+        backup, = self.copies("backup")
+        self.assertEqual((report["backup"], dump(backup)), (str(backup), self.original))
+        left = self.copies("partial")
+        self.assertEqual(len(left), 0 if os.name == "nt" else 3)  # проба под двумя именами и второе имя копии
+        for path in left:
+            self.assertIn(path.name, report["warning"])
 
     def test_database_in_use_is_not_migrated(self):
         self.addCleanup(setattr, database, "BUSY_TIMEOUT_MS", database.BUSY_TIMEOUT_MS)
@@ -413,15 +448,28 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
         self.assertIsNone(formal["events"][0]["details"]["sha"])  # прежнее закрытие осталось в истории
         self.assertIsNotNone(closed["events"][0]["details"]["sha"])
 
-    def test_owner_decision_restores_the_closing_of_an_issue_in_a_text(self):
+    def test_owner_is_told_that_the_decision_makes_an_old_closing_count_again(self):
         store = self.migrated()
-        restored = store.set_issue_type("mixed", "sec-1", "text", "Токен был только в отчёте")
-        self.assertEqual((restored["status"], restored["note"]), ("closed", None))
-        self.assertEqual(self.issues(store)[("mixed", "sec-1")], "closed")
-        self.assertEqual(self.issues(store)[("formal", "sec-1")], "open")  # чужой проект решение не затронуло
-        reopened = store.set_issue_type("mixed", "sec-2", "text", "Пароль был только в отчёте")
-        self.assertEqual(reopened["status"], "open")  # её закрыли, глядя только на код
-        self.assertIn("проверяли только код, а проблема в тексте", reopened["note"])
+        counted = "Прежнее закрытие засчитано после решения владельца о типе, новой проверки не было"
+        for project, mission, issue_id, types in (
+                ("formal", "formal-2", "sec-1", ["text"]), ("mixed", "mixed-1", "sec-1", ["text"]),
+                ("mixed", "mixed-2", "sec-2", ["text", "code"])):  # последнюю закрыли на коде
+            with self.subTest(project=project, issue=issue_id):
+                for concerns in types:
+                    said = store.set_issue_type(project, issue_id, concerns, f"Проблема была там: {concerns}")
+                    if concerns != types[-1]:
+                        self.assertEqual(said["status"], "open")
+                        self.assertIn("проверяли только код, а проблема в тексте", said["note"])
+                self.assertEqual((said["status"], said["note"]), ("closed", counted))
+                self.assertEqual(self.issues(store)[project, issue_id], "closed")
+                for text in (f"{issue_id} снова считается закрытой и приёмке не мешает",
+                             f"засчитано прежнее закрытие (миссия {mission}, проверка на шаге ",
+                             "Новой проверки не было", "Это ваше мнение, а не проверка"):
+                    self.assertIn(text, said["next_action"])
+        prompt = store.next_prompt("formal")
+        self.assertIn(f"| sec-1. {counted} (миссия formal-2, ", prompt)  # приёмка узнаёт об этом тоже
+        self.assertIn("Пометка «указал владелец» — его решение, а не проверка", prompt)
+        self.assertEqual(store.apply_result(fill(prompt))["status"], "completed")
 
 
 class TestDatabaseOf030(TempDirTestCase):
@@ -482,6 +530,68 @@ class TestDatabaseOf030(TempDirTestCase):
         self.store.set_issue_type("named-code", "sec-1", "both", "Ключ был в отчёте")
         self.assertEqual(self.go("named-code")["closed_security_issues"], ["sec-1"])
         self.finish("named-code", card("report", code_change=False), ["sec-2"])
+
+
+class TestDatabaseOf031(TempDirTestCase):
+    """База настоящей версии 0.3.1. Она записывала пояснение владельца как повтор типа и так его подтверждала.
+
+    explained — sec-1 касается кода, но аудитор назвал её «text», а владелец сообщил об отзыве токена; sec-2 была
+    неясной, тип решил владелец, пояснение добавил потом. Обе закрыла проверка текста, миссия ждёт приёмки;
+    lost — владелец указал «both», а потом «code» и для записи о тексте. Миссия с кодом ждёт проверки.
+    """
+
+    def setUp(self):
+        super().setUp()
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(EXPLAINED_SQL)
+        self.store = Store(self.db)
+
+    def issue(self, project, number):
+        return next(issue for issue in self.store.status(project)["security_issues"] if issue["id"] == f"sec-{number}")
+
+    def test_explanation_is_no_longer_taken_for_a_confirmation(self):
+        before = dump(self.db)
+        self.assertEqual(database.migrate(self.db), {"migrated": False, "database": str(self.db)})
+        first, second = self.issue("explained", 1), self.issue("explained", 2)
+        self.assertTrue(first["concerns_set_by"].startswith("агент"))
+        self.assertEqual((first["concerns_reason"], first["owner_explanation"]), (None, "Токен отозван"))
+        self.assertTrue(second["concerns_set_by"].startswith("владелец"))
+        self.assertEqual((second["concerns_reason"], second["owner_explanation"]),
+                         ("Ключ вымышленный", "Пример убрали и из справки"))
+        for issue_id, decisions, explanations in (("sec-1", [], ["Токен отозван"]),
+                                                  ("sec-2", ["Ключ вымышленный"], ["Пример убрали и из справки"])):
+            shown = self.store.issue_history("explained", issue_id, for_auditor=True)
+            self.assertEqual([[event["details"]["reason"] for event in shown[words]]
+                              for words in ("owner_decisions", "owner_explanations")], [decisions, explanations])
+        prompt = self.store.next_prompt("explained")
+        self.assertIn("| sec-1 (касается текста — со слов агента; ", prompt)
+        self.assertIn("| sec-2 (касается текста — указал владелец; ", prompt)
+        self.assertEqual(dump(self.db), before)  # прежние записи только читаются иначе
+        confirmed = self.store.set_issue_type("explained", "sec-1", "text", "Сверил: в коде токена нет", confirm=True)
+        self.assertEqual((confirmed["concerns_reason"], confirmed["owner_explanation"]),
+                         ("Сверил: в коде токена нет", "Токен отозван"))
+
+    def test_answer_to_a_prompt_of_031_is_still_accepted(self):
+        accepted = self.store.apply_result({
+            "type": "final_acceptance", "project_id": "explained", "mission_id": "explained-1",
+            "step_id": "step-6-aae4547051a74dbb", "decision": "accept",
+            "card_reviews": [{"card_id": "report", "result": "confirmed", "basis": "Сверен с кодом"}],
+            "remarks": [], "critical_security_issues": []})
+        self.assertEqual((accepted["applied"], accepted["status"]), (True, "completed"))
+
+    def test_owner_is_told_about_the_record_that_031_lost(self):
+        lost = ("Владелец указал, что она есть и в тексте, но записи об этом нет, и проверки никто не потребует. "
+                "Вернёт запись команда issue-type с --concerns both")
+        self.assertEqual([self.issue("lost", number)["note"] for number in (1, 2)], [lost, lost])
+        closed = self.store.apply_result(fill(self.store.next_prompt("lost")))
+        self.assertEqual(closed["closed_security_issues"], ["sec-1", "sec-2"])
+        for issue_id in ("sec-1", "sec-2"):
+            self.assertIn(f"{issue_id}: Закрыта. {lost}.", closed["warning"])
+        returned = self.store.set_issue_type("lost", "sec-1", "both", "Ключ был и в отчёте")
+        self.assertEqual((returned["added_issue"]["id"], returned["added_issue"]["concerns"]), ("sec-3", "text"))
+        self.assertEqual([self.issue("lost", number)["note"] for number in (1, 2, 3)], [None] * 3)
+        with self.assertRaisesRegex(ValidationError, "sec-3"):
+            self.store.apply_result(fill(self.store.next_prompt("lost")))
 
 
 class TestMigration(AnyMigration, TempDirTestCase):

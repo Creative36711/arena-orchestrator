@@ -8,10 +8,10 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import sqlite3
 import stat
+import uuid
 from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +19,7 @@ from typing import Any, Iterator
 from urllib.parse import quote
 
 from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, UnconfirmedWriteError
-from .files import publish
+from .files import can_publish, publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
 SCHEMA_VERSION = 3
@@ -292,6 +292,7 @@ def migrate(path: Path) -> dict[str, Any]:
     else:
         ready: list[Path] = []  # копия попадает сюда, только когда она готова
         try:
+            _require_safe_copying(path)
             report = _migrate(path, ready)
         except (OrchestratorError, KeyboardInterrupt) as exc:
             said = str(exc) or "База либо прежняя, либо обновлена целиком: команду migrate можно повторить."
@@ -344,6 +345,24 @@ def _joined(*parts: str) -> str:
     return " ".join(part for part in parts if part)
 
 
+# Обходной путь — проверить, свободно ли имя, и потом занять его — в промежутке затёр бы чужой файл.
+_NO_SAFE_NAME = ("Не удалось сделать резервную копию: на диске с базой нет жёстких ссылок, а без них копия могла бы "
+                 "затереть чужой файл. База не изменена. Закройте другие окна программы, скопируйте файл базы (и "
+                 "соседние с окончанием -wal и -journal, если они есть) в папку на другом диске и выполните migrate "
+                 "там, указав --db.")
+
+
+def _require_safe_copying(source: Path) -> None:
+    """Отказать, пока база не тронута, если копии на этом диске нельзя дать имя, не рискуя чужим файлом."""
+    try:
+        safe = can_publish(source.with_name(f"{source.name}.partial-{uuid.uuid4().hex}"))
+    except OSError as exc:
+        raise DatabaseFileError(f"Не удалось сделать резервную копию: {exc.strerror or exc}. База не изменена, "
+                                "команду можно повторить.") from exc
+    if not safe:
+        raise DatabaseFileError(_NO_SAFE_NAME)
+
+
 def _back_up(source: Path, state: str) -> Path:
     """Сохранить копию рядом с базой. Имя ``.backup-`` она получает, только когда записана целиком и проверена.
 
@@ -361,11 +380,7 @@ def _back_up(source: Path, state: str) -> Path:
             original.backup(copy)
         _check_copy(draft, state)
         if not publish(draft, target):
-            # Без жёстких ссылок свободное имя одним действием не занять. Чужой файл с этим же временем в имени
-            # мог бы появиться только прямо сейчас: другие migrate этой базы ждут её блокировку.
-            if os.path.lexists(target):
-                raise FileExistsError(errno.EEXIST, "такой файл уже есть", str(target))
-            os.rename(draft, target)
+            raise DatabaseFileError(_NO_SAFE_NAME)
     except (OSError, sqlite3.Error) as exc:
         if _is_locked(exc):
             raise
@@ -416,8 +431,8 @@ def _unclear_issues(conn: sqlite3.Connection) -> dict[str, Any]:
         "warning": "Прежняя версия не записывала, чего касаются критичные проблемы, и позволяла закрыть проблему "
                    "в коде проверкой текста. Поэтому проблемы из этого списка считаются открытыми, даже если были "
                    "закрыты: код тогда не проверяли. Закроет их только аудит карточки с кодом. Если проблема точно "
-                   "была лишь в тексте, укажите это командой issue-type: закрытие, которое проверяло текст, снова "
-                   "станет действительным. Сами записи не изменены.",
+                   "была лишь в тексте, укажите это командой issue-type: прежнее закрытие проверкой текста снова "
+                   "засчитают, без новой проверки. Сами записи не изменены.",
     }
 
 

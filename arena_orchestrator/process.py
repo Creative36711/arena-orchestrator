@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import answers
-from .errors import ValidationError
+from .errors import StateError, ValidationError
 
 # Пределы независимы: разъяснение не тратит попытку, а новая попытка не
 # возвращает израсходованные разъяснения.
@@ -196,7 +196,7 @@ def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
     return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
                       opened_issues=final["critical"],
-                      warning=_type_warning([record["card"] for record in view["cards"]], final["critical"]),
+                      warning=_type_warning(view, final["critical"]),
                       stop_kind="final_rejected",
                       stop_reason="Reviewer отклонил миссию при итоговой приёмке.")
 
@@ -218,10 +218,13 @@ _WHO_CLOSES = ("Проблему в коде и неясную закрывае�
 
 def possible_concerns(view: dict[str, Any]) -> tuple[str, ...]:
     """Чего может касаться новая проблема: текста — только если участнику показали текст исполнителя."""
+    return answers.CONCERNS if _seen_texts(view) else (answers.CODE, answers.UNCLEAR)
+
+
+def _seen_texts(view: dict[str, Any]) -> list[str]:
+    """Карточки, текст которых участнику показали: проверяемая и те, что приняты в этой миссии раньше."""
     seen = view["cards"] if view["current"] is None else view["cards"][:view["current"]["number"]]
-    if all(record["card"]["code_change"] for record in seen):
-        return answers.CODE, answers.UNCLEAR
-    return answers.CONCERNS
+    return [record["card"]["id"] for record in seen if not record["card"]["code_change"]]
 
 
 def split_issues(view: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -271,7 +274,7 @@ def _audit_warning(view: dict[str, Any], audit: dict[str, Any]) -> str | None:
         if _unchecked_by(later, [*left, *new]):
             parts.append("Дальше в этой миссии подходящей карточки нет, поэтому принять её не удастся: проблема "
                          "перейдёт в следующую миссию.")
-    parts += [_type_warning([card], audit["critical"]), _accepted_text_warning(view, audit["critical"]),
+    parts += [_type_warning(view, audit["critical"]), _accepted_text_warning(view, audit["critical"]),
               _unseen_warning(view, audit["resolved_issues"])]
     if audit["unavailable_commits"]:
         parts.append(f"Аудитор не получил отклонённые коммиты {', '.join(audit['unavailable_commits'])}: не "
@@ -293,7 +296,7 @@ def _accepted_text_warning(view: dict[str, Any], new_issues: list[dict[str, str]
                 "командой stop и начните новую, где заменяющая карточка идёт первой среди карточек с текстом."))
 
 
-def _type_warning(checked: list[dict[str, Any]], new_issues: list[dict[str, str]]) -> str | None:
+def _type_warning(view: dict[str, Any], new_issues: list[dict[str, str]]) -> str | None:
     """Тип называет агент, а от него зависит, что увидит закрывающая проверка. Владелец узнаёт об этом сразу.
 
     Если агент сам записал проблему и для кода, и для текста, предупреждать не о чем.
@@ -302,11 +305,11 @@ def _type_warning(checked: list[dict[str, Any]], new_issues: list[dict[str, str]
                         for concerns in (answers.CODE, answers.TEXT))
     parts = []
     if in_text - in_code:
-        parts.append("Новая проблема отнесена только к тексту: её закроет проверка текста, кода при этом никто не "
-                     "увидит.")
-    if in_code - in_text and not all(card["code_change"] for card in checked):
-        parts.append("Новая проблема отнесена только к коду, хотя среди проверенного был текст: её закроет проверка "
-                     "кода, самого текста при этом никто не увидит.")
+        parts.append("Новая проблема отнесена только к тексту: её закроет проверка текста, а кода она не касается.")
+    texts = _seen_texts(view)
+    if in_code - in_text and texts:
+        parts.append(f"Новая проблема отнесена только к коду, хотя нашедший видел и текст ({', '.join(texts)}): её "
+                     "закроет проверка кода, а текста она не касается.")
     if not parts:
         return None
     parts.append("Тип назвал агент, программа его не проверяла: сверьте его с описанием в status. Исправляет его "
@@ -318,14 +321,13 @@ def _type_warning(checked: list[dict[str, Any]], new_issues: list[dict[str, str]
 def may_miss_other_area(view: dict[str, Any], issue: dict[str, Any]) -> bool:
     """Не останется ли часть проблемы вне проверки текущей карточки, когда об этом ещё никто не сказал.
 
-    Проблему, найденную на коммите, проверка кода видит целиком. Владелец мог подтвердить тип, а вторая
-    запись — отдать другую область её собственной проверке.
+    Если нашедший видел только код, проверка кода видит проблему целиком. Владелец мог решить, что она только
+    здесь, а вторая запись — отдать другую область её собственной проверке. Пояснение владельца не решает ничего.
     """
     by_code = view["current"]["card"]["code_change"]
-    if issue["concerns_reason"] or by_code and issue["opened_sha"]:
+    if issue["concerns_reason"] or by_code and not issue["opened_text_steps"]:
         return False
-    other = answers.TEXT if by_code else answers.CODE
-    return not any(record["id"] in issue["same_as"] and record["concerns"] == other
+    return not any(record["id"] in issue["same_as"] and area(record["concerns"]) != area(issue["concerns"])
                    for record in [*view["open_issues"], *view["closed_issues"]])
 
 
@@ -334,10 +336,47 @@ def _unseen_warning(view: dict[str, Any], closed: dict[str, str]) -> str | None:
     names = [issue["id"] for issue in view["open_issues"] if issue["id"] in closed and may_miss_other_area(view, issue)]
     if not names:
         return None
-    seen, unseen = (("кода", "в тексте, при проверке которого её нашли") if view["current"]["card"]["code_change"]
+    seen, unseen = (("кода", "в тексте, который видел нашедший её") if view["current"]["card"]["code_change"]
                     else ("текста", "в коде"))
-    return (f"Проверка {seen} закрыла {', '.join(names)}, но нет ли проблемы и {unseen}, она не видела. Если есть или "
-            "может быть, запишите это командой issue-type с --concerns both: откроется вторая запись.")
+    return (f"Проверка {seen} закрыла {', '.join(names)}, но нет ли проблемы и {unseen}, она не проверяла. Если есть "
+            "или может быть, запишите это командой issue-type с --concerns both: откроется вторая запись.")
+
+
+# --- решение владельца о типе --------------------------------------------------------------
+
+# Область проблемы: где она, проверка чего её закрывает и с чем для этого нужна карточка.
+_AREAS = {answers.CODE: ("коде", "кода", "кодом"), answers.TEXT: ("тексте ответа", "текста", "текстом")}
+
+
+def area(concerns: str) -> str:
+    """Какую область смотрит проверка, которая закроет проблему. Неясную закрывает проверка кода."""
+    return answers.TEXT if concerns == answers.TEXT else answers.CODE
+
+
+def other_area(concerns: str) -> str:
+    return answers.CODE if area(concerns) == answers.TEXT else answers.TEXT
+
+
+def type_meaning(concerns: str, others: list[dict[str, Any]]) -> str:
+    """Что следует из типа: какая проверка закроет проблему и чего она не касается. ``others`` — её другие записи."""
+    (place, check, _), (other_place, other_check, _) = _AREAS[area(concerns)], _AREAS[other_area(concerns)]
+    elsewhere = [record["id"] for record in others if area(record["concerns"]) == other_area(concerns)]
+    if elsewhere:
+        return f"эта запись — о {place}, а о {other_place} — {', '.join(elsewhere)}. Каждую закрывает своя проверка"
+    return f"проблема только в {place}. Её закрывает проверка {check}, а {other_check} эта проверка не касается"
+
+
+def require_area_kept(issue: dict[str, Any], concerns: str, others: list[dict[str, Any]]) -> None:
+    """Не дать записям одной проблемы сойтись в одной области: проверку другой тогда никто бы не потребовал."""
+    before, after = area(issue["concerns"]), area(concerns)
+    ids = {name: [record["id"] for record in others if area(record["concerns"]) == name] for name in _AREAS}
+    if concerns == answers.BOTH or ids[before] or not ids[after]:
+        return
+    place, check, card = _AREAS[before]
+    raise StateError(
+        f"{issue['id']}: указать {concerns} нельзя. О {_AREAS[after][0]} уже есть запись {', '.join(ids[after])}, и "
+        f"проверку {check} после этого никто бы не потребовал. Если в {place} проблемы нет, запись закроет аудит "
+        f"карточки с {card}. Пояснение к ней записывает команда issue-explain.")
 
 
 # --- коммиты -------------------------------------------------------------------------------

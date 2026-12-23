@@ -27,6 +27,9 @@ EXIT_NO_OUTPUT = 4    # команда выполнена, но вывести �
 EXIT_UNCONFIRMED = 5  # сбой при завершении записи: результат неизвестен
 EXIT_INTERRUPTED = 130
 
+_WHO_READS = ("это прочитают агенты, в том числе независимый аудитор, поэтому не пишите сюда доводы исполнителя и сами "
+              "секреты")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -91,21 +94,29 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--limit", type=int, default=50, help="сколько событий показать (по умолчанию 50)")
     what.add_argument("--step", metavar="ID", help="один шаг целиком, как бы давно он ни был")
     what.add_argument("--issue", metavar="sec-N",
-                      help="критичная проблема, решения владельца и шаги, где её нашли и закрывали, с их задачами")
+                      help="критичная проблема, слова владельца о ней и шаги, где её нашли и закрывали, с их задачами")
     command.add_argument("--for-auditor", action="store_true",
                          help="скрыть объяснения исполнителя (summary и files_changed)")
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить вывод в новый файл UTF-8")
 
-    command = commands.add_parser("issue-type", help="указать, чего касается критичная проблема, с пояснением агентам")
-    _require_project(command)
-    command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
+    command = commands.add_parser("issue-type", help="решить, чего касается критичная проблема")
+    _require_issue(command)
     command.add_argument("--concerns", required=True, choices=(CODE, TEXT, BOTH),
                          help="code — файлов или истории репозитория, text — только текста из ответа исполнителя, "
                               "both — и того и другого: появится вторая запись, каждую закроет своя проверка")
-    command.add_argument("--reason", required=True,
-                         help="пояснение владельца, например «токен отозван»; его прочитают агенты, в том числе "
-                              "независимый аудитор, поэтому не пишите сюда доводы исполнителя и сами секреты")
+    command.add_argument("--confirm", action="store_true",
+                         help="подтвердить тип, который назвал агент: нужен, только если --concerns его повторяет")
+    command.add_argument("--reason", required=True, help=f"почему вы так решили; {_WHO_READS}")
+
+    command = commands.add_parser("issue-explain", help="пояснить критичную проблему агентам; тип это не подтверждает")
+    _require_issue(command)
+    command.add_argument("--reason", required=True, help=f"пояснение, например «токен отозван»; {_WHO_READS}")
     return parser
+
+
+def _require_issue(command: argparse.ArgumentParser) -> None:
+    _require_project(command)
+    command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
 
 
 def _require_project(command: argparse.ArgumentParser) -> None:
@@ -175,7 +186,9 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "stop":
         return store.stop_mission(args.project, args.reason)
     if args.command == "issue-type":
-        return store.set_issue_type(args.project, args.issue, args.concerns, args.reason)
+        return store.set_issue_type(args.project, args.issue, args.concerns, args.reason, confirm=args.confirm)
+    if args.command == "issue-explain":
+        return store.explain_issue(args.project, args.issue, args.reason)
 
     project_id = store.get_selected_project_id() if args.project is None else args.project
     if project_id is None:
@@ -233,14 +246,18 @@ def _save(text: str, name: str) -> dict[str, str]:
         file = open(draft, "xb")
     except OSError as exc:
         raise ValidationError(f"Не удалось сохранить {name}: {exc.strerror or exc}.") from exc
+    stopped: ValidationError | KeyboardInterrupt | None = None
     try:
         _write_and_publish(file, draft, name, data)
     except (ValidationError, KeyboardInterrupt) as exc:
+        stopped = exc
+    try:
         left = _discard(draft, name, data)
-        if not left:
-            raise
-        raise type(exc)(f"{exc} {left}".strip()) from exc
-    left = _discard(draft, name, data)
+    except KeyboardInterrupt:  # второй раз черновик только называем: удаление могло и прервать команду
+        stopped = stopped or KeyboardInterrupt(f"Файл {name} сохранён.")
+        left = _discard(draft, name, data, delete=False)
+    if stopped is not None:
+        raise type(stopped)(f"{stopped} {left}".strip()) from stopped
     return {"saved": name, **({"warning": left} if left else {})}
 
 
@@ -263,16 +280,16 @@ def _write_and_publish(file: BinaryIO, draft: str, name: str, data: bytes) -> No
         )
 
 
-def _discard(draft: str, name: str, data: bytes) -> str:
+def _discard(draft: str, name: str, data: bytes, *, delete: bool = True) -> str:
     """Удалить черновик, если в нём только то, что записали мы. Если он остался — что сказать владельцу."""
     changed = False
     try:
         with open(draft, "rb") as file:
             changed = not data.startswith(file.read(len(data) + 1))
-        if not changed:
+        if delete and not changed:
             os.remove(draft)
             return ""
-        reason = "его изменила другая программа"
+        reason = "его изменила другая программа" if changed else "удаление прервали"
     except FileNotFoundError:  # в Windows черновик сам получил готовое имя
         return ""
     except OSError as exc:

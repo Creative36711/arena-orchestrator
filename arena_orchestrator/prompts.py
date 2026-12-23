@@ -418,22 +418,23 @@ def _how_to_close(view: dict[str, Any], issues: list[dict[str, Any]]) -> str:
     parts = []
     if view["result"]["sha"]:
         if any(process.may_miss_other_area(view, issue) for issue in issues):
-            parts.append("Если её нашли при проверке текста (это видно в скобках), самого текста здесь нет. Когда из\n"
-                         "описания не ясно, нет ли проблемы и в нём, попроси его у владельца, как сказано ниже. Если\n"
-                         "она есть и там, не возвращай JSON: владелец запишет это командой issue-type.\n")
+            parts.append("Если нашедший её видел и текст ответа (это видно в скобках), твоя проверка его не касается.\n"
+                         "Когда из описания не ясно, нет ли проблемы и в нём, найди этот текст среди принятых\n"
+                         "результатов выше, а если его там нет, попроси у владельца, как сказано ниже. Если она есть\n"
+                         "и там, не возвращай JSON: владелец запишет это командой issue-type.\n")
         if any(issue["concerns"] == UNCLEAR for issue in issues):
             parts.append("Неясную закрывай, только если выяснил, где она, и убедился, что её там нет. Если она в\n"
                          "тексте прошлого ответа, не возвращай JSON: владелец укажет это командой issue-type.\n")
         parts.append("Секрет, который остался в истории git, опасен, пока его не отозвали. Если закрыть проблему\n"
                      "мешает только это, не возвращай JSON: попроси владельца отозвать секрет и записать это\n"
-                     "командой issue-type.\n")
+                     "командой issue-explain.\n")
     else:
         parts.append("Если её нашли в другом тексте, укажи там же, заменяет ли его этот. Если не заменяет, закрыть\n"
                      "её здесь нельзя: не возвращай JSON и скажи владельцу, что тот текст должна заменить другая\n"
                      "карточка.\n")
-    if any(issue["concerns_reason"] for issue in issues):
-        parts.append('Пояснение владельца — не проверка. Раздели в "basis", что проверил ты, а что известно только\n'
-                     "с его слов. Если опасность осталась, не закрывай, даже если владелец принял риск.\n")
+    if any(issue["concerns_reason"] or issue["owner_explanation"] for issue in issues):
+        parts.append('Слова владельца — не проверка. Раздели в "basis", что проверил ты, а что известно только с его\n'
+                     "слов. Если опасность осталась, не закрывай, даже если владелец принял риск.\n")
     return "".join(parts)
 
 
@@ -491,7 +492,9 @@ def _full_issue(issue: dict[str, Any]) -> list[tuple[str, str]]:
     """Проблема и всё, что о ней записано. Слова владельца и закрытие — отдельные пункты, а не часть описания."""
     items = [(f"{issue['id']} ({_kind(issue)}; {issue['opened_context']}):", issue["description"])]
     if issue["concerns_reason"]:
-        items.append((f"{issue['id']}, пояснение владельца:", issue["concerns_reason"]))
+        items.append((f"{issue['id']}, почему владелец указал этот тип:", issue["concerns_reason"]))
+    if issue["owner_explanation"]:
+        items.append((f"{issue['id']}, пояснение владельца:", issue["owner_explanation"]))
     if issue["same_as"]:
         items.append((f"{issue['id']}, та же проблема в другой записи:", ", ".join(issue["same_as"])))
     if issue["closed_basis"]:
@@ -508,17 +511,20 @@ def _kind(issue: dict[str, Any]) -> str:
 
 
 def _check_types(issues: list[dict[str, Any]]) -> str:
-    """Тип со слов агента — не факт, а от него зависит, что увидит проверка. Сверить его может только читатель."""
+    """Тип — это слова агента или владельца, а от него зависит, что увидит проверка. Сверить его может читатель."""
     named = [issue for issue in issues if issue["concerns"] != UNCLEAR and not issue["concerns_reason"]]
-    if not named:
-        return ""
     closed = ", в том числе закрытых" if any(issue["status"] == "closed" for issue in named) else ""
-    return (
-        "Пометка «со слов агента» — не установленный факт: программа её не проверяла, а закрывающая\n"
-        f"проверка видит только то, чего касается проблема. Сверь её с описаниями проблем{closed}.\n"
-        "Если она неверна или проблема есть и в коде, и в тексте ответа, а второй записи о ней нет,\n"
-        "не возвращай JSON: скажи владельцу, он исправит это командой issue-type."
-    )
+    parts = []
+    if named:
+        parts.append(
+            "Пометка «со слов агента» — не установленный факт: программа её не проверяла, а закрывающая\n"
+            f"проверка видит только то, чего касается проблема. Сверь её с описаниями проблем{closed}.\n"
+            "Если она неверна или проблема есть и в коде, и в тексте ответа, а второй записи о ней нет,\n"
+            "не возвращай JSON: скажи владельцу, он исправит это командой issue-type.")
+    if any(issue["concerns_reason"] for issue in issues):
+        parts.append("Пометка «указал владелец» — его решение, а не проверка. Если оно противоречит описанию\n"
+                     "проблемы, не возвращай JSON: скажи ему об этом.")
+    return "\n".join(parts)
 
 
 def _closed_issues(title: str, view: dict[str, Any]) -> str:
@@ -537,7 +543,7 @@ def _brief_issue(issue: dict[str, Any]) -> tuple[str, str]:
     text = " ".join(issue["description"].split())
     if len(text) > BRIEF_CHARS:
         text = f"{text[:BRIEF_CHARS]}… (сокращено, всего символов: {len(text)})"
-    return f"{issue['id']} ({_kind(issue)}):", text
+    return f"{issue['id']} ({'. '.join(part for part in (_kind(issue), issue['note']) if part)}):", text
 
 
 def _criteria(title: str, criteria: list[str]) -> str:

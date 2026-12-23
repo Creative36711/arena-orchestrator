@@ -477,6 +477,39 @@ class TestSaving(CliTestCase):
         draft.unlink()  # так и советует программа: сохранённый файл остаётся
         self.assertEqual(self.saved.read_text(encoding="utf-8") + "\n", self.prompt)
 
+    def test_interrupted_while_deleting_the_draft(self):
+        """Ctrl+C ровно тогда, когда программа удаляет черновик: он назван, а о готовом файле сказано."""
+        remove, saved = os.remove, f"Прервано. Файл {self.saved} сохранён."
+
+        def remove_and_interrupt(path):
+            remove(path)
+            raise KeyboardInterrupt
+
+        for name, removal, stays in (("удалить не успели", KeyboardInterrupt(), True),
+                                     ("уже удалён", remove_and_interrupt, False)):
+            with self.subTest(name), mock.patch("os.remove", side_effect=removal):
+                if os.name == "nt":  # черновик целиком стал готовым файлом, удалять нечего
+                    self.assert_saved()
+                else:
+                    code, message = self.save()
+                    self.assertEqual((code, message.startswith(saved)), (130, True), message)
+                    self.assertEqual(self.saved.read_text(encoding="utf-8") + "\n", self.prompt)
+                    if stays:
+                        left = self.assert_draft_reported(message, "удаление прервали", "правка одного меняет и другой")
+                        left.unlink()
+                    else:
+                        self.assertEqual((message, self.drafts()), (saved + "\n", []))
+                self.saved.unlink()
+            for error, code, start in self.NOT_SAVED:  # сначала не удалось сохранить, потом прервали и удаление
+                with self.subTest(name, code=code), mock.patch("os.fsync", side_effect=error), \
+                        mock.patch("os.remove", side_effect=removal):
+                    result, message = self.save()
+                    self.assertEqual((result, message.startswith(start), self.saved.exists()), (code, True, False))
+                    if stays:
+                        self.assert_draft_reported(message, "удаление прервали", "не передавайте его агенту").unlink()
+                    self.assertEqual(files_in(self.dir), self.before)
+        self.assert_saved()
+
     def test_draft_changed_by_someone_else_is_reported_and_not_deleted(self):
         publish, foreign = getattr(os, self.PUBLISH.removeprefix("os.")), "Чужие данные".encode()
 
@@ -548,18 +581,42 @@ class TestIssueCommands(CliTestCase):
         changed = self.ok_json("issue-type", *about, "--concerns", "text", "--reason", "Токен из примера")
         self.assertEqual((changed["concerns"], changed["concerns_reason"]), ("text", "Токен из примера"))
         self.assertIn("Причину прочитают агенты, в том числе независимый аудитор", changed["next_action"])
-        self.assertIn("| sec-1, пояснение владельца: Токен из примера\n", self.ok("prompt", "--project", "proj-a"))
-        self.assertIn("независимый аудитор", " ".join(self.ok("issue-type", "--help").split()))  # кто его прочитает
+        self.assertIn("| sec-1, почему владелец указал этот тип: Токен из примера\n",
+                      self.ok("prompt", "--project", "proj-a"))
+        self.refused("issue-explain", *about, text="--reason")
+        self.refused("issue-explain", *about, "--concerns", "text", "--reason", "Причина", text="--concerns")
+        explained = self.ok_json("issue-explain", *about, "--reason", "Токен отозван, źródło: ёж")
+        self.assertEqual({name: value for name, value in explained.items() if value != changed.get(name)},
+                         {"owner_explanation": "Токен отозван, źródło: ёж", "next_action": explained["next_action"]})
+        self.assertIn("| sec-1, пояснение владельца: Токен отозван, źródło: ёж\n",
+                      self.ok("prompt", "--project", "proj-a"))
+        for command in ("issue-type", "issue-explain"):  # кто прочитает слова владельца
+            self.assertIn("независимый аудитор", " ".join(self.ok(command, "--help").split()))
         changed = self.ok_json("issue-type", *about, "--concerns", "both", "--reason", "Токен есть и в app.py")
         self.assertEqual((changed["concerns"], changed["added_issue"]["concerns"]), ("text", "code"))
         self.refused("issue-type", *about, "--concerns", "both", "--reason", "Ещё раз", text="уже есть: sec-2")
+
+    def test_type_named_by_an_agent_is_confirmed_only_explicitly(self):
+        self.prepare()
+        self.ok("apply", "--file", self.answer_file("план"))
+        self.ok("apply", "--file", self.answer_file("код"))
+        self.ok("apply", "--file", self.answer_file("проверка", verdict="rework",
+                                                    critical_security_issues=[new_issue("Токен в app.py")]))
+        same = ("issue-type", "--project", "proj-a", "--issue", "sec-1", "--concerns", "code",
+                "--reason", "Токен отозван")
+        self.refused(*same, text="повторите команду с --confirm")
+        self.assertIn("агент", self.ok_json("status", "--project", "proj-a")["security_issues"][0]["concerns_set_by"])
+        confirmed = self.ok_json(*same, "--confirm")
+        self.assertEqual(confirmed["concerns_set_by"], "владелец; это его решение, а не проверка")
+        self.refused(*same, "--confirm", text="это ваше решение")
 
 
 class TestDocumentation(unittest.TestCase):
     def test_readme_mentions_every_command(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-        listed = re.findall(r"^    ([a-z-]+) ", run_cli("x.db", "--help").stdout, re.MULTILINE)
-        self.assertGreater(len(listed), 10)
+        # У длинного имени описание стоит на следующей строке.
+        listed = re.findall(r"^    ([a-z-]+)(?: |$)", run_cli("x.db", "--help").stdout, re.MULTILINE)
+        self.assertGreater(len(listed), 15)
         for command in listed:
             self.assertIn(command, readme)
 

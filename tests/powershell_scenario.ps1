@@ -145,10 +145,12 @@ try {
             $null = Invoke-Orchestrator 'pause', '--project', 'proj-ps'
             $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps' -Code 2
             $null = Invoke-Orchestrator 'resume', '--project', 'proj-ps'
-            $type = 'issue-type', '--project', 'proj-ps', '--issue', 'sec-1', '--concerns', 'code', '--reason', $said
-            $issue = Invoke-Orchestrator $type | ConvertFrom-Json
-            Confirm-That ($said.Equals($issue.concerns_reason)) 'пояснение владельца сохранено дословно'
+            $words = '--project', 'proj-ps', '--issue', 'sec-1', '--reason', $said
+            $null = Invoke-Orchestrator (@('issue-type', '--concerns', 'code') + $words) -Code 2
+            $issue = Invoke-Orchestrator (@('issue-explain') + $words) | ConvertFrom-Json
+            Confirm-That ($said.Equals($issue.owner_explanation)) 'пояснение владельца сохранено дословно'
             Confirm-That ($issue.status -eq 'open') 'само по себе оно проблему не закрыло'
+            Confirm-That ($issue.concerns_set_by.StartsWith('агент')) 'и не подтвердило тип, который назвал агент'
         }
     }
 

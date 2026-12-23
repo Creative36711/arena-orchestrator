@@ -162,25 +162,38 @@ class Store:
             return {"project": project, "mission": {**position, **_progress(conn, mission)},
                     "security_issues": issues, "next_action": next_action}
 
-    def set_issue_type(self, project_id: str, issue_id: str, concerns: str, reason: str) -> dict[str, Any]:
-        """Записать решение владельца, чего касается проблема, и его пояснение для агентов.
+    def set_issue_type(self, project_id: str, issue_id: str, concerns: str, reason: str, *,
+                       confirm: bool = False) -> dict[str, Any]:
+        """Записать решение владельца, чего касается проблема, и причину этого решения.
 
         Проблему в коде отнести к тексту нельзя: тогда её закрыла бы проверка, которая кода не видела. Если
-        она и там, и там (``BOTH``), появляется вторая запись: каждую закрывает своя проверка. Тот же тип с
-        новой причиной — тоже решение: так владелец подтверждает слова агента или сообщает, например, что
-        секрет отозван. Сама по себе запись ничего не закрывает.
+        она и там, и там (``BOTH``), появляется вторая запись: каждую закрывает своя проверка. Согласие со
+        словами агента — тоже решение, поэтому оно принимается только явно (``confirm``). Пояснение, которое
+        типа не касается, записывает ``explain_issue``.
         """
         require_choice(concerns, "concerns", (CODE, TEXT, BOTH))
         reason = require_text(reason, "reason")
         with self._write() as conn:
             issue = _issue(conn, project_id, issue_id)
-            if (issue["concerns"], issue["concerns_reason"]) == (concerns, reason):
-                raise StateError(f"У {issue_id} уже указано concerns: {concerns} с этой же причиной.")
+            others = _other_records(conn, project_id, issue)
+            if issue["concerns"] == concerns:
+                if issue["concerns_reason"]:
+                    raise StateError(f"У {issue_id} уже указано concerns: {concerns}, и это ваше решение. Пояснение к "
+                                     "проблеме записывает команда issue-explain.")
+                if not confirm:
+                    raise StateError(f"{issue_id} уже записана как {concerns}, но со слов агента. Подтвердить это — "
+                                     f"значит решить: {process.type_meaning(concerns, others)}, и предупреждать об "
+                                     "этом программа перестанет. Если вы сами сверили это с описанием, повторите "
+                                     "команду с --confirm. Если нужно только пояснение, запишите его командой "
+                                     "issue-explain: типа она не подтверждает.")
             if (issue["concerns"], concerns) == (CODE, TEXT):
                 raise StateError(f"{issue_id} касается кода: отнести её к тексту нельзя, иначе её закрыла бы проверка, "
                                  "которая кода не видела. Если она есть и в тексте, укажите both: появится вторая "
                                  "запись. Ложную тревогу закроет аудит карточки с кодом.")
+            process.require_area_kept(issue, concerns, others)
             details = {"issue": issue_id, "concerns": concerns, "previous": issue["concerns"], "reason": reason}
+            if concerns == issue["concerns"]:
+                details["confirmed"] = True
             if concerns == BOTH:
                 concerns = TEXT if issue["concerns"] == TEXT else CODE
                 details["added_issue"] = _add_second_record(conn, project_id, issue,
@@ -189,6 +202,20 @@ class Store:
                          " AND number = ?", (concerns, reason, project_id, _issue_number(issue_id)))
             _add_event(conn, project_id, None, "issue_type_set", details=details)
             return _type_report(conn, project_id, issue, details.get("added_issue"))
+
+    def explain_issue(self, project_id: str, issue_id: str, reason: str) -> dict[str, Any]:
+        """Записать пояснение владельца, например что секрет отозван. Тип и состояние проблемы оно не меняет."""
+        reason = require_text(reason, "reason")
+        with self._write() as conn:
+            if _issue(conn, project_id, issue_id)["owner_explanation"] == reason:
+                raise StateError(f"Последнее пояснение к {issue_id} уже такое.")
+            _add_event(conn, project_id, None, "issue_explained", details={"issue": issue_id, "reason": reason})
+            issue = _issue(conn, project_id, issue_id)
+            said = ["Пояснение записано. Тип проблемы оно не подтверждает и ничего не закрывает."]
+            if _active_mission(conn, project_id):
+                said.append("Если промпт текущего шага уже выдан, получите его заново: пояснения в нём ещё нет.")
+            said.append("Его прочитают агенты, в том числе независимый аудитор.")
+            return {**issue, "next_action": " ".join(said)}
 
     def history(self, project_id: str, limit: int = 50, *, for_auditor: bool = False) -> list[dict[str, Any]]:
         """События проекта, новые сверху, с полным текстом принятых ответов."""
@@ -209,18 +236,23 @@ class Store:
             return _step_record(conn, step, for_auditor)
 
     def issue_history(self, project_id: str, issue_id: str, *, for_auditor: bool = False) -> dict[str, Any]:
-        """Критичная проблема, решения владельца о ней и шаги, где её нашли и закрывали, с проверенным на них."""
+        """Критичная проблема, слова владельца о ней и шаги, где её нашли и закрывали, с проверенным на них."""
         with self._read() as conn:
             issue = _issue(conn, project_id, issue_id)
-            decisions, steps = [], dict.fromkeys(_checked_at(conn, issue["opened_step_id"])["step_ids"])
-            for row in conn.execute("SELECT id, answer_step_id, details_json FROM events WHERE project_id = ?"
-                                    " AND details_json LIKE ? ORDER BY id", (project_id, f'%"{issue_id}"%')).fetchall():
+            opened = _checked_at(conn, issue["opened_step_id"])
+            # Тексты, принятые раньше, нашедший тоже видел: проблема может быть в них.
+            steps = dict.fromkeys([*opened["accepted_texts"], *opened["step_ids"]])
+            words: dict[str, list[dict[str, Any]]] = {"owner_decisions": [], "owner_explanations": []}
+            for row in conn.execute("SELECT id, event_type, answer_step_id, details_json FROM events"
+                                    " WHERE project_id = ? AND details_json LIKE ? ORDER BY id",
+                                    (project_id, f'%"{issue_id}"%')).fetchall():
                 details = json.loads(row["details_json"])
                 if issue_id in (details.get("issue"), details.get("added_issue")):
-                    decisions += _events(conn, "events.id = ?", (row["id"],), for_auditor)
+                    kind = "owner_decisions" if _is_decision(row["event_type"], details) else "owner_explanations"
+                    words[kind] += _events(conn, "events.id = ?", (row["id"],), for_auditor)
                 elif issue_id in details.get("closed_security_issues", ()):  # закрывать могли не один раз
                     steps.update(dict.fromkeys(_checked_at(conn, row["answer_step_id"])["step_ids"]))
-            return {"issue": issue, "owner_decisions": decisions,
+            return {"issue": issue, **words,
                     "steps": [_step_record(conn, _step(conn, step_id), for_auditor) for step_id in steps]}
 
     # --- промпт и ответ ---------------------------------------------------------------------
@@ -378,21 +410,27 @@ def _open_issue(conn: sqlite3.Connection, view: dict[str, Any], issue: dict[str,
     return f"sec-{number}"
 
 
+def _other_records(conn: sqlite3.Connection, project_id: str, issue: dict[str, Any]) -> list[dict[str, Any]]:
+    """Другие записи той же проблемы."""
+    return [other for other in _load_issues(conn, project_id) if other["id"] in issue["same_as"]]
+
+
 def _add_second_record(conn: sqlite3.Connection, project_id: str, issue: dict[str, Any], concerns: str,
                        reason: str) -> str:
     """Записать ту же проблему для второй области. Где и когда её нашли, остаётся как в первой записи."""
-    records = {other["id"]: other for other in _load_issues(conn, project_id)}
-    for other_id in issue["same_as"]:
-        if records[other_id]["concerns"] == concerns:
-            raise StateError(f"Вторая запись об этой проблеме уже есть: {other_id}, concerns: {concerns}. Укажите тип "
-                             "и причину у каждой записи отдельно.")
+    for other in _other_records(conn, project_id, issue):
+        if process.area(other["concerns"]) == concerns:
+            raise StateError(f"Вторая запись об этой проблеме уже есть: {other['id']}, concerns: {other['concerns']}. "
+                             "Укажите тип у каждой записи отдельно.")
+    number = conn.execute("SELECT COUNT(*) FROM security_issues WHERE project_id = ?",
+                          (project_id,)).fetchone()[0] + 1
     conn.execute(
         "INSERT INTO security_issues (project_id, number, mission_id, card_id, description, concerns,"
         " concerns_reason, opened_step_id, opened_sha, opened_at)"
         " SELECT project_id, ?, mission_id, card_id, description, ?, ?, opened_step_id, opened_sha, opened_at"
         " FROM security_issues WHERE project_id = ? AND number = ?",
-        (len(records) + 1, concerns, reason, project_id, _issue_number(issue["id"])))
-    return f"sec-{len(records) + 1}"
+        (number, concerns, reason, project_id, _issue_number(issue["id"])))
+    return f"sec-{number}"
 
 
 def _type_report(conn: sqlite3.Connection, project_id: str, before: dict[str, Any],
@@ -400,18 +438,22 @@ def _type_report(conn: sqlite3.Connection, project_id: str, before: dict[str, An
     """Что изменило решение владельца и что делать дальше. Прошлые проверки и приёмка сами не повторяются."""
     issue = _issue(conn, project_id, before["id"])
     added = {"added_issue": _issue(conn, project_id, added_id)} if added_id else {}
-    said = []
+    said = [f"Появилась вторая запись — {added_id}."] if added else []
+    said.append(f"Ваше решение о {issue['id']}: "
+                f"{process.type_meaning(issue['concerns'], _other_records(conn, project_id, issue))}. Это ваше мнение, "
+                "а не проверка.")
     if (before["status"], issue["status"]) == ("closed", "open"):
         said.append(f"{issue['id']} снова открыта. Запись о закрытии и прошлая приёмка остались в истории, но заново "
                     "ничего не проверено.")
-    if added:
-        said.append(f"Появилась вторая запись — {added_id}. Каждую закрывает своя проверка.")
+    elif (before["status"], issue["status"]) == ("open", "closed"):
+        said.append(f"{issue['id']} снова считается закрытой и приёмке не мешает: после вашего решения засчитано "
+                    f"прежнее закрытие ({issue['closed_context']}). Новой проверки не было.")
     if _active_mission(conn, project_id):
         said.append("Если промпт текущего шага уже выдан, получите его заново: требования к ответу могли измениться.")
     elif added or issue["status"] == "open":
         said.append("Закрыть открытую проблему может только проверка в новой миссии: команда new-mission.")
-    else:
-        said.append(f"Решение записано, {issue['id']} остаётся закрытой.")
+    elif before["status"] == "closed":
+        said.append(f"{issue['id']} остаётся закрытой.")
     said.append("Причину прочитают агенты, в том числе независимый аудитор.")
     return {**issue, **added, "next_action": " ".join(said)}
 
@@ -528,34 +570,82 @@ def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, An
     мало: версии 0.2 принимали проверку любой карточки, а владелец мог исправить тип уже после закрытия.
     Записи одной и той же проблемы узнаются по шагу и дословно одинаковому описанию.
     """
+    decisions, explanations = _owner_words(conn, project_id)
     issues, same = [], {}
     for row in conn.execute("SELECT * FROM security_issues WHERE project_id = ? ORDER BY number", (project_id,)):
         issue = {"id": f"sec-{row['number']}", **{name: row[name] for name in row.keys()
                                                   if name not in ("project_id", "number")}}
-        checked = {}
-        for moment in ("opened", "closed"):
-            step_id = row[f"{moment}_step_id"]
-            checked[moment] = _checked_at(conn, step_id) if step_id else {}
-            issue.update({f"{moment}_{name}": checked[moment].get(name) for name in ("sha", "repo_sha", "context")})
+        opened = _checked_at(conn, row["opened_step_id"])
+        closed = _checked_at(conn, row["closed_step_id"]) if row["closed_step_id"] else {}
+        for moment, checked in (("opened", opened), ("closed", closed)):
+            issue.update({f"{moment}_{name}": checked.get(name) for name in ("sha", "repo_sha", "context")})
+        issue["opened_text_steps"] = [*opened["accepted_texts"], *opened["texts"]]
+        if opened["accepted_texts"]:
+            issue["opened_context"] += "; видел и тексты, принятые раньше, — из шага " + ", из шага ".join(
+                opened["accepted_texts"])
+        decided = decisions.get(issue["id"], [])
+        issue["concerns_reason"] = decided[-1]["reason"] if decided else None
         issue["concerns_set_by"] = (
-            None if issue["concerns"] == UNCLEAR else "владелец" if issue["concerns_reason"] else
+            None if issue["concerns"] == UNCLEAR else "владелец; это его решение, а не проверка" if decided else
             "агент; программа этого не проверяла, сверьте с описанием")
+        issue["owner_explanation"] = explanations.get(issue["id"])
         issue["note"] = None
         if issue["status"] == "closed":
-            if not audit_checks(issue["closed_sha"] is not None, issue["concerns"]):
+            by_code = issue["closed_sha"] is not None
+            if audit_checks(by_code, issue["concerns"]):
+                restored = any(said["event_id"] > closed["event_id"] and not audit_checks(by_code, said["previous"])
+                               for said in decided)
+                place = _seen_before(conn, opened, closed)
+                issue["note"] = ". ".join([
+                    *(["Прежнее закрытие засчитано после решения владельца о типе, новой проверки не было"]
+                      if restored else []),
+                    *([f"Закрыта на {place}: возможно, это ложная тревога, но исправление не доказано"]
+                      if place else [])]) or None
+            else:
                 issue["status"] = "open"
                 issue["note"] = "Прежнее закрытие не засчитано: " + (
-                    "проверяли только код, а проблема в тексте" if issue["closed_sha"] else
+                    "проверяли только код, а проблема в тексте" if by_code else
                     "проверяли только текст, а проблема есть или может быть в коде")
-            elif _same_result(conn, **checked):
-                issue["note"] = (f"Закрыта на том же {'коммите' if issue['closed_sha'] else 'тексте'}, где её нашли: "
-                                 "возможно, это ложная тревога, но исправление не доказано")
         issues.append(issue)
         same.setdefault((issue["opened_step_id"], issue["description"]), []).append(issue["id"])
     for issue in issues:
-        issue["same_as"] = [other for other in same[issue["opened_step_id"], issue["description"]]
-                            if other != issue["id"]]
+        records = same[issue["opened_step_id"], issue["description"]]
+        issue["same_as"] = [other for other in records if other != issue["id"]]
+        # Версия 0.3.1 позволяла исправить тип одной из двух записей так, что другая область оставалась без проверки.
+        if (any(said["concerns"] == BOTH for said in decisions.get(issue["id"], ()))
+                and len({process.area(other["concerns"]) for other in issues if other["id"] in records}) == 1):
+            place = "тексте" if process.area(issue["concerns"]) == CODE else "коде"
+            closing = issue["note"] or ("Закрыта" if issue["status"] == "closed" else "")
+            issue["note"] = (f"{closing}{'. ' if closing else ''}Владелец указал, что она есть и в {place}, но записи "
+                             "об этом нет, и проверки никто не потребует. Вернёт запись команда issue-type с "
+                             "--concerns both")
     return issues
+
+
+def _is_decision(event_type: str, said: dict[str, Any]) -> bool:
+    """Решил ли владелец, чего касается проблема: указал новый тип, ``both`` или явно подтвердил прежний.
+
+    Версия 0.3.1 записывала пояснение как повтор прежнего типа. Подтверждал ли его владелец, по такой записи не
+    узнать, поэтому решением она не считается.
+    """
+    return event_type == "issue_type_set" and (said["concerns"] != said["previous"] or said.get("confirmed", False))
+
+
+def _owner_words(conn: sqlite3.Connection,
+                 project_id: str) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    """Что владелец сказал о каждой проблеме: все решения о типе по порядку и последнее пояснение."""
+    decisions: dict[str, list[dict[str, Any]]] = {}
+    explanations: dict[str, str] = {}
+    for row in conn.execute("SELECT id, event_type, details_json FROM events WHERE project_id = ?"
+                            " AND event_type IN ('issue_type_set', 'issue_explained') ORDER BY id", (project_id,)):
+        said = {**json.loads(row["details_json"]), "event_id": row["id"]}
+        decided = _is_decision(row["event_type"], said)
+        for issue_id in (said["issue"], *([said["added_issue"]] if "added_issue" in said else [])):
+            if decided:
+                decisions.setdefault(issue_id, []).append(said)
+            else:
+                explanations[issue_id] = said["reason"]
+    return decisions, explanations
 
 
 def _issue(conn: sqlite3.Connection, project_id: str, issue_id: str) -> dict[str, Any]:
@@ -570,15 +660,16 @@ def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
     """Что проверяли на шаге: где именно, результаты каких шагов, SHA кода и состояние репозитория.
 
     У текста своего SHA нет. ``repo_sha`` — коммит, с которым его сверяли, а не SHA самого текста.
+    ``texts`` — шаги с проверенными текстами, ``accepted_texts`` — с принятыми раньше: их только показали.
     """
-    event = conn.execute("SELECT mission_id, stage_from, details_json FROM events WHERE answer_step_id = ?",
+    event = conn.execute("SELECT id, mission_id, stage_from, details_json FROM events WHERE answer_step_id = ?",
                          (step_id,)).fetchone()
     details = json.loads(event["details_json"])
+    passed = [json.loads(row["details_json"]) for row in conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'auditor_pass' AND id < ?"
+        " ORDER BY id", (event["mission_id"], event["id"]))]
     if event["stage_from"] == process.FINAL:
-        role, repo_sha = "итоговая приёмка", details["sha"]
-        results = [json.loads(row["details_json"]) for row in conn.execute(
-            "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'auditor_pass' ORDER BY id",
-            (event["mission_id"],))]
+        role, repo_sha, results, passed = "итоговая приёмка", details["sha"], passed, []
     else:
         role, results = "проверка", [details]
         repo_sha = details["sha"] or json.loads(conn.execute(
@@ -591,17 +682,22 @@ def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
         for result in results]
     if sha is None and repo_sha:
         described.append(f"состояние репозитория для сверки — {repo_sha}")
-    return {"sha": sha, "repo_sha": repo_sha, "step_ids": [*(item["audited_step_id"] for item in results), step_id],
+    texts, accepted_texts = ([item["audited_step_id"] for item in items if not item["sha"]]
+                             for items in (results, passed))
+    return {"event_id": event["id"], "sha": sha, "repo_sha": repo_sha, "texts": texts, "accepted_texts": accepted_texts,
+            "step_ids": [*(item["audited_step_id"] for item in results), step_id],
             "context": f"миссия {event['mission_id']}, {role} на шаге {step_id}: {'; '.join(described)}"}
 
 
-def _same_result(conn: sqlite3.Connection, opened: dict[str, Any], closed: dict[str, Any]) -> bool:
-    """Закрыли ли проблему там же, где нашли: на том же коммите или на дословно таком же тексте."""
+def _seen_before(conn: sqlite3.Connection, opened: dict[str, Any], closed: dict[str, Any]) -> str | None:
+    """Где закрыли проблему, если то же самое видел уже нашедший её: на том же коммите или таком же тексте."""
     if closed["sha"]:
-        return closed["sha"] == opened["repo_sha"]
-    before, after = ({_payload(conn, step_id).get("result_text") for step_id in checked["step_ids"][:-1]}
-                     for checked in (opened, closed))
-    return after <= before
+        return "том же коммите, где её нашли" if closed["sha"] == opened["repo_sha"] else None
+    checked, shown, now = ({_payload(conn, step_id)["result_text"] for step_id in step_ids}
+                           for step_ids in (opened["texts"], opened["accepted_texts"], closed["texts"]))
+    if now <= checked:
+        return "том же тексте, где её нашли"
+    return "тексте, который приняли ещё до того, как её нашли" if now <= shown else None
 
 
 def _payload(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:

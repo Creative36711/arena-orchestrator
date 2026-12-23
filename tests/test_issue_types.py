@@ -21,7 +21,7 @@ class IssueTestCase(StoreTestCase):
         """Закончить текущую миссию отказом или остановкой и начать следующую с такими карточками."""
         if self.stage() == "awaiting_final_acceptance":
             self.apply(decision="reject", remarks=["Есть открытая критичная проблема"])
-        elif self.stage() != "stopped":
+        elif self.stage() not in ("stopped", "completed"):
             self.store.stop_mission("proj-a", "Меняем план")
         self.store.new_mission("proj-a", "Следующая цель", BASE)
         return self.apply(cards=list(cards))
@@ -58,7 +58,7 @@ class TestCodeIssueAndTextCard(IssueTestCase):
 
     def test_text_audit_cannot_close_it_formally(self):
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("которые эта карточка НЕ проверяет:\n| sec-1 (касается кода; миссия mission-a", prompt)
+        self.assertIn("НЕ проверяет:\n| sec-1 (касается кода — со слов агента; миссия mission-a", prompt)
         self.assertIn(f"SHA {self.found_on}", prompt)
         self.assertEqual(template_of(prompt)["resolved_security_issues"], [])
         self.assert_answer_refused(self.answer(resolved_security_issues=FORMAL), "sec-1 — карточка этого не проверяет",
@@ -80,7 +80,9 @@ class TestCodeIssueAndTextCard(IssueTestCase):
 
     def test_later_fix_checked_at_the_exact_sha_closes_it_and_completes_the_mission(self):
         self.apply()
-        self.assertNotIn("warning", self.next_mission(card("text", code_change=False), card("fix")))
+        warning = self.next_mission(card("text", code_change=False), card("fix"))["warning"]
+        self.assertIn("обязан закрыть аудит первой подходящей карточки: sec-1 — fix.", warning)
+        self.assertNotIn("В плане нет карточки", warning)
         self.apply()
         self.assertNotIn("подходящей карточки нет", self.apply()["warning"])
         self.assertIn("Устрани их в этом же шаге", self.store.next_prompt("proj-a"))
@@ -200,16 +202,20 @@ class TestUnclearIssue(IssueTestCase):
                                    ValidationError)
         found = self.apply(**REWORK, critical_security_issues=self.unclear)
         self.assertIn("не закрывает критичные проблемы: новые из этого ответа", found["warning"])
+        self.assertIsNone(self.issue()["concerns_set_by"])
         self.apply()
         self.assertIn("НЕ проверяет:\n| sec-1 (неясно, чего касается", self.store.next_prompt("proj-a"))
         self.assert_answer_refused(self.answer(resolved_security_issues=FORMAL), "не проверяет", ValidationError)
         self.apply()
         self.assert_answer_refused(self.answer(), "sec-1", ValidationError)
         self.next_mission(card("fix"))
-        self.assertIn("Неясную сначала найди. Если в коде её нет, напиши об этом", self.store.next_prompt("proj-a"))
+        self.assertIn("Неясную сначала найди. Если в коде её нет, напиши ему и об этом",
+                      self.store.next_prompt("proj-a"))
         self.apply()
         self.assertIn("Неясную закрывай, только если выяснил, где она", self.store.next_prompt("proj-a"))
-        self.assertEqual(self.apply()["closed_security_issues"], ["sec-1"])
+        closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+        self.assertIn("Проверка кода закрыла sec-1, но нет ли проблемы и в тексте", closed["warning"])
         self.assertEqual(self.apply()["status"], "completed")
 
     def test_owner_may_say_that_it_is_only_in_the_text(self):
@@ -222,7 +228,7 @@ class TestUnclearIssue(IssueTestCase):
         self.assertIn("получите его заново", changed["next_action"])
         self.assert_answer_refused(issued, "(sec-1)", ValidationError)
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("указал владелец: Токен вымышленный, взят из примера в отчёте", prompt)
+        self.assertIn("| sec-1, пояснение владельца: Токен вымышленный, взят из примера в отчёте\n", prompt)
         fresh = self.answer()
         self.assertEqual(fresh["step_id"], issued["step_id"])
         self.assertEqual(self.store.apply_result(fresh)["closed_security_issues"], ["sec-1"])
@@ -240,10 +246,11 @@ class TestUnclearIssue(IssueTestCase):
             with self.subTest(issue=issue, concerns=concerns, reason=reason):
                 self.assert_refused(lambda: self.store.set_issue_type("proj-a", issue, concerns, reason), text,
                                     ValidationError)
-        self.store.set_issue_type("proj-a", "sec-1", "code", "Токен настоящий, он из app.py")
+        said = "Токен настоящий, он из app.py"
+        self.store.set_issue_type("proj-a", "sec-1", "code", said)
         for concerns, text in (("text", "отнести её к тексту нельзя"), ("code", "уже указано")):
             with self.subTest(concerns=concerns):
-                self.assert_refused(lambda: self.store.set_issue_type("proj-a", "sec-1", concerns, "Причина"), text,
+                self.assert_refused(lambda: self.store.set_issue_type("proj-a", "sec-1", concerns, said), text,
                                     StateError)
 
     def test_correcting_the_type_reopens_an_issue_closed_by_the_wrong_check(self):
@@ -256,10 +263,397 @@ class TestUnclearIssue(IssueTestCase):
         self.assertEqual((issue["status"], issue["closed_basis"]), ("open", basis))  # само закрытие не стёрто
         self.assertIn("Прежнее закрытие не засчитано: проверяли только текст", issue["note"])
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("|   Прежнее закрытие не засчитано: проверяли только текст", prompt)
+        self.assertIn("| sec-1. Прежнее закрытие не засчитано: проверяли только текст", prompt)
         self.assert_answer_refused(self.answer(), "(sec-1)", ValidationError)
         self.next_mission(card("fix"))
         self.fix_code_and_finish()
+
+
+class TestTypeNamedByAnAgent(IssueTestCase):
+    """Тип со слов агента — не факт. Программа говорит об этом везде, где его показывает, а решает владелец."""
+
+    DOUBT = "Пометка «со слов агента» — не установленный факт"
+
+    def setUp(self):
+        """Проблему в коде аудитор отнёс к тексту."""
+        super().setUp()
+        self.start([card("report", code_change=False)])
+        self.apply()
+        self.found = self.apply(**REWORK, critical_security_issues=[
+            new_issue("app.py, строка 10: eval от ввода", "text")])
+
+    def finish(self):
+        while self.stage() != "completed":
+            self.apply()
+
+    def test_doubt_is_shown_in_status_and_in_every_prompt(self):
+        self.assertIn("программа его не проверяла: сверьте его с описанием", self.found["warning"])
+        question = {"verdict": "clarification", "clarification_question": "Что проверять?"}
+        for role, answer in (("Executor", {}), ("независимый Auditor", question), ("Reviewer — разъяснение", {}),
+                             ("независимый Auditor", {}), ("Reviewer — итоговая приёмка", {})):
+            with self.subTest(role=role):
+                prompt = self.store.next_prompt("proj-a")
+                self.assertTrue(prompt.startswith(f"Роль: {role}"))
+                self.assertIn("| sec-1 (касается текста — со слов агента; ", prompt)
+                self.assertIn(self.DOUBT, prompt)
+                self.assertIn("программа этого не проверяла", self.issue()["concerns_set_by"])
+                self.apply(**answer)
+        self.assertEqual((self.stage(), self.issue()["status"]), ("completed", "closed"))
+        self.assertIn("программа этого не проверяла", self.issue()["concerns_set_by"])  # закрытие тип не доказывает
+
+    def test_closing_reminds_what_the_check_did_not_see(self):
+        self.apply()
+        closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+        self.assertIn("Проверка текста закрыла sec-1, но нет ли проблемы и в коде, она не видела", closed["warning"])
+        self.assertIn("--concerns both", closed["warning"])
+
+    def test_reminder_names_only_what_was_closed(self):
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[new_issue("В run() есть eval", "code")])
+        self.apply()
+        self.assertIn("Проверка текста закрыла sec-1, но", self.apply()["warning"])
+        self.assertEqual(self.issues(), {"sec-1": "closed", "sec-2": "open"})
+
+    def test_two_records_of_one_area_do_not_cover_the_other(self):
+        self.start([card("report", code_change=False)], "proj-b", "mission-b")
+        self.apply("proj-b")
+        self.apply("proj-b", **REWORK, critical_security_issues=[new_issue("Ключ", "text")] * 2)
+        self.apply("proj-b")
+        self.assertIn("Проверка текста закрыла sec-1, sec-2, но", self.apply("proj-b")["warning"])
+
+    def test_owner_is_warned_about_a_type_named_at_the_acceptance(self):
+        for concerns, expected in (("text", "отнесена только к тексту"), ("code", "отнесена только к коду")):
+            with self.subTest(concerns=concerns):
+                project = f"p-{concerns}"
+                self.start([card("report", code_change=False)], project, f"m-{concerns}")
+                for _ in range(2):
+                    self.apply(project)
+                found = [new_issue("Ключ", concerns)]
+                rejected = self.apply(project, decision="reject", critical_security_issues=found)
+                self.assertEqual(rejected["status"], "stopped")
+                self.assertIn(expected, rejected["warning"])
+
+    def test_issue_found_and_closed_at_commits_needs_no_reminder(self):
+        self.start([card("code")], "proj-b", "mission-b")
+        self.apply("proj-b")
+        self.assertNotIn("warning", self.apply("proj-b", **REWORK, critical_security_issues=[new_issue("Токен")]))
+        self.apply("proj-b")
+        closed = self.apply("proj-b")
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+        self.assertNotIn("warning", closed)
+
+    def test_doubt_is_shown_to_the_planner_of_the_next_mission(self):
+        self.store.stop_mission("proj-a", "Новый план")
+        self.store.new_mission("proj-a", "Дальше", BASE)
+        self.assertIn(self.DOUBT, self.store.next_prompt("proj-a"))
+
+    def test_owner_decision_replaces_the_doubt(self):
+        self.store.set_issue_type("proj-a", "sec-1", "text", "eval есть только в примере из отчёта")
+        self.assertEqual(self.issue()["concerns_set_by"], "владелец")
+        for _ in range(3):
+            prompt = self.store.next_prompt("proj-a")
+            self.assertIn("| sec-1 (касается текста — указал владелец; ", prompt)
+            self.assertIn("| sec-1, пояснение владельца: eval есть только в примере из отчёта\n", prompt)
+            self.assertNotIn(self.DOUBT, prompt)
+            self.assertNotIn("issue-type", self.apply().get("warning", ""))  # решение принято, напоминать не о чем
+        self.assertEqual(self.stage(), "completed")
+
+    def test_correction_after_acceptance_opens_the_issue_and_repeats_nothing(self):
+        self.finish()
+        self.assertNotIn("проблемы", self.store.status("proj-a")["next_action"])
+        closing, history = self.issue(), self.store.history("proj-a")
+        changed = self.store.set_issue_type("proj-a", "sec-1", "code", "app.py — это код")
+        self.assertIn("sec-1 снова открыта", changed["next_action"])
+        self.assertIn("заново ничего не проверено", changed["next_action"])
+        self.assertIn("new-mission", changed["next_action"])
+        status = self.store.status("proj-a")
+        self.assertEqual((status["mission"]["status"], self.issues()), ("completed", {"sec-1": "open"}))
+        self.assertIn("проблемы открыты: sec-1. Приёмка этого не учитывала и не повторялась", status["next_action"])
+        for name in ("closed_step_id", "closed_basis", "closed_at"):  # запись о прежнем закрытии цела
+            self.assertEqual(self.issue()[name], closing[name])
+        self.assertEqual(self.store.history("proj-a")[1:], history)
+        self.next_mission(card("fix"))
+        self.fix_code_and_finish()
+
+    def test_open_issue_is_announced_when_the_mission_is_stopped(self):
+        self.store.stop_mission("proj-a", "Новый план")
+        self.assertIn("перейдут в неё: sec-1", self.store.status("proj-a")["next_action"])
+
+
+class TestIssueInBothPlaces(IssueTestCase):
+    """Проблема и в коде, и в тексте — это две записи: каждую закрывает проверка, которая это место видит."""
+
+    def leak_called_code(self):
+        """Утечку в тексте аудитор отнёс к коду: проверка кода закрыла бы её, не увидев текста."""
+        self.start([card("report", code_change=False)])
+        self.text = self.answer(result_text="Ключ сервиса: abc")
+        self.store.apply_result(self.text)
+        self.found = self.answer(critical_security_issues=[new_issue("Ключ сервиса в отчёте")])
+        return self.store.apply_result(self.found)
+
+    def test_mission_is_accepted_only_after_both_checks(self):
+        self.assertIn("самого текста при этом никто не увидит", self.leak_called_code()["warning"])
+        self.next_mission(card("fix"), card("report", code_change=False))
+        changed = self.store.set_issue_type("proj-a", "sec-1", "both", "Ключ и в отчёте, и в config.py")
+        self.assertEqual((changed["id"], changed["added_issue"]["id"]), ("sec-1", "sec-2"))
+        first, second = self.issue(1), self.issue(2)
+        self.assertEqual((first["concerns"], second["concerns"]), ("code", "text"))
+        self.assertEqual((first["same_as"], second["same_as"]), (["sec-2"], ["sec-1"]))
+        own = ("id", "concerns", "same_as")
+        self.assertEqual({name: value for name, value in first.items() if name not in own},
+                         {name: value for name, value in second.items() if name not in own})
+
+        self.apply()
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("которые проверяет эта карточка:\n| sec-1 (", prompt)
+        self.assertIn("НЕ проверяет:\n| sec-2 (", prompt)
+        self.assertIn("| sec-1, та же проблема в другой записи: sec-2\n", prompt)
+        checked = [{"id": issue_id, "basis": "Ключа нет"} for issue_id in ("sec-1", "sec-2")]
+        self.assert_answer_refused(self.answer(resolved_security_issues=checked),
+                                   "sec-2 — карточка этого не проверяет", ValidationError)
+        self.assertEqual(self.apply()["closed_security_issues"], ["sec-1"])
+        self.assertEqual(self.issues(), {"sec-1": "closed", "sec-2": "open"})
+        self.apply(result_text="Отчёт без ключа")
+        self.assertIn("которые проверяет эта карточка:\n| sec-2 (", self.store.next_prompt("proj-a"))
+        closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-2"])
+        self.assertNotIn("warning", closed)  # обе области проверены
+        self.assertEqual(self.apply()["status"], "completed")
+
+    def test_check_of_the_code_alone_does_not_let_the_mission_through(self):
+        self.leak_called_code()
+        self.next_mission(card("fix"))
+        self.apply()
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("самого текста здесь нет", prompt)
+        self.assertIn("владелец запишет это командой issue-type", prompt)
+        closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+        self.assertIn("Проверка кода закрыла sec-1, но нет ли проблемы и в тексте", closed["warning"])
+        self.store.set_issue_type("proj-a", "sec-1", "both", "Ключ был в отчёте")
+        self.assertEqual(self.issues(), {"sec-1": "closed", "sec-2": "open"})
+        self.assert_answer_refused(self.answer(), "(sec-2)", ValidationError)
+        self.next_mission(card("report", code_change=False))
+        self.apply(result_text="Отчёт без ключа")
+        self.assertEqual(self.apply()["closed_security_issues"], ["sec-2"])
+        self.assertEqual(self.apply()["status"], "completed")
+
+    def test_added_record_leads_to_the_text_and_the_state_it_was_checked_against(self):
+        self.leak_called_code()
+        self.store.set_issue_type("proj-a", "sec-1", "both", "Ключ был в отчёте")
+        self.next_mission(card("report", code_change=False))  # проблема перешла из прошлой миссии
+        self.apply(result_text="Отчёт без ключа")
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn(f"текст из шага {self.text['step_id']}; состояние репозитория для сверки — {BASE})", prompt)
+        self.assertIn("history --issue <id> --for-auditor", prompt)
+        for issue_id in ("sec-1", "sec-2"):
+            with self.subTest(issue=issue_id):
+                record = self.store.issue_history("proj-a", issue_id, for_auditor=True)
+                self.assertEqual([step["step_id"] for step in record["steps"]],
+                                 [self.text["step_id"], self.found["step_id"]])
+                self.assertEqual(record["steps"][0]["events"][0]["answer"]["result_text"], "Ключ сервиса: abc")
+                self.assertEqual(record["issue"]["opened_repo_sha"], BASE)
+                self.assertEqual([event["details"] for event in record["owner_decisions"]], [
+                    {"issue": "sec-1", "concerns": "both", "previous": "code", "reason": "Ключ был в отчёте",
+                     "added_issue": "sec-2"}])
+
+    def test_second_record_is_added_once_whatever_the_first_one_was(self):
+        for concerns, kept, added in (("code", "code", "text"), ("text", "text", "code"), ("unclear", "code", "text")):
+            with self.subTest(concerns=concerns):
+                project = f"from-{concerns}"
+                self.start([card("report", code_change=False)], project, f"m-{concerns}")
+                self.apply(project)
+                self.apply(project, **REWORK, critical_security_issues=[new_issue("Ключ", concerns)])
+                changed = self.store.set_issue_type(project, "sec-1", "both", "Есть и там, и там")
+                self.assertEqual((changed["concerns"], changed["added_issue"]["concerns"]), (kept, added))
+                for issue_id, other in (("sec-1", "sec-2"), ("sec-2", "sec-1")):
+                    self.assert_refused(lambda: self.store.set_issue_type(project, issue_id, "both", "Ещё раз"),
+                                        f"уже есть: {other}", StateError)
+                self.assertEqual(self.issues(project), {"sec-1": "open", "sec-2": "open"})
+
+    def test_closing_of_the_first_record_does_not_cover_the_second(self):
+        self.start([card("report", code_change=False)])
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[new_issue("Ключ", "text")])
+        self.apply(result_text="Отчёт без ключа")
+        self.apply()
+        self.store.set_issue_type("proj-a", "sec-1", "both", "Ключ и в config.py")
+        self.assertEqual(self.issues(), {"sec-1": "closed", "sec-2": "open"})
+        self.assertEqual([self.issue(2)[name] for name in ("closed_step_id", "closed_basis", "closed_at")], [None] * 3)
+        self.assert_answer_refused(self.answer(), "(sec-2)", ValidationError)
+
+    def test_issue_in_a_text_found_by_a_check_of_the_code(self):
+        self.start([card("report", code_change=False), card("code")])
+        for _ in range(3):
+            self.apply()
+        self.apply(**REWORK, critical_security_issues=[new_issue("Ключ в отчёте", "text")])
+        self.assertIsNotNone(self.issue()["opened_sha"])
+        self.next_mission(card("report", code_change=False))
+        self.apply(result_text="Отчёт без ключа")
+        self.assertIn("закрыла sec-1, но нет ли проблемы и в коде, она не видела", self.apply()["warning"])
+
+    def test_agent_may_record_both_at_once(self):
+        self.start([card("report", code_change=False)])
+        self.apply()
+        self.assertIn("запиши её дважды", self.store.next_prompt("proj-a"))
+        found = self.apply(**REWORK, critical_security_issues=[new_issue("Ключ", "code"), new_issue("Ключ", "text")])
+        self.assertNotIn("Тип назвал агент", found["warning"])  # закрывающие проверки увидят оба места
+        self.assertEqual([self.issue(number)["same_as"] for number in (1, 2)], [["sec-2"], ["sec-1"]])
+        self.apply(result_text="Отчёт без ключа")
+        closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-2"])
+        self.assertNotIn("она не видела", closed["warning"])
+        self.next_mission(card("fix"))
+        self.apply()
+        self.assertNotIn("самого текста здесь нет", self.store.next_prompt("proj-a"))  # им занята вторая запись
+        closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+        self.assertNotIn("warning", closed)
+
+
+class TestOwnerExplanation(IssueTestCase):
+    def test_revoked_secret_is_told_to_the_auditor_but_closes_nothing(self):
+        self.start([card("code")])
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[new_issue("Токен в истории git")])
+        self.assertIn("его нужно отозвать", self.store.next_prompt("proj-a"))
+        self.apply()
+        self.assertIn("попроси владельца отозвать секрет", self.store.next_prompt("proj-a"))
+        said = ["Токен отозван", "Токен отозван, запросов с ним в журнале сервиса нет"]
+        for reason in said:
+            changed = self.store.set_issue_type("proj-a", "sec-1", "code", reason)
+            self.assertEqual((changed["status"], changed["concerns_reason"]), ("open", reason))
+            prompt = self.store.next_prompt("proj-a")
+            self.assertIn(f"| sec-1, пояснение владельца: {reason}\n", prompt)
+            self.assertIn("Пояснение владельца — не проверка", prompt)
+            self.assertIn("не закрывай, даже если владелец принял риск", prompt)
+        self.assert_refused(lambda: self.store.set_issue_type("proj-a", "sec-1", "code", said[-1]),
+                            "с этой же причиной", StateError)
+        self.assert_answer_refused(self.answer(resolved_security_issues=[]), "не подтверждено закрытие",
+                                   ValidationError)  # слов владельца для закрытия мало
+        self.assertEqual(self.apply()["closed_security_issues"], ["sec-1"])
+        self.assertEqual(self.issue()["closed_basis"], "Проверено запуском")  # основание — слова аудитора
+        for for_auditor in (False, True):  # решения, которые заменили в промпте, остались в истории
+            record = self.store.issue_history("proj-a", "sec-1", for_auditor=for_auditor)
+            self.assertEqual([event["details"]["reason"] for event in record["owner_decisions"]], said)
+
+
+class TestWhichCardClosesTheIssue(IssueTestCase):
+    """Проблему обязан закрыть аудит первой подходящей карточки, даже если карточка о другом."""
+
+    def assert_stuck(self):
+        """Честно получить pass карточка не может: проблему она не устранила, а без закрытия будет отказ."""
+        self.apply()
+        self.assert_answer_refused(self.answer(resolved_security_issues=[]), "не подтверждено закрытие",
+                                   ValidationError)
+
+    def test_owner_is_warned_about_the_order_of_cards_and_the_way_out_works(self):
+        report, other = card("report", code_change=False), card("other", code_change=False)
+        self.start([report])
+        self.apply()
+        self.apply(**REWORK, critical_security_issues=[new_issue("Ключ в отчёте", "text")])
+        self.store.stop_mission("proj-a", "Новый план")
+        self.store.new_mission("proj-a", "Дальше", BASE)
+        self.assertIn("Закрыть её обязан аудит первой же такой карточки", self.store.next_prompt("proj-a"))
+        warning = self.apply(cards=[other, report])["warning"]
+        for text in ("обязан закрыть аудит первой подходящей карточки: sec-1 — other.", "командой stop"):
+            self.assertIn(text, warning)
+        self.assert_stuck()
+        self.assertIn("sec-1 — report.", self.next_mission(report, other)["warning"])
+        for closed in (["sec-1"], []):
+            self.apply(result_text="Отчёт без ключа")
+            self.assertEqual(self.apply()["closed_security_issues"], closed)
+        self.assertEqual(self.apply()["status"], "completed")
+
+    def test_plan_without_open_issues_needs_no_warning(self):
+        self.start([card("report", code_change=False)])
+        self.store.stop_mission("proj-a", "Новый план")
+        self.assertNotIn("warning", self.next_mission(card("report", code_change=False)))
+
+    def test_issue_in_an_accepted_text_has_a_way_out(self):
+        first, second = card("report1", code_change=False), card("report2", code_change=False)
+        self.start([first, second])
+        for _ in range(3):
+            self.apply()
+        self.assertIn("назови эту карточку", self.store.next_prompt("proj-a"))
+        warning = self.apply(**REWORK, critical_security_issues=[new_issue("Ключ в report1", "text")])["warning"]
+        for text in ("в уже принятом тексте (report1)", "обязан аудит карточки report2", "командой stop"):
+            self.assertIn(text, warning)
+        self.assertIn("Если проблема в другом тексте и твой его не заменит", self.store.next_prompt("proj-a"))
+        self.assert_stuck()
+        self.assertIn("тот текст должна заменить другая\nкарточка", self.store.next_prompt("proj-a"))
+        self.next_mission(first, second)
+        for closed in (["sec-1"], []):
+            self.apply(result_text="Отчёт без ключа")
+            self.assertEqual(self.apply()["closed_security_issues"], closed)
+        self.assertEqual(self.apply()["status"], "completed")
+
+    def test_way_out_depends_on_the_cards_that_are_left(self):
+        text, code = card("report1", code_change=False), card("code")
+        for number, (name, cards, concerns, expected) in enumerate((
+                ("дальше есть текст", [text, code, card("report2", code_change=False)], "text",
+                 "обязан аудит карточки report2"),
+                ("дальше текста нет", [text, code], "text", "В новой миссии она должна идти первой"),
+                ("принятых текстов нет", [code, text], "text", None),
+                ("проблема в коде", [text, card("report2", code_change=False)], "code", None))):
+            with self.subTest(name):
+                self.start(cards, f"p-{number}", f"m-{number}")
+                for _ in range(3):
+                    self.apply(f"p-{number}")
+                leak = [new_issue("Ключ", concerns)]
+                warning = self.apply(f"p-{number}", **REWORK, critical_security_issues=leak)["warning"]
+                self.assertEqual("в уже принятом тексте (report1)" in warning, expected is not None)
+                self.assertEqual("в уже принятом тексте" in warning, expected is not None)
+                self.assertIn(expected or "Новая проблема отнесена только к", warning)
+
+
+class TestClosedWhereItWasFound(IssueTestCase):
+    """Закрытие без изменений возможно — например, ложная тревога, — но исправлением его называть нельзя."""
+
+    def assert_noted(self, closed, where):
+        note = f"Закрыта на том же {where}, где её нашли: возможно, это ложная тревога, но исправление не доказано"
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+        self.assertIn(f"sec-1: {note}.", closed["warning"])
+        self.assertEqual((self.issue()["status"], self.issue()["note"]), ("closed", note))
+        self.assertIn(f"| sec-1. {note} (миссия ", self.store.next_prompt("proj-a"))
+        self.assertEqual(self.apply()["status"], "completed")
+
+    def test_same_commit_in_the_next_mission(self):
+        self.start([card("code")])
+        result = self.answer()
+        self.store.apply_result(result)
+        self.apply()
+        self.apply(decision="reject", critical_security_issues=[new_issue(LEAK)])
+        self.next_mission(card("fix"))
+        self.apply(sha=result["sha"])
+        self.assert_noted(self.apply(), "коммите")
+
+    def test_same_text_sent_again(self):
+        self.start([card("report", code_change=False)])
+        self.apply(result_text="Ключ сервиса: abc")
+        self.apply(**REWORK, critical_security_issues=[new_issue("Ключ в отчёте", "text")])
+        self.apply(result_text="Ключ сервиса: abc")
+        self.assert_noted(self.apply(), "тексте")
+
+    def test_note_is_not_repeated_when_another_issue_is_closed(self):
+        self.start([card("report", code_change=False), card("report2", code_change=False)])
+        for _ in range(2):  # ложная тревога, а потом настоящая утечка в другой карточке
+            self.apply(result_text="Ключ сервиса: abc")
+            self.apply(**REWORK, critical_security_issues=[new_issue("Ключ в отчёте", "text")])
+            self.apply(result_text="Ключ сервиса: abc" if len(self.issues()) == 1 else "Отчёт без ключа")
+            closed = self.apply()
+        self.assertEqual(closed["closed_security_issues"], ["sec-2"])
+        self.assertIsNotNone(self.issue()["note"])
+        self.assertNotIn("sec-1", closed["warning"])
+
+    def test_new_result_needs_no_note(self):
+        self.start([card("report", code_change=False)])
+        self.apply(result_text="Ключ сервиса: abc")
+        self.apply(**REWORK, critical_security_issues=[new_issue("Ключ в отчёте", "text")])
+        self.apply(result_text="Отчёт без ключа")
+        self.assertNotIn("исправление не доказано", self.apply()["warning"])
+        self.assertIsNone(self.issue()["note"])
 
 
 if __name__ == "__main__":

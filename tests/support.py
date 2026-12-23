@@ -23,6 +23,7 @@ REPO = "https://example.invalid/fictional-widget"
 BASE = "b0" * 20
 LEGACY_SQL = (ROOT / "tests" / "legacy_0_1_0.sql").read_text(encoding="utf-8")  # база версии 0.1.0
 PREVIOUS_SQL = (ROOT / "tests" / "legacy_0_2_1.sql").read_text(encoding="utf-8")  # база версии 0.2.1
+SAME_SCHEMA_SQL = (ROOT / "tests" / "legacy_0_3_0.sql").read_text(encoding="utf-8")  # база версии 0.3.0
 
 
 def card(card_id="card-1", code_change=True, criteria=("greet() возвращает «Привет»",)):

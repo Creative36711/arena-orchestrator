@@ -5,6 +5,7 @@ __pycache__/
 *.db-shm
 *.db-journal
 *.db.backup-*
+*.db.partial-*
 /prompt-*.txt
 /prompt-*.partial
 /answer-*.json

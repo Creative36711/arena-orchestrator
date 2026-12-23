@@ -384,14 +384,22 @@ class TestSaving(CliTestCase):
 
     def save(self):
         """Та же команда внутри теста: в отдельный процесс сбой не подставить."""
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             code = main(["--db", str(self.db), "prompt", "--project", "proj-a", "--out", str(self.saved)])
+        self.report = json.loads(out.getvalue() or "{}")
         return code, err.getvalue()
 
     def assert_saved(self):
         self.assertEqual(self.save(), (0, ""))
         self.assertEqual(self.saved.read_text(encoding="utf-8-sig") + "\n", self.prompt)
-        self.assertEqual(self.drafts(), [])
+        self.assertEqual((self.drafts(), self.report), ([], {"saved": str(self.saved)}))
+
+    def assert_draft_reported(self, message, *expected):
+        """Черновик на месте, а владельцу названы его имя, причина и чем он опасен."""
+        draft, = self.drafts()
+        for text in (f"Остался черновик {draft}: ", *expected):
+            self.assertIn(text, message)
+        return draft
 
     def test_killed_while_saving_leaves_no_half_of_the_prompt(self):
         killed = subprocess.run([sys.executable, "-c", KILLED_WHILE_WRITING, "--db", str(self.db),
@@ -438,17 +446,65 @@ class TestSaving(CliTestCase):
         self.assertEqual(self.saved.read_text(encoding="utf-8"), "Чужие данные")
         self.assertEqual(self.drafts(), [])
 
-    def test_draft_changed_by_someone_else_is_not_deleted(self):
-        def foreign_write(draft, name):
-            with open(draft, "ab") as file:
-                file.write("Чужие данные".encode())
-            raise OSError(errno.EIO, "сбой диска")
+    # Чем кончается сохранение, если готового файла нет: сбой, код выхода и начало сообщения.
+    NOT_SAVED = ((OSError(errno.ENOSPC, "диск полон"), 2, "Отказ: Не удалось сохранить "),
+                 (KeyboardInterrupt(), 130, "Прервано. "))
 
+    def test_interrupted_saving_leaves_nothing(self):
+        with mock.patch("os.fsync", side_effect=KeyboardInterrupt):
+            code, message = self.save()
+        self.assertEqual((code, files_in(self.dir)), (130, self.before))
+        self.assertNotIn("черновик", message)
+        self.assert_saved()
+
+    def test_draft_that_could_not_be_deleted_is_reported(self):
+        locked = mock.patch("os.remove", side_effect=PermissionError(errno.EACCES, "нет прав"))
+        reason = "удалить его не удалось (нет прав)"
+        for error, expected, start in self.NOT_SAVED:
+            with self.subTest(code=expected), locked, mock.patch("os.fsync", side_effect=error):
+                code, message = self.save()
+                self.assertEqual((code, self.saved.exists()), (expected, False))
+                self.assertTrue(message.startswith(start), message)
+                self.assert_draft_reported(message, reason, "не передавайте его агенту").unlink()
+        with locked:
+            if os.name == "nt":  # черновик целиком стал готовым файлом, удалять нечего
+                self.assert_saved()
+                return
+            self.assertEqual(self.save(), (0, ""))
+        self.assertEqual(self.report["saved"], str(self.saved))
+        draft = self.assert_draft_reported(self.report["warning"], reason, "правка одного меняет и другой")
+        self.assertTrue(draft.samefile(self.saved))
+        draft.unlink()  # так и советует программа: сохранённый файл остаётся
+        self.assertEqual(self.saved.read_text(encoding="utf-8") + "\n", self.prompt)
+
+    def test_draft_changed_by_someone_else_is_reported_and_not_deleted(self):
+        publish, foreign = getattr(os, self.PUBLISH.removeprefix("os.")), "Чужие данные".encode()
+
+        def foreign_write(draft, name, error=None):
+            if error is None:
+                publish(draft, name)
+            with open(draft, "ab") as file:
+                file.write(foreign)
+            if error:
+                raise error
+
+        reason = "его изменила другая программа"
+        for error, expected, start in self.NOT_SAVED:
+            with self.subTest(code=expected), \
+                    mock.patch(self.PUBLISH, lambda draft, name: foreign_write(draft, name, error)):
+                code, message = self.save()
+                self.assertEqual((code, self.saved.exists()), (expected, False))
+                self.assertTrue(message.startswith(start), message)
+                draft = self.assert_draft_reported(message, reason, "не передавайте его агенту")
+                self.assertTrue(draft.read_bytes().endswith(foreign))
+                draft.unlink()
+        if os.name == "nt":
+            return  # у готового файла там одно имя, черновика уже нет
         with mock.patch(self.PUBLISH, foreign_write):
-            self.assertEqual(self.save()[0], 2)
-        self.assertFalse(self.saved.exists())
-        draft, = self.drafts()
-        self.assertTrue(draft.read_bytes().endswith("Чужие данные".encode()))
+            self.assertEqual(self.save(), (0, ""))
+        draft = self.assert_draft_reported(self.report["warning"], reason, "изменился и он")
+        for path in (draft, self.saved):
+            self.assertTrue(path.read_bytes().endswith(foreign))
 
     def test_competing_processes_save_one_whole_file(self):
         running = [start_cli(self.db, "prompt", "--project", "proj-a", "--out", self.saved) for _ in range(6)]
@@ -491,7 +547,12 @@ class TestIssueCommands(CliTestCase):
         self.refused("issue-type", *about, "--concerns", "unclear", "--reason", "Причина", text="--concerns")
         changed = self.ok_json("issue-type", *about, "--concerns", "text", "--reason", "Токен из примера")
         self.assertEqual((changed["concerns"], changed["concerns_reason"]), ("text", "Токен из примера"))
-        self.assertIn("указал владелец: Токен из примера", self.ok("prompt", "--project", "proj-a"))
+        self.assertIn("Причину прочитают агенты, в том числе независимый аудитор", changed["next_action"])
+        self.assertIn("| sec-1, пояснение владельца: Токен из примера\n", self.ok("prompt", "--project", "proj-a"))
+        self.assertIn("независимый аудитор", " ".join(self.ok("issue-type", "--help").split()))  # кто его прочитает
+        changed = self.ok_json("issue-type", *about, "--concerns", "both", "--reason", "Токен есть и в app.py")
+        self.assertEqual((changed["concerns"], changed["added_issue"]["concerns"]), ("text", "code"))
+        self.refused("issue-type", *about, "--concerns", "both", "--reason", "Ещё раз", text="уже есть: sec-2")
 
 
 class TestDocumentation(unittest.TestCase):

@@ -10,7 +10,7 @@ from contextlib import closing
 from arena_orchestrator.errors import ValidationError
 from arena_orchestrator.process import MAX_ATTEMPTS
 from arena_orchestrator.prompts import BRIEF_CHARS, FULL_CLOSED
-from support import BASE, StoreTestCase, card, new_issue
+from support import BASE, REPO, StoreTestCase, card, new_issue
 
 REWORK = {"verdict": "rework", "remarks": ["Нет теста"]}
 HIDDEN = {"summary": "ОПРАВДАНИЕ исполнителя", "files_changed": ["ОПРАВДАНИЕ.py"]}
@@ -87,6 +87,22 @@ class TestHistoryOfOneStep(ContextTestCase):
                 self.assert_no_excuses(safe)
         self.assert_refused(lambda: self.store.issue_history("proj-a", "sec-3"), "проблемы sec-3", ValidationError)
 
+    def test_auditor_also_gets_the_task_the_result_was_checked_against(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Запрос владельца", BASE)
+        planned = card("text", code_change=False, criteria=["Отчёт полный", "Секретов нет"])
+        self.apply(cards=[planned], goal="Как понял Reviewer")
+        self.send(summary=HIDDEN["summary"])
+        self.send(**REWORK, critical_security_issues=[new_issue("Токен в отчёте", "text")])
+        records = [self.store.issue_history("proj-a", "sec-1", for_auditor=flag)["steps"] for flag in (True, False)]
+        for step in records[0] + records[1]:
+            self.assertEqual((step["owner_goal"], step["goal"], step["card"]),
+                             ("Запрос владельца", "Как понял Reviewer", planned))
+        self.assert_no_excuses(records[0])
+        plan, = (event["answer"]["step_id"] for event in self.store.history("proj-a")
+                 if event["event_type"] == "mission_proposal_applied")
+        self.assertIsNone(self.store.step_history("proj-a", plan)["card"])  # у шага с планом карточки нет
+
     def test_issue_from_final_acceptance_leads_to_everything_that_was_checked(self):
         self.start([card("text", code_change=False), card("code")])
         text, _, code, _ = (self.send() for _ in range(4))
@@ -114,7 +130,7 @@ class TestClosedIssues(ContextTestCase):
         self.apply()
         prompts.append(self.store.next_prompt("proj-a"))
         for prompt in prompts:  # итоговой приёмке и аудитору следующей миссии
-            self.assertIn(f"(всего {total}):\n| sec-1 (касается кода): 1-я проблема", prompt)
+            self.assertIn(f"(всего {total}):\n| sec-1 (касается кода — со слов агента): 1-я проблема", prompt)
             self.assertIn(f"последние {FULL_CLOSED}, остальные 15 — одной строкой", prompt)
             self.assertIn("history --issue <id> --for-auditor", prompt)
             lines = {number: next(line for line in prompt.splitlines() if line.startswith(f"| sec-{number} ("))

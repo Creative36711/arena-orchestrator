@@ -8,16 +8,18 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote
 
-from .errors import ConcurrencyError, DatabaseFileError, UnconfirmedWriteError
+from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, UnconfirmedWriteError
+from .files import publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
 SCHEMA_VERSION = 3
@@ -280,12 +282,26 @@ def initialize(path: Path) -> bool:
 
 
 def migrate(path: Path) -> dict[str, Any]:
-    """Обновить базу прежней версии, сначала сохранив её копию рядом."""
+    """Обновить базу прежней версии, сначала сохранив её копию рядом.
+
+    При отказе и после прерывания владелец тоже узнаёт, какие файлы остались рядом с базой.
+    """
     if inspect(path) not in _OLD_VERSIONS:
         _confirm_current(path)
-        return {"migrated": False, "database": str(path)}
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = path.with_name(f"{path.name}.backup-{stamp}")
+        report: dict[str, Any] = {"migrated": False, "database": str(path)}
+    else:
+        ready: list[Path] = []  # копия попадает сюда, только когда она готова
+        try:
+            report = _migrate(path, ready)
+        except (OrchestratorError, KeyboardInterrupt) as exc:
+            said = str(exc) or "База либо прежняя, либо обновлена целиком: команду migrate можно повторить."
+            copies = f"Готовая резервная копия: {ready[0]}." if ready else ""
+            raise type(exc)(_joined(said, copies, _about_unfinished_copies(path))) from exc
+    warning = _joined(report.pop("warning", ""), _about_unfinished_copies(path))
+    return {**report, "warning": warning} if warning else report
+
+
+def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
     with _open(path, "rw", BUSY_TIMEOUT_MS) as conn:
         # Версия 0.1.0 включала WAL, и тогда часть данных лежит в соседнем файле. Режим можно
         # сменить, только когда базу никто не использует, — заодно это и проверка.
@@ -294,13 +310,13 @@ def migrate(path: Path) -> dict[str, Any]:
             state = _identify(conn, path)
             if state == CURRENT:  # базу только что обновил другой процесс
                 return {"migrated": False, "database": str(path)}
-            _back_up(path, backup)
+            ready.append(_back_up(path, state))
             stopped = _upgrade_from_0_1_0(conn) if state == LEGACY else []
             for statement in _ISSUE_COLUMNS:
                 conn.execute(statement)
             _mark(conn)
             unclear = _unclear_issues(conn)
-    return {"migrated": True, "database": str(path), "backup": str(backup), "stopped_missions": stopped, **unclear}
+    return {"migrated": True, "database": str(path), "backup": str(ready[0]), "stopped_missions": stopped, **unclear}
 
 
 def _confirm_current(path: Path) -> None:
@@ -313,20 +329,68 @@ def _confirm_current(path: Path) -> None:
         pass
 
 
-def _back_up(source: Path, target: Path) -> None:
+def _about_unfinished_copies(path: Path) -> str:
+    """Что сказать владельцу о временных файлах прерванного копирования. Сама программа их не удаляет."""
+    names = []
+    with suppress(OSError):  # каталог базы может быть закрыт для чтения
+        names = sorted(item.name for item in path.parent.iterdir() if item.name.startswith(f"{path.name}.partial-"))
+    if not names:
+        return ""
+    return (f"Рядом с базой лежат временные файлы: {', '.join(names)}. Это не резервные копии: запись в них могла "
+            "прерваться. Программа их не удаляет. Их можно удалить, когда команда migrate нигде не выполняется.")
+
+
+def _joined(*parts: str) -> str:
+    return " ".join(part for part in parts if part)
+
+
+def _back_up(source: Path, state: str) -> Path:
+    """Сохранить копию рядом с базой. Имя ``.backup-`` она получает, только когда записана целиком и проверена.
+
+    До этого она лежит под именем ``.partial-``: прерванную запись нельзя принять за готовую копию. При сбое
+    временный файл остаётся, его имя называет ``_about_unfinished_copies``.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    draft, target = (source.with_name(f"{source.name}.{kind}-{stamp}") for kind in ("partial", "backup"))
     try:
-        with open(target, "xb"):
+        with open(draft, "xb"):
             pass
-    except OSError as exc:
-        raise DatabaseFileError(
-            f"Не удалось создать резервную копию {target}: {exc.strerror or exc}. База не изменена."
-        ) from exc
-    # Копию снимает отдельное соединение: у соединения с открытой записью backup() ждёт само себя.
-    with closing(_connect(source, "ro", BUSY_TIMEOUT_MS)) as original, \
-            closing(_connect(target, "rw", BUSY_TIMEOUT_MS)) as copy:
-        original.backup(copy)
-        if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise DatabaseFileError(f"Резервная копия {target} не прошла проверку. База не изменена.")
+        # Копию снимает отдельное соединение: у соединения с открытой записью backup() ждёт само себя.
+        with closing(_connect(source, "ro", BUSY_TIMEOUT_MS)) as original, \
+                closing(_connect(draft, "rw", BUSY_TIMEOUT_MS)) as copy:
+            original.backup(copy)
+        _check_copy(draft, state)
+        if not publish(draft, target):
+            # Без жёстких ссылок свободное имя одним действием не занять. Чужой файл с этим же временем в имени
+            # мог бы появиться только прямо сейчас: другие migrate этой базы ждут её блокировку.
+            if os.path.lexists(target):
+                raise FileExistsError(errno.EEXIST, "такой файл уже есть", str(target))
+            os.rename(draft, target)
+    except (OSError, sqlite3.Error) as exc:
+        if _is_locked(exc):
+            raise
+        reason = getattr(exc, "strerror", None) or exc
+        raise DatabaseFileError(f"Не удалось сделать резервную копию {target}: {reason}. База не изменена, команду "
+                                "можно повторить.") from exc
+    with suppress(OSError):  # в Windows этого имени уже нет
+        if os.path.samefile(draft, target):  # второе имя готовой копии: вместе с ним ничего не пропадёт
+            os.remove(draft)
+    return target
+
+
+def _check_copy(copy_path: Path, state: str) -> None:
+    """Убедиться, что в файле копии лежит целая база той же версии.
+
+    Обрывок, в который не успела попасть ни одна страница, SQLite считает исправной пустой базой, поэтому
+    одной ``integrity_check`` мало. Полноту самих данных эта проверка не доказывает.
+    """
+    with closing(_connect(copy_path, "ro", BUSY_TIMEOUT_MS)) as copy:
+        try:
+            whole = _identify(copy, copy_path) == state
+        except DatabaseFileError:
+            whole = False
+        if not whole or copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise DatabaseFileError("Резервная копия не прошла проверку. База не изменена, команду можно повторить.")
 
 
 def _upgrade_from_0_1_0(conn: sqlite3.Connection) -> list[str]:
@@ -439,7 +503,7 @@ def _open(path: Path, mode: str, busy_timeout_ms: int) -> Iterator[sqlite3.Conne
         raise DatabaseFileError(f"{path}: ошибка SQLite ({exc}). Состояние не изменено.") from exc
 
 
-def _is_locked(exc: sqlite3.Error) -> bool:
+def _is_locked(exc: Exception) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc)
 
 

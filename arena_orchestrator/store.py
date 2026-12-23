@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import process
-from .answers import CODE, TEXT, audit_checks, fingerprint, read_envelope
+from .answers import BOTH, CODE, TEXT, UNCLEAR, audit_checks, fingerprint, read_envelope
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
 from .process import Transition
@@ -156,31 +156,39 @@ class Store:
                         "next_action": "Миссий ещё не было. Первую начинает владелец командой new-mission."}
             position = _position(conn, mission["id"])
             next_action = position.pop("next_action")
+            open_ids = [issue["id"] for issue in issues if issue["status"] == "open"]
+            if open_ids and mission["status"] != "active":
+                next_action = f"{next_action} {process.open_after_end(mission['stage'], open_ids)}"
             return {"project": project, "mission": {**position, **_progress(conn, mission)},
                     "security_issues": issues, "next_action": next_action}
 
     def set_issue_type(self, project_id: str, issue_id: str, concerns: str, reason: str) -> dict[str, Any]:
-        """Записать решение владельца, чего касается проблема.
+        """Записать решение владельца, чего касается проблема, и его пояснение для агентов.
 
-        Проблему в коде отнести к тексту нельзя: тогда её закрыла бы проверка, которая кода не видела.
-        Закрытую тип тоже касается: если закрывшая её проверка смотрела не туда, проблема снова открыта.
+        Проблему в коде отнести к тексту нельзя: тогда её закрыла бы проверка, которая кода не видела. Если
+        она и там, и там (``BOTH``), появляется вторая запись: каждую закрывает своя проверка. Тот же тип с
+        новой причиной — тоже решение: так владелец подтверждает слова агента или сообщает, например, что
+        секрет отозван. Сама по себе запись ничего не закрывает.
         """
-        require_choice(concerns, "concerns", (CODE, TEXT))
+        require_choice(concerns, "concerns", (CODE, TEXT, BOTH))
         reason = require_text(reason, "reason")
         with self._write() as conn:
             issue = _issue(conn, project_id, issue_id)
-            if issue["concerns"] == concerns:
-                raise StateError(f"У {issue_id} уже указано concerns: {concerns}.")
-            if issue["concerns"] == CODE:
+            if (issue["concerns"], issue["concerns_reason"]) == (concerns, reason):
+                raise StateError(f"У {issue_id} уже указано concerns: {concerns} с этой же причиной.")
+            if (issue["concerns"], concerns) == (CODE, TEXT):
                 raise StateError(f"{issue_id} касается кода: отнести её к тексту нельзя, иначе её закрыла бы проверка, "
-                                 "которая кода не видела. Ложную тревогу закроет аудит карточки с кодом.")
+                                 "которая кода не видела. Если она есть и в тексте, укажите both: появится вторая "
+                                 "запись. Ложную тревогу закроет аудит карточки с кодом.")
+            details = {"issue": issue_id, "concerns": concerns, "previous": issue["concerns"], "reason": reason}
+            if concerns == BOTH:
+                concerns = TEXT if issue["concerns"] == TEXT else CODE
+                details["added_issue"] = _add_second_record(conn, project_id, issue,
+                                                            CODE if concerns == TEXT else TEXT, reason)
             conn.execute("UPDATE security_issues SET concerns = ?, concerns_reason = ? WHERE project_id = ?"
                          " AND number = ?", (concerns, reason, project_id, _issue_number(issue_id)))
-            _add_event(conn, project_id, None, "issue_type_set", details={
-                "issue": issue_id, "concerns": concerns, "previous": issue["concerns"], "reason": reason})
-            return {**_issue(conn, project_id, issue_id),
-                    "next_action": "Если промпт текущего шага уже выдан, получите его заново: требования к ответу "
-                                   "могли измениться."}
+            _add_event(conn, project_id, None, "issue_type_set", details=details)
+            return _type_report(conn, project_id, issue, details.get("added_issue"))
 
     def history(self, project_id: str, limit: int = 50, *, for_auditor: bool = False) -> list[dict[str, Any]]:
         """События проекта, новые сверху, с полным текстом принятых ответов."""
@@ -204,13 +212,13 @@ class Store:
         """Критичная проблема, решения владельца о ней и шаги, где её нашли и закрывали, с проверенным на них."""
         with self._read() as conn:
             issue = _issue(conn, project_id, issue_id)
-            decisions, steps = [], {}
+            decisions, steps = [], dict.fromkeys(_checked_at(conn, issue["opened_step_id"])["step_ids"])
             for row in conn.execute("SELECT id, answer_step_id, details_json FROM events WHERE project_id = ?"
                                     " AND details_json LIKE ? ORDER BY id", (project_id, f'%"{issue_id}"%')).fetchall():
                 details = json.loads(row["details_json"])
-                if details.get("issue") == issue_id:
+                if issue_id in (details.get("issue"), details.get("added_issue")):
                     decisions += _events(conn, "events.id = ?", (row["id"],), for_auditor)
-                elif any(issue_id in details.get(f"{moment}_security_issues", ()) for moment in ("opened", "closed")):
+                elif issue_id in details.get("closed_security_issues", ()):  # закрывать могли не один раз
                     steps.update(dict.fromkeys(_checked_at(conn, row["answer_step_id"])["step_ids"]))
             return {"issue": issue, "owner_decisions": decisions,
                     "steps": [_step_record(conn, _step(conn, step_id), for_auditor) for step_id in steps]}
@@ -328,11 +336,15 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         details.update(stop_kind=transition.stop_kind, stop_reason=transition.stop_reason)
     _add_event(conn, project_id, mission_id, transition.event, step["stage"], transition.stage, details,
                answer_step_id=step["id"])
+    unchanged = [] if not transition.closed_issues else [
+        f"{issue['id']}: {issue['note']}." for issue in _load_issues(conn, project_id)
+        if issue["id"] in transition.closed_issues and issue["note"]]
+    warning = " ".join([*([transition.warning] if transition.warning else []), *unchanged])
     return {
         "applied": True,
         "duplicate": False,
         "message": f"Ответ принят на шаге {step['id']}.",
-        **({"warning": transition.warning} if transition.warning else {}),
+        **({"warning": warning} if warning else {}),
         "opened_security_issues": opened,
         "closed_security_issues": list(transition.closed_issues),
         **_position(conn, mission_id),
@@ -364,6 +376,44 @@ def _open_issue(conn: sqlite3.Connection, view: dict[str, Any], issue: dict[str,
         (project_id, number, view["mission"]["id"], card_id, issue["description"], issue["concerns"],
          view["step"]["id"], _code_sha(checked), now()))
     return f"sec-{number}"
+
+
+def _add_second_record(conn: sqlite3.Connection, project_id: str, issue: dict[str, Any], concerns: str,
+                       reason: str) -> str:
+    """Записать ту же проблему для второй области. Где и когда её нашли, остаётся как в первой записи."""
+    records = {other["id"]: other for other in _load_issues(conn, project_id)}
+    for other_id in issue["same_as"]:
+        if records[other_id]["concerns"] == concerns:
+            raise StateError(f"Вторая запись об этой проблеме уже есть: {other_id}, concerns: {concerns}. Укажите тип "
+                             "и причину у каждой записи отдельно.")
+    conn.execute(
+        "INSERT INTO security_issues (project_id, number, mission_id, card_id, description, concerns,"
+        " concerns_reason, opened_step_id, opened_sha, opened_at)"
+        " SELECT project_id, ?, mission_id, card_id, description, ?, ?, opened_step_id, opened_sha, opened_at"
+        " FROM security_issues WHERE project_id = ? AND number = ?",
+        (len(records) + 1, concerns, reason, project_id, _issue_number(issue["id"])))
+    return f"sec-{len(records) + 1}"
+
+
+def _type_report(conn: sqlite3.Connection, project_id: str, before: dict[str, Any],
+                 added_id: str | None) -> dict[str, Any]:
+    """Что изменило решение владельца и что делать дальше. Прошлые проверки и приёмка сами не повторяются."""
+    issue = _issue(conn, project_id, before["id"])
+    added = {"added_issue": _issue(conn, project_id, added_id)} if added_id else {}
+    said = []
+    if (before["status"], issue["status"]) == ("closed", "open"):
+        said.append(f"{issue['id']} снова открыта. Запись о закрытии и прошлая приёмка остались в истории, но заново "
+                    "ничего не проверено.")
+    if added:
+        said.append(f"Появилась вторая запись — {added_id}. Каждую закрывает своя проверка.")
+    if _active_mission(conn, project_id):
+        said.append("Если промпт текущего шага уже выдан, получите его заново: требования к ответу могли измениться.")
+    elif added or issue["status"] == "open":
+        said.append("Закрыть открытую проблему может только проверка в новой миссии: команда new-mission.")
+    else:
+        said.append(f"Решение записано, {issue['id']} остаётся закрытой.")
+    said.append("Причину прочитают агенты, в том числе независимый аудитор.")
+    return {**issue, **added, "next_action": " ".join(said)}
 
 
 def _issue_number(issue_id: str) -> int:
@@ -476,22 +526,35 @@ def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, An
 
     Закрытой считается только та, чьё закрытие проверяло то, чего она касается. Одной записи о закрытии
     мало: версии 0.2 принимали проверку любой карточки, а владелец мог исправить тип уже после закрытия.
+    Записи одной и той же проблемы узнаются по шагу и дословно одинаковому описанию.
     """
-    issues = []
+    issues, same = [], {}
     for row in conn.execute("SELECT * FROM security_issues WHERE project_id = ? ORDER BY number", (project_id,)):
         issue = {"id": f"sec-{row['number']}", **{name: row[name] for name in row.keys()
                                                   if name not in ("project_id", "number")}}
+        checked = {}
         for moment in ("opened", "closed"):
             step_id = row[f"{moment}_step_id"]
-            checked = _checked_at(conn, step_id) if step_id else {}
-            issue.update({f"{moment}_{name}": checked.get(name) for name in ("sha", "repo_sha", "context")})
+            checked[moment] = _checked_at(conn, step_id) if step_id else {}
+            issue.update({f"{moment}_{name}": checked[moment].get(name) for name in ("sha", "repo_sha", "context")})
+        issue["concerns_set_by"] = (
+            None if issue["concerns"] == UNCLEAR else "владелец" if issue["concerns_reason"] else
+            "агент; программа этого не проверяла, сверьте с описанием")
         issue["note"] = None
-        if issue["status"] == "closed" and not audit_checks(issue["closed_sha"] is not None, issue["concerns"]):
-            issue["status"] = "open"
-            issue["note"] = "Прежнее закрытие не засчитано: " + (
-                "проверяли только код, а проблема в тексте" if issue["closed_sha"] else
-                "проверяли только текст, а проблема есть или может быть в коде")
+        if issue["status"] == "closed":
+            if not audit_checks(issue["closed_sha"] is not None, issue["concerns"]):
+                issue["status"] = "open"
+                issue["note"] = "Прежнее закрытие не засчитано: " + (
+                    "проверяли только код, а проблема в тексте" if issue["closed_sha"] else
+                    "проверяли только текст, а проблема есть или может быть в коде")
+            elif _same_result(conn, **checked):
+                issue["note"] = (f"Закрыта на том же {'коммите' if issue['closed_sha'] else 'тексте'}, где её нашли: "
+                                 "возможно, это ложная тревога, но исправление не доказано")
         issues.append(issue)
+        same.setdefault((issue["opened_step_id"], issue["description"]), []).append(issue["id"])
+    for issue in issues:
+        issue["same_as"] = [other for other in same[issue["opened_step_id"], issue["description"]]
+                            if other != issue["id"]]
     return issues
 
 
@@ -532,6 +595,20 @@ def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
             "context": f"миссия {event['mission_id']}, {role} на шаге {step_id}: {'; '.join(described)}"}
 
 
+def _same_result(conn: sqlite3.Connection, opened: dict[str, Any], closed: dict[str, Any]) -> bool:
+    """Закрыли ли проблему там же, где нашли: на том же коммите или на дословно таком же тексте."""
+    if closed["sha"]:
+        return closed["sha"] == opened["repo_sha"]
+    before, after = ({_payload(conn, step_id).get("result_text") for step_id in checked["step_ids"][:-1]}
+                     for checked in (opened, closed))
+    return after <= before
+
+
+def _payload(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
+    return json.loads(conn.execute("SELECT payload_json FROM answers WHERE step_id = ?",
+                                   (step_id,)).fetchone()["payload_json"])
+
+
 def _code_sha(results: list[dict[str, Any]]) -> str | None:
     """SHA проверенного кода. Если проверяли и текст, SHA не указал бы, где искать проблему: ``None``."""
     return results[-1]["sha"] if all(result["sha"] for result in results) else None
@@ -551,32 +628,53 @@ def _events(conn: sqlite3.Connection, condition: str, values: tuple[Any, ...],
         "stage_to": row["stage_to"],
         "details": json.loads(row["details_json"]),
         "answer": _answer(row["payload_json"], for_auditor),
+        **_kept_by_0_1_0(conn, row, for_auditor),
     } for row in rows]
 
 
 def _answer(payload_json: str | None, for_auditor: bool) -> dict[str, Any] | None:
-    """Принятый ответ. Для аудитора — без объяснений исполнителя, но с пометкой, что скрыто."""
     answer = json.loads(payload_json) if payload_json else None
-    if not for_auditor or answer is None or answer["type"] != "executor_result":
-        return answer
-    return {**{name: value for name, value in answer.items() if name not in _EXPLANATIONS},
+    return _result(answer, for_auditor) if answer and answer["type"] == "executor_result" else answer
+
+
+def _result(result: dict[str, Any], for_auditor: bool) -> dict[str, Any]:
+    """Результат исполнителя. Для аудитора — без объяснений, но с пометкой, что скрыто."""
+    if not for_auditor:
+        return result
+    return {**{name: value for name, value in result.items() if name not in _EXPLANATIONS},
             "hidden_from_auditor": list(_EXPLANATIONS)}
 
 
+def _kept_by_0_1_0(conn: sqlite3.Connection, event: sqlite3.Row, for_auditor: bool) -> dict[str, Any]:
+    """Что версия 0.1.0 хранила не в событиях, а в строке миссии: карточки и непроверенный результат."""
+    planned = event["event_type"] == "mission_proposal_applied" and event["answer_step_id"] is None
+    if not planned and event["event_type"] != "stopped_by_migration":
+        return {}
+    mission = conn.execute("SELECT * FROM missions WHERE id = ?", (event["mission_id"],)).fetchone()
+    if planned:
+        return {"cards": json.loads(mission["cards_json"])}
+    if mission["pending_summary"] is None:
+        return {}
+    return {"unchecked_result": _result({
+        "sha": mission["pending_sha"], "summary": mission["pending_summary"],
+        "files_changed": json.loads(mission["pending_files_json"] or "[]")}, for_auditor)}
+
+
 def _step_record(conn: sqlite3.Connection, step: sqlite3.Row, for_auditor: bool) -> dict[str, Any]:
-    """Шаг и событие, которым он закончился: ответ или остановка миссии. У открытого шага события ещё нет."""
+    """Шаг, его задача и событие, которым он закончился: ответ или остановка. У открытого шага события ещё нет."""
     condition, value = "events.answer_step_id = ?", step["id"]
     if step["status"] == "cancelled":
         condition, value = "events.event_type = 'stopped_by_owner' AND events.mission_id = ?", step["mission_id"]
-    card_id = None
-    if step["card_index"] is not None:
-        mission = conn.execute("SELECT cards_json FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
-        card_id = json.loads(mission["cards_json"])[step["card_index"]]["id"]
+    mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+    card = None if step["card_index"] is None else json.loads(mission["cards_json"])[step["card_index"]]
     return {
         "step_id": step["id"],
         **{name: step[name] for name in ("mission_id", "stage", "attempt", "audited_step_id", "status",
                                          "created_at", "closed_at")},
-        "card_id": card_id,
+        "card_id": card and card["id"],
+        "owner_goal": mission["owner_goal"],
+        "goal": mission["goal"],
+        "card": card,
         "events": _events(conn, condition, (value,), for_auditor),
     }
 

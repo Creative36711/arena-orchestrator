@@ -17,6 +17,7 @@ $summary = 'Готово: «ёлочки», "кавычки", Żółć'
 $rejected = '1' * 40
 $sha = '2' * 40
 $leak = 'Токен «źródło» пишется в лог: app.py'
+$said = 'Токен «źródło» отозван, в журнале сервиса его нет'
 $met = @(@{ criterion = 1; result = 'met'; basis = 'Проверено запуском' })
 # Отчёт верно описывает дефект кода: проверка текста проходит, но закрыть проблему может только проверка кода.
 $answers = @(
@@ -127,6 +128,7 @@ try {
         Confirm-That ($prompt.Contains($project) -and $prompt.Contains($goal)) "промпт $($i + 1): кириллица цела"
         $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps', '--out', $promptFile -Code 2
         Confirm-That ($prompt.Equals((Get-Content -Raw $promptFile))) 'готовый файл не перезаписан'
+        if ($i -in 4, 6) { Confirm-That ($prompt.Contains($said)) 'аудитор видит пояснение владельца' }
 
         Save-Answer $promptFile $answerFile $answers[$i]
         $result = Invoke-Orchestrator 'apply', '--file', $answerFile | ConvertFrom-Json
@@ -143,6 +145,10 @@ try {
             $null = Invoke-Orchestrator 'pause', '--project', 'proj-ps'
             $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps' -Code 2
             $null = Invoke-Orchestrator 'resume', '--project', 'proj-ps'
+            $type = 'issue-type', '--project', 'proj-ps', '--issue', 'sec-1', '--concerns', 'code', '--reason', $said
+            $issue = Invoke-Orchestrator $type | ConvertFrom-Json
+            Confirm-That ($said.Equals($issue.concerns_reason)) 'пояснение владельца сохранено дословно'
+            Confirm-That ($issue.status -eq 'open') 'само по себе оно проблему не закрыло'
         }
     }
 

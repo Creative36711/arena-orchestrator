@@ -30,8 +30,8 @@ _DATA_NOTE = (
 
 _ASK_FOR_DETAILS = (
     "Если описания проблемы мало, чтобы её проверить, не гадай и не возвращай JSON: попроси у\n"
-    "владельца вывод команды history --issue <id> --for-auditor. В нём полные ответы шагов, где\n"
-    "её нашли и закрыли, без объяснений исполнителя."
+    "владельца вывод команды history --issue <id> --for-auditor. В нём задачи и полные ответы\n"
+    "шагов, где её нашли и закрыли, без объяснений исполнителя."
 )
 _CONCERNS = {CODE: "касается кода", TEXT: "касается текста", UNCLEAR: "неясно, чего касается"}
 _CONCERNS_HELP = {
@@ -54,8 +54,11 @@ def _proposal(view: dict[str, Any]) -> list[str]:
         "Незакрытые критичные проблемы безопасности проекта:", view["open_issues"],
         "Пока открыта хотя бы одна, миссию нельзя принять. Проблему в коде и неясную закрывает\n"
         'только аудит карточки с "code_change": true, проблему в тексте — карточки с false.\n'
-        "Первыми запланируй подходящие карточки, которые их устранят. Если в коде исправлять уже\n"
-        "нечего, подойдёт карточка с тестом, который это подтвердит.",
+        "Закрыть её обязан аудит первой же такой карточки, о чём бы та ни была. Поэтому первыми\n"
+        "запланируй карточки, которые эти проблемы устранят: иначе и верный результат другой\n"
+        "карточки не получит pass. Проблему в тексте устраняет карточка, чей текст целиком заменит\n"
+        "тот, где её нашли. Если в коде исправлять уже нечего, подойдёт карточка с тестом, который\n"
+        "это подтвердит.",
     )
     return [
         _header(view, "Reviewer — планирование миссии", _READ_ONLY,
@@ -66,6 +69,7 @@ def _proposal(view: dict[str, Any]) -> list[str]:
         "не расширяй запрос. Если он неясен или невыполним, не возвращай JSON: задай\n"
         "вопрос владельцу обычным текстом.",
         issues,
+        _check_types(view["open_issues"]),
         "Требования к карточкам:\n"
         "- карточки выполняются по порядку; следующая начинается от принятого\n"
         "  результата предыдущей;\n"
@@ -132,14 +136,19 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         _clarifications(record),
         _issues("Незакрытые критичные проблемы безопасности:", here,
                 "Устрани их в этом же шаге, даже если описание карточки о них не говорит: без\n"
-                "подтверждённого закрытия аудитор не сможет поставить pass."
-                + ("\nНеясную сначала найди. Если в коде её нет, напиши об этом в \"summary\": его прочитает владелец."
+                "подтверждённого закрытия аудитор не сможет поставить pass.\n"
+                + ("Секрет, который уже попал в историю git, удаление из файла не обезвредит: напиши\n"
+                   "владельцу в \"summary\", что его нужно отозвать." if code_change else
+                   "Если проблема в другом тексте и твой его не заменит, здесь её не исправить: не\n"
+                   "возвращай JSON и скажи об этом владельцу.")
+                + ("\nНеясную сначала найди. Если в коде её нет, напиши ему и об этом."
                    if any(issue["concerns"] == UNCLEAR for issue in here) else "")),
         _issues("Открытые критичные проблемы, которые эта карточка не исправляет:", elsewhere,
                 "Они остались в текстах прошлых ответов, их исправит карточка с текстом. Не перенеси их\n"
                 "в код." if code_change else
                 "Файлы репозитория не меняй: их исправит карточка с кодом. Если такая проблема есть и в\n"
                 "твоём тексте, убери её из текста."),
+        _check_types(view["open_issues"]),
         delivery,
         'Поле "summary" сохранится в истории, но аудитор его не увидит: он проверяет сам\n'
         "результат, а не объяснения.",
@@ -170,17 +179,15 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                 (f"Проверь каждую на коммите {sha}, а не по словам\nисполнителя," if sha else
                  "Проверь каждую на этом тексте")
                 + ' и напиши в "basis", что проверил и что увидел. Ложная тревога закрывается так же.\n'
-                + ("" if sha else "Если её нашли в другом тексте, укажи там же, заменяет ли его этот.\n")
-                + ("Неясную закрывай, только если выяснил, где она, и убедился, что её там нет. Если она лишь в\n"
-                   "тексте прошлого ответа, не возвращай JSON: владелец укажет это командой issue-type.\n"
-                   if any(issue["concerns"] == UNCLEAR for issue in here) else "")
+                + _how_to_close(view, here)
                 + _ASK_FOR_DETAILS),
         _issues("Открытые критичные проблемы, которые эта карточка НЕ проверяет:", elsewhere,
                 "Не закрывай их и не пиши, что проверил: этому pass они не мешают, но до их закрытия миссию\n"
-                "не примут. " + ("Они в текстах прошлых ответов: их закроет аудит карточки с текстом." if sha else
-                                "Их закроет аудит карточки с кодом. Если такая проблема есть и в этом тексте,\n"
-                                'верни rework и запиши её как новую с "concerns": "text".')),
+                f"не примут. Их закроет аудит карточки с {'текстом' if sha else 'кодом'}.\n"
+                f"Если такая проблема есть и в {'этом коде' if sha else 'этом тексте'}, а записи об этом нет, верни "
+                f'rework и\nзапиши её как новую с "concerns": "{CODE if sha else TEXT}".'),
         _closed_issues("Закрытые ранее критичные проблемы проекта — убедись, что они не вернулись", view),
+        _check_types([*view["open_issues"], *view["closed_issues"]]),
         "Правила вердикта:\n"
         '- "pass" — только если на этом результате подтверждено всё: каждый критерий\n'
         '  ("met" с основанием), каждый пункт перепроверки ("resolved_remarks") и каждая\n'
@@ -216,6 +223,7 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         _remarks("Замечания аудитора к результатам этой карточки:", record["remarks"]),
         _clarifications(record, answered_only=True),
         _issues("Незакрытые критичные проблемы безопасности:", view["open_issues"]),
+        _check_types(view["open_issues"]),
         "Ответь на вопрос по существу, опираясь на цель и критерии. Вердикт выносишь не\n"
         "ты: аудитор получит вопрос и твой ответ и продолжит проверку того же результата.\n"
         "Если из ответа следует, что результат нужно исправить, скажи это прямо — аудитор\n"
@@ -390,14 +398,43 @@ def _accepted_card(record: dict[str, Any]) -> str:
 def _new_issue_rules(view: dict[str, Any]) -> str:
     """Как описать новую проблему и назвать, чего она касается: по этому решается, кто сможет её закрыть."""
     concerns = process.possible_concerns(view)
+    accepted_text = any(record["accepted"] and record["accepted"]["text"] for record in view["cards"])
     return (
         "  Назови её место, но не копируй сам секрет: ответ хранится открытым текстом.\n"
-        '  В "concerns" укажи, чего она касается: от этого зависит, какая проверка её закроет.\n'
+        + ("" if not accepted_text else
+           "  Если она в уже принятом тексте карточки, назови эту карточку: исправит его только другая\n"
+           "  карточка, чей текст займёт его место.\n")
+        + '  В "concerns" укажи, чего она касается: от этого зависит, какая проверка её закроет.\n'
         + "\n".join(f'  "{name}" — {_CONCERNS_HELP[name]}.' for name in concerns)
         + ("" if TEXT not in concerns else
            "\n  Решает сама проблема, а не то, где ты о ней узнал: верный отчёт о дефекте кода — это\n"
-           f'  "{CODE}". Если она и в коде, и в тексте, запиши её дважды.')
+           f'  "{CODE}". Если она и в коде, и в тексте, запиши её дважды: отдельно "{CODE}" и отдельно\n'
+           f'  "{TEXT}". Каждую запись закроет своя проверка, а другой области она не увидит.')
     )
+
+
+def _how_to_close(view: dict[str, Any], issues: list[dict[str, Any]]) -> str:
+    """Чего аудитор может не заметить, закрывая эти проблемы: чего он не видит и что знает лишь с чужих слов."""
+    parts = []
+    if view["result"]["sha"]:
+        if any(process.may_miss_other_area(view, issue) for issue in issues):
+            parts.append("Если её нашли при проверке текста (это видно в скобках), самого текста здесь нет. Когда из\n"
+                         "описания не ясно, нет ли проблемы и в нём, попроси его у владельца, как сказано ниже. Если\n"
+                         "она есть и там, не возвращай JSON: владелец запишет это командой issue-type.\n")
+        if any(issue["concerns"] == UNCLEAR for issue in issues):
+            parts.append("Неясную закрывай, только если выяснил, где она, и убедился, что её там нет. Если она в\n"
+                         "тексте прошлого ответа, не возвращай JSON: владелец укажет это командой issue-type.\n")
+        parts.append("Секрет, который остался в истории git, опасен, пока его не отозвали. Если закрыть проблему\n"
+                     "мешает только это, не возвращай JSON: попроси владельца отозвать секрет и записать это\n"
+                     "командой issue-type.\n")
+    else:
+        parts.append("Если её нашли в другом тексте, укажи там же, заменяет ли его этот. Если не заменяет, закрыть\n"
+                     "её здесь нельзя: не возвращай JSON и скажи владельцу, что тот текст должна заменить другая\n"
+                     "карточка.\n")
+    if any(issue["concerns_reason"] for issue in issues):
+        parts.append('Пояснение владельца — не проверка. Раздели в "basis", что проверил ты, а что известно только\n'
+                     "с его слов. Если опасность осталась, не закрывай, даже если владелец принял риск.\n")
+    return "".join(parts)
 
 
 def _final_issues(view: dict[str, Any]) -> str:
@@ -408,6 +445,7 @@ def _final_issues(view: dict[str, Any]) -> str:
         _issues("НЕЗАКРЫТЫЕ критичные проблемы безопасности — accept невозможен:", view["open_issues"],
                 'Верни reject и назови их в "remarks": они перейдут в следующую миссию. Закрыть их здесь\n'
                 "нельзя, это делает только аудит карточки, которая их проверяет."),
+        _check_types([*view["closed_issues"], *view["open_issues"]]),
     ]
     return "\n".join(part for part in parts if part)
 
@@ -446,16 +484,41 @@ def _clarifications(record: dict[str, Any], *, answered_only: bool = False) -> s
 
 
 def _issues(title: str, issues: list[dict[str, Any]], note: str = "") -> str:
-    return _quoted_items(title, [_full_issue(issue) for issue in issues], note)
+    return _quoted_items(title, [item for issue in issues for item in _full_issue(issue)], note)
 
 
-def _full_issue(issue: dict[str, Any]) -> tuple[str, str]:
-    text = issue["description"]
+def _full_issue(issue: dict[str, Any]) -> list[tuple[str, str]]:
+    """Проблема и всё, что о ней записано. Слова владельца и закрытие — отдельные пункты, а не часть описания."""
+    items = [(f"{issue['id']} ({_kind(issue)}; {issue['opened_context']}):", issue["description"])]
     if issue["concerns_reason"]:
-        text += f"\nЧего она касается, указал владелец: {issue['concerns_reason']}"
+        items.append((f"{issue['id']}, пояснение владельца:", issue["concerns_reason"]))
+    if issue["same_as"]:
+        items.append((f"{issue['id']}, та же проблема в другой записи:", ", ".join(issue["same_as"])))
     if issue["closed_basis"]:
-        text += f"\n{issue['note'] or 'Закрыта'} ({issue['closed_context']}), основание: {issue['closed_basis']}"
-    return f"{issue['id']} ({_CONCERNS[issue['concerns']]}; {issue['opened_context']}):", text
+        items.append((f"{issue['id']}. {issue['note'] or 'Закрыта'} ({issue['closed_context']}), основание:",
+                      issue["closed_basis"]))
+    return items
+
+
+def _kind(issue: dict[str, Any]) -> str:
+    """Чего касается проблема и кто это сказал."""
+    if issue["concerns"] == UNCLEAR:
+        return _CONCERNS[UNCLEAR]
+    return f"{_CONCERNS[issue['concerns']]} — {'указал владелец' if issue['concerns_reason'] else 'со слов агента'}"
+
+
+def _check_types(issues: list[dict[str, Any]]) -> str:
+    """Тип со слов агента — не факт, а от него зависит, что увидит проверка. Сверить его может только читатель."""
+    named = [issue for issue in issues if issue["concerns"] != UNCLEAR and not issue["concerns_reason"]]
+    if not named:
+        return ""
+    closed = ", в том числе закрытых" if any(issue["status"] == "closed" for issue in named) else ""
+    return (
+        "Пометка «со слов агента» — не установленный факт: программа её не проверяла, а закрывающая\n"
+        f"проверка видит только то, чего касается проблема. Сверь её с описаниями проблем{closed}.\n"
+        "Если она неверна или проблема есть и в коде, и в тексте ответа, а второй записи о ней нет,\n"
+        "не возвращай JSON: скажи владельцу, он исправит это командой issue-type."
+    )
 
 
 def _closed_issues(title: str, view: dict[str, Any]) -> str:
@@ -466,7 +529,7 @@ def _closed_issues(title: str, view: dict[str, Any]) -> str:
         f"Полностью показаны последние {len(recent)}, остальные {len(older)} — одной строкой; место сокращения\n"
         "помечено.\n")
     return _quoted_items(f"{title} (всего {len(issues)}):",
-                         [*(_brief_issue(issue) for issue in older), *(_full_issue(issue) for issue in recent)],
+                         [*map(_brief_issue, older), *(item for issue in recent for item in _full_issue(issue))],
                          brief + _ASK_FOR_DETAILS)
 
 
@@ -474,7 +537,7 @@ def _brief_issue(issue: dict[str, Any]) -> tuple[str, str]:
     text = " ".join(issue["description"].split())
     if len(text) > BRIEF_CHARS:
         text = f"{text[:BRIEF_CHARS]}… (сокращено, всего символов: {len(text)})"
-    return f"{issue['id']} ({_CONCERNS[issue['concerns']]}):", text
+    return f"{issue['id']} ({_kind(issue)}):", text
 
 
 def _criteria(title: str, criteria: list[str]) -> str:

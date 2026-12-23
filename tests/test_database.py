@@ -2,23 +2,44 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
+from pathlib import Path
 from unittest import mock
 
 from arena_orchestrator import database
+from arena_orchestrator.cli import main
 from arena_orchestrator.errors import (ConcurrencyError, DatabaseFileError, StateError, UnconfirmedWriteError,
                                        ValidationError)
 from arena_orchestrator.store import Store
-from support import BASE, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill
+from support import (BASE, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, SAME_SCHEMA_SQL, StoreTestCase, TempDirTestCase, card,
+                     dump, files_in, fill)
 
 try:
     import resource
 except ImportError:  # Windows
     resource = None
+
+# Программа, которую убили, когда SQLite успела скопировать только часть страниц.
+KILLED_WHILE_COPYING = """
+import os, sqlite3, sys
+from arena_orchestrator import cli
+
+class Dying(sqlite3.Connection):
+    def backup(self, target):
+        super().backup(target, pages=5, progress=lambda *left: os._exit(9))
+
+connect = sqlite3.connect
+sqlite3.connect = lambda *args, **options: connect(*args, factory=Dying, **options)
+cli.main(sys.argv[1:])
+"""
 
 EVERY_OPERATION = {
     "project-create": lambda store: store.create_project("Проект", REPO, "proj-a"),
@@ -36,6 +57,7 @@ EVERY_OPERATION = {
     "history --step": lambda store: store.step_history("proj-a", "step-1"),
     "history --issue": lambda store: store.issue_history("proj-a", "sec-1"),
     "issue-type": lambda store: store.set_issue_type("proj-a", "sec-1", "code", "Причина"),
+    "issue-type both": lambda store: store.set_issue_type("proj-a", "sec-1", "both", "Причина"),
     "migrate": lambda store: database.migrate(store.path),
 }
 
@@ -175,11 +197,127 @@ class AnyMigration:
 
     def test_interrupted_migration_leaves_data_as_it_was(self):
         with mock.patch.object(database, "_mark", side_effect=sqlite3.OperationalError("сбой")), \
-                self.assertRaisesRegex(DatabaseFileError, "сбой"):
+                self.assertRaisesRegex(DatabaseFileError, "сбой") as caught:
             database.migrate(self.db)
-        self.assertEqual(dump(self.db), self.original)
+        backup, = self.copies("backup")  # копия к этому времени уже готова
+        self.assertIn(f"Готовая резервная копия: {backup}.", str(caught.exception))
+        self.assertEqual((dump(self.db), dump(backup)), (self.original, self.original))
         self.assertEqual(database.inspect(self.db), self.STATE)
         self.assertTrue(database.migrate(self.db)["migrated"])
+
+    # Копия под именем .backup- всегда целая. Всё, что не дописано или не проверено, лежит под именем .partial-.
+
+    def copies(self, kind):
+        return sorted(self.dir.glob(f"orch.db.{kind}-*"))
+
+    def assert_no_ready_copy(self, message):
+        """База прежняя, готовой копии нет, а временные файлы названы и не выданы за копию."""
+        self.assertEqual((dump(self.db), database.inspect(self.db)), (self.original, self.STATE))
+        self.assertEqual(self.copies("backup"), [])
+        self.assertNotIn("Готовая резервная копия", message)
+        self.assertTrue(self.copies("partial"))
+        for path in self.copies("partial"):
+            self.assertIn(path.name, message)
+        self.assertIn("Это не резервные копии", message)
+
+    def assert_repeat_succeeds(self):
+        """Повтор делает новую целую копию, а прежние временные файлы только называет."""
+        left = {path: path.read_bytes() for path in self.copies("partial")}
+        report = database.migrate(self.db)
+        self.assertTrue(report["migrated"])
+        self.assertEqual([str(path) for path in self.copies("backup")], [report["backup"]])
+        self.assertEqual(dump(report["backup"]), self.original)
+        self.assertEqual({path: path.read_bytes() for path in self.copies("partial")}, left)
+        for later in (report, database.migrate(self.db)):
+            for path in left:
+                self.assertIn(path.name, later["warning"])
+
+    def test_copy_that_did_not_fit_on_the_disk_is_not_a_backup(self):
+        connect = database._connect
+
+        def small_disk(path, mode, timeout):
+            conn = connect(path, mode, timeout)
+            if ".partial-" in path.name and mode == "rw":
+                conn.execute("PRAGMA max_page_count = 5")  # дальше настоящая ошибка SQLite: диск полон
+            return conn
+
+        with mock.patch.object(database, "_connect", small_disk), \
+                self.assertRaisesRegex(DatabaseFileError, "full.*команду можно повторить") as caught:
+            database.migrate(self.db)
+        self.assert_no_ready_copy(str(caught.exception))
+        self.assert_repeat_succeeds()
+
+    def test_copy_interrupted_by_a_kill_is_not_a_backup(self):
+        killed = subprocess.run([sys.executable, "-c", KILLED_WHILE_COPYING, "--db", str(self.db), "migrate"],
+                                cwd=ROOT, timeout=60)
+        self.assertEqual((killed.returncode, self.copies("backup")), (9, []))
+        self.assertTrue(self.copies("partial"))
+        self.assertEqual((dump(self.db), database.inspect(self.db)), (self.original, self.STATE))
+        self.assert_repeat_succeeds()
+
+    def test_interrupted_command_names_the_files_it_left(self):
+        for stopped_at, ready in (("_check_copy", False), ("_mark", True)):  # до готовой копии и после неё
+            with self.subTest(stopped_at=stopped_at):
+                with mock.patch.object(database, stopped_at, side_effect=KeyboardInterrupt), \
+                        redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(main(["--db", str(self.db), "migrate"]), 130)
+                self.assertIn("команду migrate можно повторить", err.getvalue())
+                if not ready:
+                    self.assert_no_ready_copy(err.getvalue())
+                    continue
+                backup, = self.copies("backup")
+                self.assertIn(f"Готовая резервная копия: {backup}.", err.getvalue())
+                self.assertEqual((dump(backup), dump(self.db)), (self.original, self.original))
+                backup.unlink()
+        self.assert_repeat_succeeds()
+
+    def test_copy_that_fails_the_check_is_not_a_backup(self):
+        database.initialize(self.dir / "new.db")
+        whole, check = self.db.read_bytes(), database._check_copy
+        for name, content in (("пустая", b""), ("половина", whole[:len(whole) // 2]), ("не база", b"\0" * len(whole)),
+                              ("испорчена последняя страница", whole[:-4096] + b"\xff" * 4096),
+                              ("другой версии", (self.dir / "new.db").read_bytes())):
+            def damaged(path, state):
+                path.write_bytes(content)
+                check(path, state)
+
+            with self.subTest(name), mock.patch.object(database, "_check_copy", damaged):
+                with self.assertRaisesRegex(DatabaseFileError, "База не изменена, команду можно повторить") as caught:
+                    database.migrate(self.db)
+                self.assert_no_ready_copy(str(caught.exception))
+        self.assert_repeat_succeeds()
+
+    def test_foreign_file_under_the_name_of_the_copy_survives(self):
+        name = "rename" if os.name == "nt" else "link"  # чем система даёт черновику имя
+        publish = getattr(os, name)
+
+        def foreign_first(draft, target, hard_links=True):
+            Path(target).write_bytes("Чужие данные".encode())
+            if not hard_links:
+                raise OSError(errno.EPERM, "нет ссылок")
+            publish(draft, target)  # настоящая операция: отказать должна сама система
+
+        ways = {"имя занято": foreign_first}
+        if os.name != "nt":
+            ways["и нет жёстких ссылок"] = lambda draft, target: foreign_first(draft, target, hard_links=False)
+        for way, operation in ways.items():
+            with self.subTest(way), mock.patch.object(os, name, operation):
+                with self.assertRaisesRegex(DatabaseFileError, "Не удалось сделать резервную копию") as caught:
+                    database.migrate(self.db)
+                foreign, = self.copies("backup")
+                self.assertEqual(foreign.read_bytes(), "Чужие данные".encode())
+                foreign.unlink()
+                self.assert_no_ready_copy(str(caught.exception))
+        self.assert_repeat_succeeds()
+
+    def test_copy_is_made_where_there_are_no_hard_links(self):
+        for number in (errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP):  # так об этом сообщают разные системы
+            shutil.copy(self.db, self.dir / f"{number}.db")
+            with self.subTest(errno=number), mock.patch("os.link", side_effect=OSError(number, "нет ссылок")):
+                report = database.migrate(self.dir / f"{number}.db")
+                self.assertNotIn(".partial-", report.get("warning", ""))
+                self.assertEqual(dump(report["backup"]), self.original)
+        self.assertEqual(list(self.dir.glob("*.partial-*")), [])
 
     def test_database_in_use_is_not_migrated(self):
         self.addCleanup(setattr, database, "BUSY_TIMEOUT_MS", database.BUSY_TIMEOUT_MS)
@@ -265,7 +403,7 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
     def test_formal_closing_no_longer_lets_the_mission_through(self):
         store = self.migrated()
         prompt = store.next_prompt("formal")
-        self.assertIn("|   Прежнее закрытие не засчитано: проверяли только текст", prompt)
+        self.assertIn("| sec-1. Прежнее закрытие не засчитано: проверяли только текст", prompt)
         self.refuse(store, fill(prompt), "(sec-1)")
         store.apply_result(fill(prompt, decision="reject", remarks=["Код не проверяли"]))
         self.close_on_code(store, "formal")
@@ -284,6 +422,66 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
         reopened = store.set_issue_type("mixed", "sec-2", "text", "Пароль был только в отчёте")
         self.assertEqual(reopened["status"], "open")  # её закрыли, глядя только на код
         self.assertIn("проверяли только код, а проблема в тексте", reopened["note"])
+
+
+class TestDatabaseOf030(TempDirTestCase):
+    """База настоящей версии 0.3.0. Схема та же: обновлять её не нужно, начатые миссии продолжаются.
+
+    named-text — проблему в коде аудитор назвал «text», её закрыла проверка текста, миссия ждёт приёмки;
+    named-code — утечку в тексте аудитор назвал «code», в следующей миссии её проверяет аудит кода;
+    done — тип указал владелец, проблема закрыта, миссия завершена.
+    """
+
+    def setUp(self):
+        super().setUp()
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(SAME_SCHEMA_SQL)
+        self.store = Store(self.db)
+
+    def go(self, project, **changes):
+        return self.store.apply_result(fill(self.store.next_prompt(project), **changes))
+
+    def finish(self, project, planned, closes):
+        """Приёмка отказывает, пока открыта вторая запись. Её закрывает следующая миссия с нужной карточкой."""
+        with self.assertRaisesRegex(ValidationError, "sec-2"):
+            self.go(project)
+        self.go(project, decision="reject", remarks=["Проверено не всё"])
+        self.store.new_mission(project, "Дальше", BASE)
+        self.go(project, cards=[planned])
+        self.go(project)
+        self.assertEqual(self.go(project)["closed_security_issues"], closes)
+        self.assertEqual(self.go(project)["status"], "completed")
+
+    def test_it_is_used_as_it_is(self):
+        before = dump(self.db)
+        self.assertEqual(database.migrate(self.db), {"migrated": False, "database": str(self.db)})
+        for project, stage, status, author in (
+                ("named-text", "awaiting_final_acceptance", "closed", "агент"),
+                ("named-code", "awaiting_auditor", "open", "агент"), ("done", "completed", "closed", "владелец")):
+            with self.subTest(project=project):
+                found = self.store.status(project)
+                issue, = found["security_issues"]
+                self.assertEqual((found["mission"]["stage"], issue["status"], issue["note"]), (stage, status, None))
+                self.assertTrue(issue["concerns_set_by"].startswith(author))
+                self.assertTrue(self.store.issue_history(project, "sec-1")["steps"][0]["card"]["criteria"])
+        self.assertEqual(dump(self.db), before)
+
+    def test_answer_to_a_prompt_of_030_is_still_accepted(self):
+        """Промпт выдала 0.3.0, а программу обновили, пока агент отвечал. Ответ составлен по её шаблону."""
+        self.assertIn("| sec-1 (касается текста — со слов агента; ", self.store.next_prompt("named-text"))
+        accepted = self.store.apply_result({
+            "type": "final_acceptance", "project_id": "named-text", "mission_id": "named-text-1",
+            "step_id": "step-6-ed39065911f34f96", "decision": "accept",
+            "card_reviews": [{"card_id": "report", "result": "confirmed", "basis": "Сверен с кодом"}],
+            "remarks": [], "critical_security_issues": []})
+        self.assertEqual((accepted["applied"], accepted["status"]), (True, "completed"))
+
+    def test_active_missions_go_on_with_both_places_recorded(self):
+        self.store.set_issue_type("named-text", "sec-1", "both", "app.py — это код")
+        self.finish("named-text", card("fix"), ["sec-2"])
+        self.store.set_issue_type("named-code", "sec-1", "both", "Ключ был в отчёте")
+        self.assertEqual(self.go("named-code")["closed_security_issues"], ["sec-1"])
+        self.finish("named-code", card("report", code_change=False), ["sec-2"])
 
 
 class TestMigration(AnyMigration, TempDirTestCase):
@@ -311,6 +509,32 @@ class TestMigration(AnyMigration, TempDirTestCase):
         store.new_mission("legacy-active", "Продолжить", BASE, "m-new")
         self.assertTrue(store.apply_result(fill(store.next_prompt("legacy-active")))["applied"])
         self.assertFalse(database.migrate(self.db)["migrated"])
+
+    def test_what_010_kept_outside_the_history_is_within_the_owners_reach(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE missions SET pending_summary = 'ОПРАВДАНИЕ исполнителя' WHERE id = 'm-active'")
+        database.migrate(self.db)
+        store = Store(self.db)
+        mission = self.rows(self.db, "missions")[1]
+        self.assertEqual(mission["id"], "m-active")
+        for for_auditor, shown in (
+                (False, {"summary": "ОПРАВДАНИЕ исполнителя", "files_changed": ["widget.py"]}),
+                (True, {"hidden_from_auditor": ["summary", "files_changed"]})):
+            with self.subTest(for_auditor=for_auditor):
+                events = {event["event_type"]: event
+                          for event in store.history("legacy-active", for_auditor=for_auditor)}
+                self.assertEqual(events["stopped_by_migration"]["unchecked_result"],
+                                 {"sha": mission["pending_sha"], **shown})
+                self.assertEqual(events["mission_proposal_applied"]["cards"][0]["criteria"], ["Есть тест"])
+        self.assertNotIn("unchecked_result", str(store.history("legacy-done")))  # проверенный результат 0.1.0 стёрла
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE missions SET pending_summary = NULL WHERE id = 'm-active'")
+        self.assertNotIn("unchecked_result", str(store.history("legacy-active")))  # исполнитель ещё не ответил
+        store.new_mission("legacy-active", "Продолжить", BASE)
+        while store.status("legacy-active")["mission"]["status"] == "active":  # агенты объяснений не получают
+            prompt = store.next_prompt("legacy-active")
+            self.assertNotIn("ОПРАВДАНИЕ", prompt)
+            store.apply_result(fill(prompt))
 
     def test_pause_mark_of_a_finished_legacy_mission_does_not_mislead(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:

@@ -445,10 +445,11 @@ class TestSecurityIssues(StoreTestCase):
         repository = f"; состояние репозитория для сверки — {BASE}"
         opened = (f"миссия mission-a, проверка на шаге {found['step_id']}: карточка one, попытка 1 — текст из шага "
                   f"{first['step_id']}{repository}")
-        self.assertIn(f"| sec-1 (касается текста; {opened}): {LEAK}\n", self.store.next_prompt("proj-a"))  # исполнителю
+        shown = f"| sec-1 (касается текста — со слов агента; {opened}): {LEAK}\n"
+        self.assertIn(shown, self.store.next_prompt("proj-a"))  # исполнителю
         fixed = self.answer(result_text="Без токена")
         self.store.apply_result(fixed)
-        self.assertIn(f"| sec-1 (касается текста; {opened}): {LEAK}\n", self.store.next_prompt("proj-a"))  # аудитору
+        self.assertIn(shown, self.store.next_prompt("proj-a"))  # аудитору
         closed = self.answer()
         self.store.apply_result(closed)
         issue = self.store.status("proj-a")["security_issues"][0]
@@ -472,7 +473,8 @@ class TestSecurityIssues(StoreTestCase):
                           issue["closed_context"]), ("sec-2", None, commit["sha"], context, None))
         self.assertEqual(self.stored_shas(), [(None, None), (None, None)])
         self.store.new_mission("proj-a", "Исправить", BASE)
-        self.assertIn(f"| sec-2 (касается текста; {context}): Пароль в отчёте\n", self.store.next_prompt("proj-a"))
+        self.assertIn(f"| sec-2 (касается текста — со слов агента; {context}): Пароль в отчёте\n",
+                      self.store.next_prompt("proj-a"))
 
     def test_issue_found_by_final_review_of_code_keeps_the_final_commit(self):
         self.start([card("one"), card("two")])

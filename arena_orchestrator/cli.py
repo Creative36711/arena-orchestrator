@@ -7,18 +7,17 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import json
 import os
 import sys
 import uuid
-from contextlib import suppress
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, BinaryIO, TextIO
 
-from .answers import CODE, TEXT
+from .answers import BOTH, CODE, TEXT
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
+from .files import publish
 from .store import Store
 from .validation import MAX_INPUT_BYTES, decode_text, parse_json
 
@@ -91,17 +90,21 @@ def build_parser() -> argparse.ArgumentParser:
     what = command.add_mutually_exclusive_group()
     what.add_argument("--limit", type=int, default=50, help="сколько событий показать (по умолчанию 50)")
     what.add_argument("--step", metavar="ID", help="один шаг целиком, как бы давно он ни был")
-    what.add_argument("--issue", metavar="sec-N", help="критичная проблема и все шаги, где её нашли и закрыли")
+    what.add_argument("--issue", metavar="sec-N",
+                      help="критичная проблема, решения владельца и шаги, где её нашли и закрывали, с их задачами")
     command.add_argument("--for-auditor", action="store_true",
                          help="скрыть объяснения исполнителя (summary и files_changed)")
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить вывод в новый файл UTF-8")
 
-    command = commands.add_parser("issue-type", help="указать, чего касается критичная проблема")
+    command = commands.add_parser("issue-type", help="указать, чего касается критичная проблема, с пояснением агентам")
     _require_project(command)
     command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
-    command.add_argument("--concerns", required=True, choices=(CODE, TEXT),
-                         help="code — файлов или истории репозитория, text — только текста из ответа исполнителя")
-    command.add_argument("--reason", required=True, help="почему; это увидят агенты")
+    command.add_argument("--concerns", required=True, choices=(CODE, TEXT, BOTH),
+                         help="code — файлов или истории репозитория, text — только текста из ответа исполнителя, "
+                              "both — и того и другого: появится вторая запись, каждую закроет своя проверка")
+    command.add_argument("--reason", required=True,
+                         help="пояснение владельца, например «токен отозван»; его прочитают агенты, в том числе "
+                              "независимый аудитор, поэтому не пишите сюда доводы исполнителя и сами секреты")
     return parser
 
 
@@ -130,8 +133,9 @@ def main(argv: list[str] | None = None) -> int:
     except OrchestratorError as exc:
         _write(sys.stderr, f"Отказ: {exc}")
         return EXIT_REFUSED
-    except KeyboardInterrupt:
-        _write(sys.stderr, "Прервано. Прежде чем повторять команду, проверьте состояние: status и history.")
+    except KeyboardInterrupt as exc:
+        said = str(exc) or "Прежде чем повторять команду, проверьте состояние: status и history."
+        _write(sys.stderr, f"Прервано. {said}")
         return EXIT_INTERRUPTED
     if _write(sys.stdout, _as_text(result)):
         return 0
@@ -216,58 +220,75 @@ def _read_file(name: str) -> str:
 
 
 def _save(text: str, name: str) -> dict[str, str]:
-    # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
-    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
-    try:
-        _create_file(name, f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding))
-    except FileExistsError as exc:
-        raise ValidationError(f"Файл {name} уже существует и не будет перезаписан. Укажите другое имя.") from exc
-    except OSError as exc:
-        raise ValidationError(f"Не удалось сохранить {name}: {exc.strerror or exc}.") from exc
-    return {"saved": name}
-
-
-def _create_file(name: str, data: bytes) -> None:
     """Создать новый файл целиком: прерванная запись не оставит под этим именем обрывок.
 
-    Данные пишутся в черновик рядом. Если процесс убьют, останется только черновик.
+    Данные пишутся в черновик рядом. О черновике, который остался, владелец узнаёт при любом исходе —
+    кроме одного: если процесс убьют, сказать об этом будет некому.
     """
+    # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
+    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
+    data = f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding)
     draft = os.path.join(os.path.dirname(name), f"prompt-{uuid.uuid4().hex}.partial")
-    file = open(draft, "xb")
+    try:
+        file = open(draft, "xb")
+    except OSError as exc:
+        raise ValidationError(f"Не удалось сохранить {name}: {exc.strerror or exc}.") from exc
+    try:
+        _write_and_publish(file, draft, name, data)
+    except (ValidationError, KeyboardInterrupt) as exc:
+        left = _discard(draft, name, data)
+        if not left:
+            raise
+        raise type(exc)(f"{exc} {left}".strip()) from exc
+    left = _discard(draft, name, data)
+    return {"saved": name, **({"warning": left} if left else {})}
+
+
+def _write_and_publish(file: BinaryIO, draft: str, name: str, data: bytes) -> None:
     try:
         with file:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        _publish(draft, name)
-    finally:
-        _discard(draft, data)
-
-
-def _publish(draft: str, name: str) -> None:
-    """Дать черновику имя, если оно свободно, — одним действием системы, которое не может затереть чужой файл."""
-    if os.name == "nt":
-        os.rename(draft, name)  # в Windows rename отказывает, если файл уже есть
-        return
-    try:
-        os.link(draft, name)
+        published = publish(draft, name)
+    except FileExistsError as exc:
+        raise ValidationError(f"Файл {name} уже существует и не будет перезаписан. Укажите другое имя.") from exc
     except OSError as exc:
-        if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
-            raise
+        raise ValidationError(f"Не удалось сохранить {name}: {exc.strerror or exc}.") from exc
+    if not published:
         # Обходной путь — занять имя и потом заменить файл — в промежутке затёр бы чужую запись.
         raise ValidationError(
-            f"Файл {name} не создан: на этом диске нет жёстких ссылок ({exc.strerror}), а без них сохранение могло "
-            "бы затереть чужой файл. Укажите папку на другом диске или повторите команду без --out."
-        ) from exc
+            f"Файл {name} не создан: на этом диске нет жёстких ссылок, а без них сохранение могло бы затереть "
+            "чужой файл. Укажите папку на другом диске или повторите команду без --out."
+        )
 
 
-def _discard(draft: str, data: bytes) -> None:
-    """Удалить черновик, если в нём только то, что записали мы. Чужую правку оставить."""
-    with suppress(OSError):
+def _discard(draft: str, name: str, data: bytes) -> str:
+    """Удалить черновик, если в нём только то, что записали мы. Если он остался — что сказать владельцу."""
+    changed = False
+    try:
         with open(draft, "rb") as file:
-            ours = data.startswith(file.read(len(data) + 1))
-        if ours:
+            changed = not data.startswith(file.read(len(data) + 1))
+        if not changed:
             os.remove(draft)
+            return ""
+        reason = "его изменила другая программа"
+    except FileNotFoundError:  # в Windows черновик сам получил готовое имя
+        return ""
+    except OSError as exc:
+        reason = f"удалить его не удалось ({exc.strerror or exc})"
+    try:
+        same = os.path.samefile(draft, name)
+    except OSError:
+        same = False
+    if not same:
+        risk = "Текст в нём может быть неполным или чужим: не передавайте его агенту, проверьте и удалите сами."
+    elif changed:
+        risk = "Это второе имя сохранённого файла, поэтому изменился и он: проверьте его, прежде чем передать агенту."
+    else:
+        risk = ("Это второе имя сохранённого файла: правка одного меняет и другой. Удалите черновик сами, "
+                "сохранённый файл останется.")
+    return f"Остался черновик {draft}: {reason}. {risk}"
 
 
 def _write(stream: TextIO, text: str) -> bool:

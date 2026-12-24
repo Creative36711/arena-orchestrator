@@ -593,6 +593,21 @@ class TestDatabaseOf031(TempDirTestCase):
         with self.assertRaisesRegex(ValidationError, "sec-3"):
             self.store.apply_result(fill(self.store.next_prompt("lost")))
 
+    def test_auditor_is_warned_about_the_lost_record_while_it_is_open(self):
+        """Пока запись с потерянной областью открыта, аудитор обязан видеть предупреждение в промпте."""
+        lost = ("Владелец указал, что она есть и в тексте, но записи об этом нет, и проверки никто не потребует. "
+                "Вернёт запись команда issue-type с --concerns both")
+        self.assertEqual([self.issue("lost", number)["status"] for number in (1, 2)], ["open"] * 2)
+        prompt = self.store.next_prompt("lost")
+        self.assertTrue(prompt.startswith("Роль: независимый Auditor"))
+        for number in (1, 2):
+            with self.subTest(issue=f"sec-{number}"):
+                self.assertIn(f"| sec-{number}, предупреждение: {lost}\n", prompt)
+        # обычные закрытые проблемы не меняются: у них по-прежнему основание закрытия, а не «предупреждение»
+        closed = self.store.next_prompt("explained")
+        self.assertIn("| sec-1. Закрыта (", closed)
+        self.assertNotIn("предупреждение", closed)
+
 
 class TestMigration(AnyMigration, TempDirTestCase):
     SQL, STATE, JOURNAL = LEGACY_SQL, database.LEGACY, "WAL"  # WAL — как у настоящей базы 0.1.0

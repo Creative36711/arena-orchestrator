@@ -500,6 +500,9 @@ def _full_issue(issue: dict[str, Any]) -> list[tuple[str, str]]:
     if issue["closed_basis"]:
         items.append((f"{issue['id']}. {issue['note'] or 'Закрыта'} ({issue['closed_context']}), основание:",
                       issue["closed_basis"]))
+    elif issue["note"]:
+        # Открытая запись тоже может нести предупреждение: например, владелец указал «both», а второй записи нет.
+        items.append((f"{issue['id']}, предупреждение:", issue["note"]))
     return items
 
 

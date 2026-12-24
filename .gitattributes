@@ -16,3 +16,10 @@ research/attempt2/win-logs/*.txt -text
 # 273862a9… совпадает с серверным телом relay_uploads id 29 и с файлом на ПК.
 # Нормализация окончаний строк сломала бы и байтовое сравнение, и хеш.
 research/attempt2/next-prompt-step5.txt -text
+
+# Промпт аудитора шага 7, полученный с ПК владельца через Google Drive: файл
+# записан Windows в UTF-8 с BOM и CRLF-окончаниями, и это часть доказательства —
+# SHA-256 f439e874… совпадает с серверным телом relay_uploads id 34, с
+# метаданными Drive (sha256_checksum, md5_checksum) и с файлом на ПК.
+# Нормализация окончаний строк сломала бы и байтовое сравнение, и хеш.
+research/attempt3/next-prompt-step7.txt -text

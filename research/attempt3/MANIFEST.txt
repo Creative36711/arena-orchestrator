@@ -1,12 +1,15 @@
 # MANIFEST — research/attempt3 (попытка 3 из 3)
 # sha256  bytes  path
 
-6a50047682f3b8fff11e76efe3c6a73ae1ef2589f06421e323290f4fc349ba98  5211  README.md
+6dc9c74da281f9ec3442f024adb71b2d859e65a629f9fd32c0edb94f149387bc  11786  README.md
 9ff96b798b7852e504a8de166ae1fa2f39ef473fe02d610a5159c5fe5c2cc1c2  7572  build-executor-result.py
 1911ca091309606c72b4d3284f61a2e19732bca12d1112cd4edc64e80bc8aa58  132205  executor-result-attempt3.json
+f439e87435ac58888f3e180e6cc315f8ee99a91b469c66cededbd9a3e9a62a17  149542  next-prompt-step7.txt
 9fac0d5562815e55358e0746e6edbfc9923e7990af09178ad4a4ada76580e4b9  124375  report-attempt3.md
 c1f4866f8f275fcc09ac1695d81bef2022c7fa69491976d0fb3c5632b4b3681e  3321  validate-executor-result.log
 99f8f43221a9aaac0f2f37f979815a7469fb1679b1c9bfd5538aefd3f9195aaf  7432  validate-executor-result.py
+3e9e8c603d4f2778fe616014dc1ee3c204c8198213bed1b60487ac8e75b6b323  1682  verify-prompt7.log
+11483fe5b14c4b20a3057b67b7434cd96438ff78022ae0df0b87cdd46cd5df5c  5908  verify-prompt7.py
 
-# файлов: 6
-# суммарный размер: 280116 байт
+# файлов: 9
+# суммарный размер: 443823 байта

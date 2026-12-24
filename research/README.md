@@ -120,6 +120,32 @@ id 6 `executor_result_applied` (`awaiting_executor` → `awaiting_auditor`,
 `2026-12-24T17:14:36.891388+00:00`). Ответ аудитора не создавался и не
 применялся.
 
+## Промпт шага 7
+
+После применения canonical `executor_result` попытки 3 на ПК владельца получен
+следующий промпт цикла — для шага `step-7-71984ca722474c6b` (карточка
+`research-windows-first-cycle`, попытка «3 из 3»). Файл сохранён побайтово в
+[`attempt3/next-prompt-step7.txt`](attempt3/next-prompt-step7.txt):
+149 542 байта, SHA-256
+`f439e87435ac58888f3e180e6cc315f8ee99a91b469c66cededbd9a3e9a62a17` — совпадает
+с серверным телом `relay_uploads` id 34, с метаданными Google Drive
+(`sha256_checksum`, `md5_checksum` = `d0dcf882ea8b36a9136416c1c97db292`) и с
+файлом на ПК владельца. Подробности переноса и сверки — в разделе «Промпт
+шага 7» файла [`attempt3/README.md`](attempt3/README.md).
+
+Перенос шёл через Google Drive — тот канал, который мост
+`Creative36711/supabase-local-bridge` называет основным для файлов
+ПК → ассистент: одноразовая сессия загрузки, `tools/drive-put.ps1` на ПК,
+`download_file` в песочницу. Байты не проходили через контекст ассистента,
+поэтому файл дошёл побайтово.
+
+Проверка (`verify-prompt7.py`): формат файла, идентификаторы, полнота шаблона
+ответа и отсутствие в нём `summary`, `result_text`, `files_changed` исполнителя
+— **33/33 OK, exit 0**.
+
+Состояние миссии на момент получения: `active`, стадия `awaiting_auditor`,
+шаг `step-7-71984ca722474c6b`. Ответ аудитора не создавался и не применялся.
+
 ## Связанная проверка: `--out` против stdout
 
 Регенерация на ПК через `prompt --out` дала 55 396 байт с SHA-256

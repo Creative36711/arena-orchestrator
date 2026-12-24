@@ -1,0 +1,32 @@
+PROMPT_BYTES                                   OK  149542
+PROMPT_SHA256                                  OK  f439e87435ac58888f3e180e6cc315f8ee99a91b469c66cededbd9a3e9a62a17
+PROMPT_MD5                                     OK  d0dcf882ea8b36a9136416c1c97db292
+HAS_BOM                                        OK
+CR_COUNT                                       OK  1169
+LF_COUNT                                       OK  1169
+NO_LONE_LF                                     OK  CRLF-only
+DECODED_CHARS                                  OK  105193
+HAS_ROLE                                       OK
+HAS_READONLY                                   OK
+HAS_INDEPENDENCE                               OK
+ID_PROJECT_ID                                  OK
+ID_MISSION_ID                                  OK
+ID_STEP_ID                                     OK
+ID_CARD_ID                                     OK
+ATTEMPT_3_OF_3                                 OK
+AUDITED_STEP                                   OK
+ANSWER_TYPE                                    OK
+TEMPLATE_FOUND                                 OK
+TEMPLATE_NO_SUMMARY                            OK
+TEMPLATE_NO_RESULT_TEXT                        OK
+TEMPLATE_NO_FILES_CHANGED                      OK
+TEMPLATE_10_CRITERIA                           OK  10
+TEMPLATE_HAS_REMARKS                           OK
+TEMPLATE_HAS_RESOLVED_REMARKS                  OK
+TEMPLATE_HAS_CLARIFICATION_QUESTION            OK
+TEMPLATE_HAS_CRITICAL_SECURITY_ISSUES          OK
+TEMPLATE_HAS_RESOLVED_SECURITY_ISSUES          OK
+PROCESS_DATA_PRESENT                           OK  823 строк
+NO_EXECUTOR_ANSWER_BLOCK                       OK
+
+RESULT: ALL CHECKS OK

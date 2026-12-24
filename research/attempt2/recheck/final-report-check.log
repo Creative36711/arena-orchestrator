@@ -1,0 +1,31 @@
+=== §4 G1 ===
+OK   G1a grep -n "arena_orchestrator status"                    exit=1
+OK   G1b grep -n "arena_orchestrator history"                   exit=1
+OK   G1c grep -n -i -E "^#+ .*status"                           exit=1
+OK   G1d grep -c -E "status"                                    exit=0
+     вывод: 11
+=== §5 G2 ===
+OK   G2a grep -n -E 'не будет перезаписан|никогда не заменяет' exit=0
+     вывод: 345:- `--out` создаёт файл сразу целиком и никогда не заменяет существующий. Если
+OK   G2b sed 39..80 | grep -E 'не будет...|никогда...' exit=1
+=== §6 G3 ===
+OK   G3a grep -n -E 'ровно один JSON|ограждени|без текста вокруг' exit=1
+=== §7 G4 ===
+OK   G4a grep -n -i -E "git clone|clone"                        exit=1
+OK   G4b grep -n -i -E "python.org|pip install|venv..."         exit=1
+OK   G4c grep -n -i -E "PATH"                                   exit=1
+OK   G4d grep -n -i -E "Python \(3\.10"                         exit=0
+     вывод: 7:Программа на Python (3.10+, только стандартная библиотека) хранит состояние
+OK   G4e BRE без -E, неэкранированный | (попытка 1) exit=1
+OK   G4f ERE, неэкранированный |                exit=0
+     вывод: 131:| `unclear` | установить не удалось | то же, что для `code`: неясное не считается безопасным |
+=== контроль: формы, которые НЕ воспроизводят заявленный результат ===
+OK   BRE с экранированным \| (GNU-альтернатива) exit=0
+     вывод: 131:| `unclear` | установить не удалось | то же, что для `code`: неясное не считается безопасным |
+OK   ERE с экранированным \| (литерал)    exit=1
+OK   G3 с экранированным \| (ERE, литерал) exit=1
+OK   G1 без кавычек (grep трактует status как файл) exit=2
+     вывод: grep: status: No such file or directory~README.md:45:python -m arena_orchestrator init~
+OK   G2 с экранированным \| (ERE, литерал) exit=1
+
+ИТОГО: OK=18 FAIL=0

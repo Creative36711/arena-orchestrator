@@ -1,0 +1,295 @@
+
+===== 0. Контекст =====
+PWD=/tmp/ao-base
+HEAD=66b70f1c86840b21378b7be02b21c1fdcaa5fa5b
+README_BLOB=3ec70e58223c48dc62af667dce9dddd4c94b2b6c
+GIT_STATUS=[]
+GREP=grep (GNU grep) 3.8
+PYTHON=Python 3.11.2
+OS=Linux 6.1.158+ x86_64
+
+===== 1. G4 — команды из корня базового репозитория =====
+--- G4a clone (ожидается exit 1, пусто)
+$ grep -n -i -E git clone|clone README.md
+EXIT=1
+--- G4b установка Python/venv (ожидается exit 1, пусто)
+$ grep -n -i -E python\.org|pip install|venv|virtualenv|winget|choco README.md
+EXIT=1
+--- G4c PATH (ожидается exit 1, пусто)
+$ grep -n -i -E PATH README.md
+EXIT=1
+--- G4d единственное упоминание требований к Python (ожидается exit 0, строка 7)
+$ grep -n -i -E Python \(3\.10 README.md
+7:Программа на Python (3.10+, только стандартная библиотека) хранит состояние
+EXIT=0
+--- G4e команда попытки 1 в BRE: | литерал (ожидается exit 1, пусто)
+$ grep -n -i clone|установ|install|python.org|pip|venv|PATH README.md
+EXIT=1
+--- G4f та же в ERE (ожидается exit 0)
+$ grep -n -i -E clone|установ|install|python.org|pip|venv|PATH README.md
+131:| `unclear` | установить не удалось | то же, что для `code`: неясное не считается безопасным |
+EXIT=0
+
+===== 2. G1 — status/history в README не показаны =====
+--- G1a arena_orchestrator status (ожидается exit 1, пусто)
+$ grep -n arena_orchestrator status README.md
+EXIT=1
+--- G1b arena_orchestrator history (ожидается exit 1, пусто)
+$ grep -n arena_orchestrator history README.md
+EXIT=1
+--- G1c раздел про status (ожидается exit 1, пусто)
+$ grep -n -i -E ^#+ .*status README.md
+EXIT=1
+--- G1d где README ссылается на status (ожидается exit 0)
+$ grep -c -E status README.md
+11
+EXIT=0
+
+===== 3. G2 — правило не перезаписывать файл =====
+--- G2a где правило (ожидается exit 0)
+$ grep -n -E не будет перезаписан|никогда не заменяет README.md
+345:- `--out` создаёт файл сразу целиком и никогда не заменяет существующий. Если
+EXIT=0
+--- G2b в Быстром старте (строки 39-80) правила нет (ожидается exit 1, пусто)
+$ bash -c sed -n '39,80p' README.md | grep -n -E 'не будет перезаписан|никогда не заменяет'
+EXIT=1
+
+===== 4. G3 — требование ровно один JSON-объект =====
+--- G3a (ожидается exit 1, пусто)
+$ grep -n -E ровно один JSON|ограждени|без текста вокруг README.md
+EXIT=1
+
+===== 5. Временная БД: полный цикл, явный --db, фиктивные данные =====
+--- init
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite init
+{
+  "created": true,
+  "database": "/tmp/ao-a2w/db.sqlite"
+}
+EXIT=0
+--- project-create
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite project-create --id proj-example-a2 --name Фиктивный-пример-A2 --repo https://example.invalid/fictional-widget-a2
+{
+  "id": "proj-example-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2"
+}
+EXIT=0
+--- project-select
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite project-select proj-example-a2
+{
+  "id": "proj-example-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2",
+  "created_at": "2026-12-24T15:53:37.294092+00:00"
+}
+EXIT=0
+--- new-mission
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite new-mission --project proj-example-a2 --goal Добавить фиктивный виджет A2 --base-sha 0123456789abcdef0123456789abcdef01234567
+{
+  "project_id": "proj-example-a2",
+  "mission_id": "53c065e6917843568384ce7ae709805f",
+  "status": "active",
+  "stage": "mission_proposal",
+  "paused": false,
+  "step_id": "step-1-009d5697e1b940de",
+  "next_action": "Передайте Reviewer промпт из команды prompt."
+}
+EXIT=0
+--- prompt --out
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite prompt --out /tmp/ao-a2w/prompt-1.txt
+{
+  "saved": "/tmp/ao-a2w/prompt-1.txt"
+}
+EXIT=0
+PROMPT_SIZE=3593
+--- собрать ответ по шаблону из промпта
+$ python3 /tmp/ao-attempt2/build-answer.py /tmp/ao-a2w/prompt-1.txt /tmp/ao-a2w/answer-1.json
+ANSWER_WRITTEN /tmp/ao-a2w/answer-1.json
+mission_id 53c065e6917843568384ce7ae709805f
+step_id step-1-009d5697e1b940de
+EXIT=0
+--- apply --file (ожидается exit 0, applied=true)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite apply --file /tmp/ao-a2w/answer-1.json
+{
+  "applied": true,
+  "duplicate": false,
+  "message": "Ответ принят на шаге step-1-009d5697e1b940de.",
+  "opened_security_issues": [],
+  "closed_security_issues": [],
+  "project_id": "proj-example-a2",
+  "mission_id": "53c065e6917843568384ce7ae709805f",
+  "status": "active",
+  "stage": "awaiting_executor",
+  "paused": false,
+  "step_id": "step-2-3708429e8d3e44eb",
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+--- status после apply
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite status
+{
+  "project": {
+    "id": "proj-example-a2",
+    "name": "Фиктивный-пример-A2",
+    "repo_url": "https://example.invalid/fictional-widget-a2",
+    "created_at": "2026-12-24T15:53:37.294092+00:00"
+  },
+  "mission": {
+    "project_id": "proj-example-a2",
+    "mission_id": "53c065e6917843568384ce7ae709805f",
+    "status": "active",
+    "stage": "awaiting_executor",
+    "paused": false,
+    "step_id": "step-2-3708429e8d3e44eb",
+    "owner_goal": "Добавить фиктивный виджет A2",
+    "goal": "Добавить фиктивный виджет A2",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "result_sha": "0123456789abcdef0123456789abcdef01234567",
+    "cards": [
+      {
+        "id": "card-1",
+        "title": "Фиктивная карточка A2",
+        "base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "accepted": false,
+        "accepted_sha": null
+      }
+    ],
+    "current_card": {
+      "id": "card-1",
+      "attempt": "1 из 3",
+      "clarifications": "0 из 3"
+    }
+  },
+  "security_issues": [],
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+--- history --limit 3
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite history --limit 3
+[
+  {
+    "id": 3,
+    "created_at": "2026-12-24T15:53:37.573870+00:00",
+    "mission_id": "53c065e6917843568384ce7ae709805f",
+    "event_type": "mission_proposal_applied",
+    "stage_from": "mission_proposal",
+    "stage_to": "awaiting_executor",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        "card-1"
+      ],
+      "opened_security_issues": [],
+      "closed_security_issues": [],
+      "next_step_id": "step-2-3708429e8d3e44eb"
+    },
+    "answer": {
+      "type": "mission_proposal",
+      "project_id": "proj-example-a2",
+      "mission_id": "53c065e6917843568384ce7ae709805f",
+      "step_id": "step-1-009d5697e1b940de",
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        {
+          "id": "card-1",
+          "title": "Фиктивная карточка A2",
+          "description": "Фиктивное описание карточки для проверки полного цикла.",
+          "criteria": [
+            "Фиктивный критерий 1.",
+            "Фиктивный критерий 2."
+          ],
+          "code_change": false
+        }
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "created_at": "2026-12-24T15:53:37.421106+00:00",
+    "mission_id": "53c065e6917843568384ce7ae709805f",
+    "event_type": "mission_started",
+    "stage_from": null,
+    "stage_to": "mission_proposal",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "next_step_id": "step-1-009d5697e1b940de"
+    },
+    "answer": null
+  },
+  {
+    "id": 1,
+    "created_at": "2026-12-24T15:53:37.294291+00:00",
+    "mission_id": null,
+    "event_type": "project_created",
+    "stage_from": null,
+    "stage_to": null,
+    "details": {
+      "name": "Фиктивный-пример-A2",
+      "repo_url": "https://example.invalid/fictional-widget-a2"
+    },
+    "answer": null
+  }
+]
+EXIT=0
+
+===== 6. Критерий 5 — отказ на ЯВНО несуществующем временном --db =====
+--- status на несуществующем --db (ожидается exit 2)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/does-not-exist/db.sqlite status
+Отказ: База /tmp/ao-a2w/does-not-exist/db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+FILE_EXISTS=false
+DIR_EXISTS=false
+--- project-list на несуществующем --db (ожидается exit 2)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/does-not-exist/db.sqlite project-list
+Отказ: База /tmp/ao-a2w/does-not-exist/db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+FILE_EXISTS_AFTER=false
+
+===== 7. init — единственная команда, создающая БД =====
+--- init в новом каталоге (ожидается exit 0, created=true)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/never/db.sqlite init
+{
+  "created": true,
+  "database": "/tmp/ao-a2w/never/db.sqlite"
+}
+EXIT=0
+FILE_EXISTS=true
+--- init повторно (ожидается exit 0, created=false)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite init
+{
+  "created": false,
+  "database": "/tmp/ao-a2w/db.sqlite"
+}
+EXIT=0
+
+===== 8. Отказы цикла =====
+--- повторный prompt --out в тот же файл (ожидается exit 2)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite prompt --out /tmp/ao-a2w/prompt-1.txt
+Отказ: Файл /tmp/ao-a2w/prompt-1.txt уже существует и не будет перезаписан. Укажите другое имя.
+EXIT=2
+PROMPT_SIZE_STILL=3593
+--- apply с ограждением (ожидается exit 2)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite apply --file /tmp/ao-a2w/answer-fenced.json
+Отказ: Некорректный JSON (строка 1, столбец 1): Expecting value. Нужен ровно один JSON-объект, без текста и ограждения ``` вокруг него.
+EXIT=2
+--- apply без поля cards (ожидается exit 2)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w/db.sqlite apply --file /tmp/ao-a2w/answer-missing.json
+Отказ: Ответ устарел и не применён: шаг step-1-009d5697e1b940de уже закрыт другим ответом. Текущий шаг — step-2-3708429e8d3e44eb. Передайте Executor промпт из команды prompt.
+EXIT=2
+
+===== 9. База по умолчанию не затрагивается (только чтение пути, программа без --db не запускалась) =====
+DEFAULT_DB_EXISTS=false
+DEFAULT_DIR_EXISTS=false
+
+===== 10. Репозиторий после всех проверок =====
+PWD=/tmp/ao-base
+HEAD=66b70f1c86840b21378b7be02b21c1fdcaa5fa5b
+GIT_STATUS=[]
+
+TMP_DIR=/tmp/ao-a2w
+DB=/tmp/ao-a2w/db.sqlite
+PROMPT=/tmp/ao-a2w/prompt-1.txt
+PROMPT_SHA256=04c2fa5c7ab5721b6603d4e62b881c83337088eaa34baeaed7a296136fd91207
+ANSWER=/tmp/ao-a2w/answer-1.json

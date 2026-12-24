@@ -1,0 +1,67 @@
+==============================================================================
+СВЕРКА ЛОКАЛЬНЫХ КОПИЙ С АВТОРИТЕТНЫМИ ХЕШАМИ СЕРВЕРА
+==============================================================================
+
+--- upload 18  c-cycle.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОВПАДАЕТ ПОСЛЕ ДОБАВЛЕНИЯ BOM
+                 размер 2018 (сервер 2021)
+
+--- upload 19  e-apply.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     — файла нет
+
+--- upload 20  f-refusals.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОДЕРЖАТЕЛЬНО РАЗЛИЧАЕТСЯ
+                 размер 1644 (сервер 1398)
+                 расхождений по строкам: 20
+                    @@ -7,34 +7,11 @@
+                     MISSING_DIR_EXISTS=False
+                     --- project-list на несуществующем --db
+                     $ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite project-list
+                    -Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте нод`�c�4,t,4-�`�4.�/�/4,4/t-4/�.H[�]
+                    -�B�VUL�B�RT��S��ђSW�VT���Q�T�Q�[
+
+--- upload 21  g-integrity.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОВПАДАЕТ ПОСЛЕ ДОБАВЛЕНИЯ BOM
+                 размер 342 (сервер 345)
+
+--- upload 22  win-prompt-1.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     — файла нет
+
+--- upload 23  a-env.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОВПАДАЕТ ПОСЛЕ ДОБАВЛЕНИЯ BOM
+                 размер 765 (сервер 768)
+
+--- upload 24  b-g4.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОДЕРЖАТЕЛЬНО РАЗЛИЧАЕТСЯ
+                 размер 1691 (сервер 1694)
+                 расхождений по строкам: 3
+                    @@ -30,7 +30,7 @@
+                     G1_COMMAND_2=grep -n arena_orchestrator_history README.md
+                     G1b_OUTPUT=[]
+                     G1b_EXIT=1
+                    -G1_COMMAND_7=grep -n -i -E hash_headers_status README.md
+                    +G1_COMMAND_3=grep -n -i -E hash_headers_status README.md
+
+--- upload 25  h-pilot.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     — файла нет
+
+--- upload 26  i-refusals.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОВПАДАЕТ ПОБАЙТОВО
+
+--- upload 27  j-final.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     СОВПАДАЕТ ПОБАЙТОВО
+
+--- upload 28  k-cleanup.txt
+    server-auth/  СОВПАДАЕТ ПОБАЙТОВО
+    win-logs/     — файла нет
+

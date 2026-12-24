@@ -1,0 +1,10 @@
+MISSING_TARGET=C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite
+--- status на несуществующем --db
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite status
+Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+MISSING_FILE_EXISTS=False
+MISSING_DIR_EXISTS=False
+--- project-list на несуществующем --db
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite project-list
+Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте нод`�c�4,t,4-�`�4.�/�/4,4/t-4/�.H[�]�B�VUL�B�RT��S��ђSW�VT���Q�T�Q�[�CB�KKH��\K[�]4/�/�,�`�/�`4/t/�4,�4`�/�`�4-�-H4a4,4.t.�B�]ۈ[H\�[�W�ܘ�\��]܈KY�Η\�\��ܙX]]�W\]W��[[\[�XL�]�[����]H��\K[�]Η\�\��ܙX]]�W\]W��[[\[�XL�]�[���\LK�B�'�`�.�,4-Έ4)4,4.t.�Η\�\��ܙX]]�W\]W��[[\[�XL�]�[���\LK�4`�-�-H4`t`�bt-t`t`�,�`�-t`�4.4/t-H4,t`�-4-t`�4/�-t`4-t-�,4/�.4`t,4/K�4(�.�,4-�.4`�-H4-4`4`�,�/�-H4.4/4c˃B�VUL�B���T��V�W��SL͍LB

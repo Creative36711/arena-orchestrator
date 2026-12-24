@@ -1,0 +1,60 @@
+﻿PATH=C:\projects\arena-orchestrator-pilot-data\orchestrator.db
+SIZE=139264
+LASTWRITE_UTC=2026-12-24T15:22:24Z
+LASTWRITE_LOCAL=2026-12-24T18:22:24
+CREATED_UTC=2026-12-24T10:58:30Z
+SHA256=B9C36FDEEFC40C186F6CF910F8DE1BCB8DD7258CDA7FF9230BDD1C23C3342A9D
+NOW_UTC=2026-12-24T15:59:42Z
+DIRITEM=ao-apply-step2.ps1 len=1665 mtime=2026-12-24T14:38:21Z
+DIRITEM=ao-cleanup3.ps1 len=3541 mtime=2026-12-24T14:58:38Z
+DIRITEM=ao-diff-prompt.ps1 len=2343 mtime=2026-12-24T14:52:02Z
+DIRITEM=ao-dump-proposal.ps1 len=2334 mtime=2026-12-24T14:50:04Z
+DIRITEM=ao-final-read.ps1 len=1925 mtime=2026-12-24T14:39:18Z
+DIRITEM=ao-final-state.ps1 len=336 mtime=2026-12-24T15:03:30Z
+DIRITEM=ao-gzip-prompt.ps1 len=896 mtime=2026-12-24T14:42:08Z
+DIRITEM=ao-hashes.ps1 len=1126 mtime=2026-12-24T14:40:24Z
+DIRITEM=ao-probe-status.ps1 len=1851 mtime=2026-12-24T14:33:14Z
+DIRITEM=ao-probe-status2.ps1 len=1341 mtime=2026-12-24T14:33:35Z
+DIRITEM=ao-pull-status.ps1 len=1096 mtime=2026-12-24T14:35:14Z
+DIRITEM=ao-verify-prompt.ps1 len=1567 mtime=2026-12-24T14:51:23Z
+DIRITEM=goal.txt len=520 mtime=2026-12-24T10:58:28Z
+DIRITEM=orchestrator.db len=139264 mtime=2026-12-24T15:22:24Z
+DIRITEM=reviewer-answer-step-1.json len=7210 mtime=2026-12-24T13:50:59Z
+DIRITEM=reviewer-prompt.txt len=4147 mtime=2026-12-24T11:00:35Z
+{
+  "project": {
+    "id": "b0e180ca47d84696866cc3f7f6e14415",
+    "name": "arena-orchestrator",
+    "repo_url": "https://github.com/Creative36711/arena-orchestrator.git",
+    "created_at": "2026-12-24T10:58:30.987938+00:00"
+  },
+  "mission": {
+    "project_id": "b0e180ca47d84696866cc3f7f6e14415",
+    "mission_id": "5ecb772260bd4556adf7131ab85684fd",
+    "status": "active",
+    "stage": "awaiting_executor",
+    "paused": false,
+    "step_id": "step-4-2f3a6c7349124e66",
+    "owner_goal": "Проверить, достаточно ли документации и CLI-подсказок оркестратора для первого ручного цикла владельца на Windows, и предложить небольшие карточки для устранения подтверждённых пробелов. Не менять архитектуру, не добавлять интеграции и не расширять функциональность без необходимости\r\n",
+    "goal": "Проверить, достаточно ли документации и CLI-подсказок оркестратора для первого ручного цикла владельца на Windows, и предложить небольшие карточки для устранения подтверждённых пробелов. Не менять архитектуру, не добавлять интеграции и не расширять функциональность без необходимости",
+    "base_sha": "66b70f1c86840b21378b7be02b21c1fdcaa5fa5b",
+    "result_sha": "66b70f1c86840b21378b7be02b21c1fdcaa5fa5b",
+    "cards": [
+      {
+        "id": "research-windows-first-cycle",
+        "title": "Исследовать достаточность README и CLI-подсказок для первого цикла на Windows",
+        "base_sha": "66b70f1c86840b21378b7be02b21c1fdcaa5fa5b",
+        "accepted": false,
+        "accepted_sha": null
+      }
+    ],
+    "current_card": {
+      "id": "research-windows-first-cycle",
+      "attempt": "2 из 3",
+      "clarifications": "0 из 3"
+    }
+  },
+  "security_issues": [],
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+STATUS_EXIT=0

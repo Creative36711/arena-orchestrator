@@ -1,0 +1,17 @@
+﻿MISSING_TARGET=C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite
+--- status на несуществующем --db
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite status
+Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+MISSING_FILE_EXISTS=False
+MISSING_DIR_EXISTS=False
+--- project-list на несуществующем --db
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite project-list
+Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+MISSING_FILE_EXISTS_AFTER=False
+--- prompt --out повторно в тот же файл
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite prompt --out C:\Users\Creative\AppData\Local\Temp\ao-a2-win\prompt-1.txt
+Отказ: Файл C:\Users\Creative\AppData\Local\Temp\ao-a2-win\prompt-1.txt уже существует и не будет перезаписан. Укажите другое имя.
+EXIT=2
+PROMPT_SIZE_STILL=3650

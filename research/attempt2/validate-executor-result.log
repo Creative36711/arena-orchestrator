@@ -1,0 +1,42 @@
+OK   нет ограждения ``` вокруг объекта (файл не начинается с fence)
+OK   нет ограждения ``` вокруг объекта (файл не заканчивается на fence)
+OK   нет текста вокруг объекта: начинается с '{'
+OK   нет текста вокруг объекта: заканчивается на '}'
+OK   внутри JSON нет fence-строк вне строковых значений (проверено парсингом)
+OK   json.loads без ошибок
+OK   raw_decode съедает строку целиком (нет текста вокруг) | end=68106 len=68106
+OK   raw_decode даёт тот же объект
+OK   верхний уровень — dict
+OK   ровно один JSON-объект (нет массива)
+OK   type == executor_result | 'executor_result'
+OK   project_id | 'b0e180ca47d84696866cc3f7f6e14415'
+OK   mission_id | '5ecb772260bd4556adf7131ab85684fd'
+OK   step_id | 'step-4-2f3a6c7349124e66'
+OK   card_id | 'research-windows-first-cycle'
+OK   attempt == 2 (int, не строка) | 2
+OK   files_changed == [] | []
+OK   ключи и их порядок == шаблону | ['type', 'project_id', 'mission_id', 'step_id', 'card_id', 'attempt', 'summary', 'files_changed', 'result_text']
+OK   summary — непустая строка | 2751 симв.
+OK   result_text — непустая строка | 64017 симв.
+OK   result_text == report-attempt2.md
+OK   round-trip (json -> json) идентичен
+OK   round-trip json.loads(json.dumps(obj)) == obj
+OK   в result_text нет маркера '<<ЗАПОЛНИ'
+OK   в result_text нет маркера 'TODO'
+OK   в result_text нет маркера 'TBD'
+OK   в result_text нет маркера 'XXX'
+OK   result_text содержит 'G1'
+OK   result_text содержит 'G2'
+OK   result_text содержит 'G3'
+OK   result_text содержит 'G4'
+OK   result_text содержит 'G5'
+OK   result_text содержит 'G6'
+OK   result_text содержит 'final-report-check.log'
+OK   result_text содержит 'arena_orchestrator status'
+OK   result_text содержит 'ровно один JSON|ограждени|без текста вокруг'
+
+sha256(result_text) = 031163f266a55327b280f0c8489a4b0da73599f59cbc0f7f802a654ec43fe665
+sha256(файла)       = c694e5148ad64efcc41b8abd68d487f0aebe8a6be4946d33e732a81c2d4443e0
+длина файла        = 94250 байт
+
+ИТОГ: ВСЁ ОК

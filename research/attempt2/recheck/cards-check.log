@@ -1,0 +1,95 @@
+
+===== Подготовка: свежая миссия на новой временной БД =====
+--- init
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite init
+{
+  "created": true,
+  "database": "/tmp/ao-a2w3/db.sqlite"
+}
+EXIT=0
+--- project-create
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite project-create --id proj-cards-a2 --name Фиктивный-пример-A2 --repo https://example.invalid/fictional-widget-a2
+{
+  "id": "proj-cards-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2"
+}
+EXIT=0
+--- project-select
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite project-select proj-cards-a2
+{
+  "id": "proj-cards-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2",
+  "created_at": "2026-12-24T16:42:50.101106+00:00"
+}
+EXIT=0
+--- new-mission
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite new-mission --project proj-cards-a2 --goal Добавить фиктивный виджет A2 --base-sha 0123456789abcdef0123456789abcdef01234567
+{
+  "project_id": "proj-cards-a2",
+  "mission_id": "34092491d7474029a013aed7786de802",
+  "status": "active",
+  "stage": "mission_proposal",
+  "paused": false,
+  "step_id": "step-1-c7c2272b19454921",
+  "next_action": "Передайте Reviewer промпт из команды prompt."
+}
+EXIT=0
+--- prompt --out
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite prompt --out /tmp/ao-a2w3/prompt-1.txt
+{
+  "saved": "/tmp/ao-a2w3/prompt-1.txt"
+}
+EXIT=0
+
+===== Сборка ответа без поля cards =====
+answer-missing.json written; mission_id=34092491d7474029a013aed7786de802 step_id=step-1-c7c2272b19454921
+HAS_CARDS_KEY=False
+--- содержимое answer-missing.json ---
+{
+  "type": "mission_proposal",
+  "project_id": "proj-cards-a2",
+  "mission_id": "34092491d7474029a013aed7786de802",
+  "step_id": "step-1-c7c2272b19454921",
+  "goal": "Добавить фиктивный виджет A2"
+}
+
+===== apply без поля cards на СВЕЖЕМ шаге (ожидается отказ валидатора cards) =====
+--- apply без поля cards
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite apply --file /tmp/ao-a2w3/answer-missing.json
+Отказ: mission_proposal: отсутствуют обязательные поля: cards
+EXIT=2
+
+===== apply с пустым cards[] =====
+--- apply с пустым cards
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite apply --file /tmp/ao-a2w3/answer-empty-cards.json
+Отказ: cards: ожидается хотя бы одна карточка
+EXIT=2
+
+===== Контроль: тот же свежий шаг принимает корректный ответ (cards на месте) =====
+--- apply с корректным cards
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w3/db.sqlite apply --file /tmp/ao-a2w3/answer-ok.json
+{
+  "applied": true,
+  "duplicate": false,
+  "message": "Ответ принят на шаге step-1-c7c2272b19454921.",
+  "opened_security_issues": [],
+  "closed_security_issues": [],
+  "project_id": "proj-cards-a2",
+  "mission_id": "34092491d7474029a013aed7786de802",
+  "status": "active",
+  "stage": "awaiting_executor",
+  "paused": false,
+  "step_id": "step-2-3b6fe0055b224e92",
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+
+===== Состояние по умолчанию и репозиторий =====
+DEFAULT_DB_EXISTS=false
+DEFAULT_DIR_EXISTS=false
+ORCHESTRATOR_DB_SET=<unset>
+PWD=/tmp/ao-base2
+HEAD=66b70f1c86840b21378b7be02b21c1fdcaa5fa5b
+GIT_STATUS=[]

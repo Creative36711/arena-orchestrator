@@ -1,0 +1,59 @@
+README=/home/user/arena-orchestrator/research/attempt2/recheck/README.md
+README_SHA256=4b8a542563d5fcfbf272f4ffa86c2d8020a5f4bc009faf625f654ee737f231df
+README_BYTES=35308
+README_LINES=410
+GREP=grep (GNU grep) 3.8
+===== G1 =====
+--- G1a
+$ grep -n 'arena_orchestrator status' README.md 
+EXIT=1
+--- G1b
+$ grep -n 'arena_orchestrator history' README.md 
+EXIT=1
+--- G1c
+$ grep -n -i -E '^#+ .*status' README.md 
+EXIT=1
+--- G1d
+$ grep -c -E status README.md 
+11
+EXIT=0
+===== G2 =====
+--- G2a
+$ grep -n -E 'не будет перезаписан|никогда не заменяет' README.md 
+345:- `--out` создаёт файл сразу целиком и никогда не заменяет существующий. Если
+EXIT=0
+--- G2b
+$ bash -c 'sed -n '\''39,80p'\'' README.md | grep -n -E '\''не будет перезаписан|никогда не заменяет'\''' 
+EXIT=1
+===== G3 =====
+--- G3a
+$ grep -n -E 'ровно один JSON|ограждени|без текста вокруг' README.md 
+EXIT=1
+===== G4 =====
+--- G4a
+$ grep -n -i -E 'git clone|clone' README.md 
+EXIT=1
+--- G4b
+$ grep -n -i -E 'python\.org|pip install|venv|virtualenv|winget|choco' README.md 
+EXIT=1
+--- G4c
+$ grep -n -i -E PATH README.md 
+EXIT=1
+--- G4d
+$ grep -n -i -E 'Python \(3\.10' README.md 
+7:Программа на Python (3.10+, только стандартная библиотека) хранит состояние
+EXIT=0
+--- G4e (BRE, команда попытки 1)
+$ grep -n -i 'clone|установ|install|python.org|pip|venv|PATH' README.md 
+EXIT=1
+--- G4f (ERE)
+$ grep -n -i -E 'clone|установ|install|python.org|pip|venv|PATH' README.md 
+131:| `unclear` | установить не удалось | то же, что для `code`: неясное не считается безопасным |
+EXIT=0
+===== G1 та же команда в §14 отчёта (кавычки сохранены) =====
+--- G1a' (кавычки)
+$ grep -n 'arena_orchestrator status' README.md 
+EXIT=1
+--- G1b' (кавычки)
+$ grep -n 'arena_orchestrator history' README.md 
+EXIT=1

@@ -1,0 +1,142 @@
+PWD=C:\projects\arena-orchestrator-pilot
+HEAD=66b70f1c86840b21378b7be02b21c1fdcaa5fa5b
+HEAD_EXIT=0
+README_BLOB=3ec70e58223c48dc62af667dce9dddd4c94b2b6c
+GIT_STATUS=[]
+GIT_STATUS_EXIT=0
+README_SIZE=35718
+MISSING_TARGET=C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite
+STATUS_OUTPUT_BEGIN
+Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+STATUS_EXIT=2
+STATUS_OUTPUT_END
+MISSING_FILE_EXISTS=False
+MISSING_DIR_EXISTS=False
+PROJECT_LIST_OUTPUT_BEGIN
+Отказ: База C:\Users\Creative\AppData\Local\Temp\ao-a2-win\does-not-exist\db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+PROJECT_LIST_EXIT=2
+PROJECT_LIST_OUTPUT_END
+MISSING_FILE_EXISTS_AFTER=False
+MISSING_DIR_EXISTS_AFTER=False
+DB_PATH=C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite
+PROMPT_PATH=C:\Users\Creative\AppData\Local\Temp\ao-a2-win\prompt-1.txt
+PROMPT_EXISTS=True
+PROMPT_SIZE_BEFORE=3650
+PROMPT_OUTPUT_BEGIN
+Отказ: Файл C:\Users\Creative\AppData\Local\Temp\ao-a2-win\prompt-1.txt уже существует и не будет перезаписан. Укажите другое имя.
+PROMPT_EXIT=2
+PROMPT_OUTPUT_END
+PROMPT_SIZE_AFTER=3650
+STATUS_TEMP_DB_BEGIN
+{
+  "project": {
+    "id": "proj-example-a2",
+    "name": "Фиктивный-пример-A2",
+    "repo_url": "https://example.invalid/fictional-widget-a2",
+    "created_at": "2026-12-24T15:57:08.070339+00:00"
+  },
+  "mission": {
+    "project_id": "proj-example-a2",
+    "mission_id": "8981681bb16d4be2becf045bb3340c79",
+    "status": "active",
+    "stage": "awaiting_executor",
+    "paused": false,
+    "step_id": "step-2-362b2f6a400f4c42",
+    "owner_goal": "Добавить фиктивный виджет A2",
+    "goal": "Добавить фиктивный виджет A2",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "result_sha": "0123456789abcdef0123456789abcdef01234567",
+    "cards": [
+      {
+        "id": "card-1",
+        "title": "Фиктивная карточка A2",
+        "base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "accepted": false,
+        "accepted_sha": null
+      }
+    ],
+    "current_card": {
+      "id": "card-1",
+      "attempt": "1 из 3",
+      "clarifications": "0 из 3"
+    }
+  },
+  "security_issues": [],
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+STATUS_TEMP_DB_EXIT=0
+STATUS_TEMP_DB_END
+HISTORY_TEMP_DB_BEGIN
+[
+  {
+    "id": 3,
+    "created_at": "2026-12-24T15:57:14.053720+00:00",
+    "mission_id": "8981681bb16d4be2becf045bb3340c79",
+    "event_type": "mission_proposal_applied",
+    "stage_from": "mission_proposal",
+    "stage_to": "awaiting_executor",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        "card-1"
+      ],
+      "opened_security_issues": [],
+      "closed_security_issues": [],
+      "next_step_id": "step-2-362b2f6a400f4c42"
+    },
+    "answer": {
+      "type": "mission_proposal",
+      "project_id": "proj-example-a2",
+      "mission_id": "8981681bb16d4be2becf045bb3340c79",
+      "step_id": "step-1-6e73ab17ac2643c0",
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        {
+          "id": "card-1",
+          "title": "Фиктивная карточка A2",
+          "description": "Фиктивное описание карточки для проверки полного цикла.",
+          "criteria": [
+            "Фиктивный критерий 1.",
+            "Фиктивный критерий 2."
+          ],
+          "code_change": false
+        }
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "created_at": "2026-12-24T15:57:09.912361+00:00",
+    "mission_id": "8981681bb16d4be2becf045bb3340c79",
+    "event_type": "mission_started",
+    "stage_from": null,
+    "stage_to": "mission_proposal",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "next_step_id": "step-1-6e73ab17ac2643c0"
+    },
+    "answer": null
+  },
+  {
+    "id": 1,
+    "created_at": "2026-12-24T15:57:08.070339+00:00",
+    "mission_id": null,
+    "event_type": "project_created",
+    "stage_from": null,
+    "stage_to": null,
+    "details": {
+      "name": "Фиктивный-пример-A2",
+      "repo_url": "https://example.invalid/fictional-widget-a2"
+    },
+    "answer": null
+  }
+]
+HISTORY_TEMP_DB_EXIT=0
+HISTORY_TEMP_DB_END
+DEFAULT_DB_EXISTS=False
+DEFAULT_DIR_EXISTS=False
+PILOT_DB_EXISTS=True
+PILOT_DB_SHA256=B9C36FDEEFC40C186F6CF910F8DE1BCB8DD7258CDA7FF9230BDD1C23C3342A9D
+PILOT_DB_SIZE=139264
+PILOT_DB_MTIME_UTC=2026-12-24T15:22:24Z

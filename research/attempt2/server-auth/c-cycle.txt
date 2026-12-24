@@ -1,0 +1,46 @@
+﻿PWD=C:\projects\arena-orchestrator-pilot
+DB=C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite
+--- init
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite init
+{
+  "created": true,
+  "database": "C:\\Users\\Creative\\AppData\\Local\\Temp\\ao-a2-win\\db.sqlite"
+}
+EXIT=0
+--- project-create
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite project-create --id proj-example-a2 --name Фиктивный-пример-A2 --repo https://example.invalid/fictional-widget-a2
+{
+  "id": "proj-example-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2"
+}
+EXIT=0
+--- project-select
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite project-select proj-example-a2
+{
+  "id": "proj-example-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2",
+  "created_at": "2026-12-24T15:57:08.070339+00:00"
+}
+EXIT=0
+--- new-mission
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite new-mission --project proj-example-a2 --goal Добавить фиктивный виджет A2 --base-sha 0123456789abcdef0123456789abcdef01234567
+{
+  "project_id": "proj-example-a2",
+  "mission_id": "8981681bb16d4be2becf045bb3340c79",
+  "status": "active",
+  "stage": "mission_proposal",
+  "paused": false,
+  "step_id": "step-1-6e73ab17ac2643c0",
+  "next_action": "Передайте Reviewer промпт из команды prompt."
+}
+EXIT=0
+--- prompt --out
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite prompt --out C:\Users\Creative\AppData\Local\Temp\ao-a2-win\prompt-1.txt
+{
+  "saved": "C:\\Users\\Creative\\AppData\\Local\\Temp\\ao-a2-win\\prompt-1.txt"
+}
+EXIT=0
+PROMPT_SIZE=3650
+PROMPT_SHA256=AAFD61BC833517E994E766ABFF5AEB95020D5DA22DFF104220C072B07DBA760C

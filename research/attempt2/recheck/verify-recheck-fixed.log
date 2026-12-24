@@ -1,0 +1,242 @@
+
+===== 0. Контекст =====
+PWD=/tmp/ao-base2
+HEAD=66b70f1c86840b21378b7be02b21c1fdcaa5fa5b
+README_BLOB=3ec70e58223c48dc62af667dce9dddd4c94b2b6c
+README_BYTES=35308
+README_LINES=410
+GIT_STATUS=[]
+GREP=grep (GNU grep) 3.8
+PYTHON=Python 3.11.2
+OS=Linux 6.1.158+ x86_64
+
+===== 1. Полный цикл на временной БД (явный --db) =====
+--- init
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite init
+{
+  "created": true,
+  "database": "/tmp/ao-a2w2/db.sqlite"
+}
+EXIT=0
+--- project-create
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite project-create --id proj-example-a2 --name Фиктивный-пример-A2 --repo https://example.invalid/fictional-widget-a2
+{
+  "id": "proj-example-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2"
+}
+EXIT=0
+--- project-select
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite project-select proj-example-a2
+{
+  "id": "proj-example-a2",
+  "name": "Фиктивный-пример-A2",
+  "repo_url": "https://example.invalid/fictional-widget-a2",
+  "created_at": "2026-12-24T16:42:30.584488+00:00"
+}
+EXIT=0
+--- new-mission
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite new-mission --project proj-example-a2 --goal Добавить фиктивный виджет A2 --base-sha 0123456789abcdef0123456789abcdef01234567
+{
+  "project_id": "proj-example-a2",
+  "mission_id": "f195b1edf46b4771a3c4c96cda54dee1",
+  "status": "active",
+  "stage": "mission_proposal",
+  "paused": false,
+  "step_id": "step-1-6d9503a0370f4092",
+  "next_action": "Передайте Reviewer промпт из команды prompt."
+}
+EXIT=0
+--- prompt --out
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite prompt --out /tmp/ao-a2w2/prompt-1.txt
+{
+  "saved": "/tmp/ao-a2w2/prompt-1.txt"
+}
+EXIT=0
+PROMPT_SIZE=3593
+PROMPT_SHA256=55847f26e768d6b24e5307a0319dbc709a87160e09b8c41ddc0d681227c4d434
+--- собрать ответ по шаблону из промпта
+$ python3 /tmp/ao-attempt2/build-answer.py /tmp/ao-a2w2/prompt-1.txt /tmp/ao-a2w2/answer-1.json
+ANSWER_WRITTEN /tmp/ao-a2w2/answer-1.json
+mission_id f195b1edf46b4771a3c4c96cda54dee1
+step_id step-1-6d9503a0370f4092
+EXIT=0
+--- apply --file
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite apply --file /tmp/ao-a2w2/answer-1.json
+{
+  "applied": true,
+  "duplicate": false,
+  "message": "Ответ принят на шаге step-1-6d9503a0370f4092.",
+  "opened_security_issues": [],
+  "closed_security_issues": [],
+  "project_id": "proj-example-a2",
+  "mission_id": "f195b1edf46b4771a3c4c96cda54dee1",
+  "status": "active",
+  "stage": "awaiting_executor",
+  "paused": false,
+  "step_id": "step-2-375b51f18aa8455d",
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+--- status
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite status
+{
+  "project": {
+    "id": "proj-example-a2",
+    "name": "Фиктивный-пример-A2",
+    "repo_url": "https://example.invalid/fictional-widget-a2",
+    "created_at": "2026-12-24T16:42:30.584488+00:00"
+  },
+  "mission": {
+    "project_id": "proj-example-a2",
+    "mission_id": "f195b1edf46b4771a3c4c96cda54dee1",
+    "status": "active",
+    "stage": "awaiting_executor",
+    "paused": false,
+    "step_id": "step-2-375b51f18aa8455d",
+    "owner_goal": "Добавить фиктивный виджет A2",
+    "goal": "Добавить фиктивный виджет A2",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "result_sha": "0123456789abcdef0123456789abcdef01234567",
+    "cards": [
+      {
+        "id": "card-1",
+        "title": "Фиктивная карточка A2",
+        "base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "accepted": false,
+        "accepted_sha": null
+      }
+    ],
+    "current_card": {
+      "id": "card-1",
+      "attempt": "1 из 3",
+      "clarifications": "0 из 3"
+    }
+  },
+  "security_issues": [],
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+--- history --limit 3
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite history --limit 3
+[
+  {
+    "id": 3,
+    "created_at": "2026-12-24T16:42:30.975635+00:00",
+    "mission_id": "f195b1edf46b4771a3c4c96cda54dee1",
+    "event_type": "mission_proposal_applied",
+    "stage_from": "mission_proposal",
+    "stage_to": "awaiting_executor",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        "card-1"
+      ],
+      "opened_security_issues": [],
+      "closed_security_issues": [],
+      "next_step_id": "step-2-375b51f18aa8455d"
+    },
+    "answer": {
+      "type": "mission_proposal",
+      "project_id": "proj-example-a2",
+      "mission_id": "f195b1edf46b4771a3c4c96cda54dee1",
+      "step_id": "step-1-6d9503a0370f4092",
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        {
+          "id": "card-1",
+          "title": "Фиктивная карточка A2",
+          "description": "Фиктивное описание карточки для проверки полного цикла.",
+          "criteria": [
+            "Фиктивный критерий 1.",
+            "Фиктивный критерий 2."
+          ],
+          "code_change": false
+        }
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "created_at": "2026-12-24T16:42:30.770722+00:00",
+    "mission_id": "f195b1edf46b4771a3c4c96cda54dee1",
+    "event_type": "mission_started",
+    "stage_from": null,
+    "stage_to": "mission_proposal",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "next_step_id": "step-1-6d9503a0370f4092"
+    },
+    "answer": null
+  },
+  {
+    "id": 1,
+    "created_at": "2026-12-24T16:42:30.584780+00:00",
+    "mission_id": null,
+    "event_type": "project_created",
+    "stage_from": null,
+    "stage_to": null,
+    "details": {
+      "name": "Фиктивный-пример-A2",
+      "repo_url": "https://example.invalid/fictional-widget-a2"
+    },
+    "answer": null
+  }
+]
+EXIT=0
+
+===== 2. Отрицательные тесты — только явный несуществующий временный --db =====
+--- status на несуществующем --db
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/does-not-exist/db.sqlite status
+Отказ: База /tmp/ao-a2w2/does-not-exist/db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+FILE_EXISTS=false
+DIR_EXISTS=false
+--- project-list на несуществующем --db
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/does-not-exist/db.sqlite project-list
+Отказ: База /tmp/ao-a2w2/does-not-exist/db.sqlite не найдена. Проверьте --db или создайте новую базу командой init.
+EXIT=2
+FILE_EXISTS_AFTER=false
+
+===== 3. init — единственная команда, создающая БД =====
+--- init в новом каталоге
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/never/db.sqlite init
+{
+  "created": true,
+  "database": "/tmp/ao-a2w2/never/db.sqlite"
+}
+EXIT=0
+FILE_EXISTS=true
+--- init повторно на готовой БД
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite init
+{
+  "created": false,
+  "database": "/tmp/ao-a2w2/db.sqlite"
+}
+EXIT=0
+
+===== 4. Отказы цикла =====
+--- повторный prompt --out в тот же файл
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite prompt --out /tmp/ao-a2w2/prompt-1.txt
+Отказ: Файл /tmp/ao-a2w2/prompt-1.txt уже существует и не будет перезаписан. Укажите другое имя.
+EXIT=2
+PROMPT_SIZE_STILL=3593
+--- apply с ограждением (fenced)
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite apply --file /tmp/ao-a2w2/answer-fenced.json
+Отказ: Некорректный JSON (строка 1, столбец 1): Expecting value. Нужен ровно один JSON-объект, без текста и ограждения ``` вокруг него.
+EXIT=2
+--- apply без поля cards
+$ python3 -m arena_orchestrator --db /tmp/ao-a2w2/db.sqlite apply --file /tmp/ao-a2w2/answer-missing.json
+Отказ: Ответ устарел и не применён: шаг step-1-6d9503a0370f4092 уже закрыт другим ответом. Текущий шаг — step-2-375b51f18aa8455d. Передайте Executor промпт из команды prompt.
+EXIT=2
+
+===== 5. База по умолчанию — только чтение пути, программа без --db не запускалась =====
+DEFAULT_DB_EXISTS=false
+DEFAULT_DIR_EXISTS=false
+ORCHESTRATOR_DB_SET=<unset>
+
+===== 6. Репозиторий после всех проверок =====
+PWD=/tmp/ao-base2
+HEAD=66b70f1c86840b21378b7be02b21c1fdcaa5fa5b
+GIT_STATUS=[]

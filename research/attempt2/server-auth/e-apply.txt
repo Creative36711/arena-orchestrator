@@ -1,0 +1,124 @@
+﻿--- apply --file
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite apply --file C:\Users\Creative\AppData\Local\Temp\ao-a2-win\answer-1.json
+{
+  "applied": true,
+  "duplicate": false,
+  "message": "Ответ принят на шаге step-1-6e73ab17ac2643c0.",
+  "opened_security_issues": [],
+  "closed_security_issues": [],
+  "project_id": "proj-example-a2",
+  "mission_id": "8981681bb16d4be2becf045bb3340c79",
+  "status": "active",
+  "stage": "awaiting_executor",
+  "paused": false,
+  "step_id": "step-2-362b2f6a400f4c42",
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+--- status
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite status
+{
+  "project": {
+    "id": "proj-example-a2",
+    "name": "Фиктивный-пример-A2",
+    "repo_url": "https://example.invalid/fictional-widget-a2",
+    "created_at": "2026-12-24T15:57:08.070339+00:00"
+  },
+  "mission": {
+    "project_id": "proj-example-a2",
+    "mission_id": "8981681bb16d4be2becf045bb3340c79",
+    "status": "active",
+    "stage": "awaiting_executor",
+    "paused": false,
+    "step_id": "step-2-362b2f6a400f4c42",
+    "owner_goal": "Добавить фиктивный виджет A2",
+    "goal": "Добавить фиктивный виджет A2",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "result_sha": "0123456789abcdef0123456789abcdef01234567",
+    "cards": [
+      {
+        "id": "card-1",
+        "title": "Фиктивная карточка A2",
+        "base_sha": "0123456789abcdef0123456789abcdef01234567",
+        "accepted": false,
+        "accepted_sha": null
+      }
+    ],
+    "current_card": {
+      "id": "card-1",
+      "attempt": "1 из 3",
+      "clarifications": "0 из 3"
+    }
+  },
+  "security_issues": [],
+  "next_action": "Передайте Executor промпт из команды prompt."
+}
+EXIT=0
+--- history --limit 3
+$ python -m arena_orchestrator --db C:\Users\Creative\AppData\Local\Temp\ao-a2-win\db.sqlite history --limit 3
+[
+  {
+    "id": 3,
+    "created_at": "2026-12-24T15:57:14.053720+00:00",
+    "mission_id": "8981681bb16d4be2becf045bb3340c79",
+    "event_type": "mission_proposal_applied",
+    "stage_from": "mission_proposal",
+    "stage_to": "awaiting_executor",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        "card-1"
+      ],
+      "opened_security_issues": [],
+      "closed_security_issues": [],
+      "next_step_id": "step-2-362b2f6a400f4c42"
+    },
+    "answer": {
+      "type": "mission_proposal",
+      "project_id": "proj-example-a2",
+      "mission_id": "8981681bb16d4be2becf045bb3340c79",
+      "step_id": "step-1-6e73ab17ac2643c0",
+      "goal": "Добавить фиктивный виджет A2",
+      "cards": [
+        {
+          "id": "card-1",
+          "title": "Фиктивная карточка A2",
+          "description": "Фиктивное описание карточки для проверки полного цикла.",
+          "criteria": [
+            "Фиктивный критерий 1.",
+            "Фиктивный критерий 2."
+          ],
+          "code_change": false
+        }
+      ]
+    }
+  },
+  {
+    "id": 2,
+    "created_at": "2026-12-24T15:57:09.912361+00:00",
+    "mission_id": "8981681bb16d4be2becf045bb3340c79",
+    "event_type": "mission_started",
+    "stage_from": null,
+    "stage_to": "mission_proposal",
+    "details": {
+      "goal": "Добавить фиктивный виджет A2",
+      "base_sha": "0123456789abcdef0123456789abcdef01234567",
+      "next_step_id": "step-1-6e73ab17ac2643c0"
+    },
+    "answer": null
+  },
+  {
+    "id": 1,
+    "created_at": "2026-12-24T15:57:08.070339+00:00",
+    "mission_id": null,
+    "event_type": "project_created",
+    "stage_from": null,
+    "stage_to": null,
+    "details": {
+      "name": "Фиктивный-пример-A2",
+      "repo_url": "https://example.invalid/fictional-widget-a2"
+    },
+    "answer": null
+  }
+]
+EXIT=0

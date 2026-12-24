@@ -1,0 +1,12 @@
+# MANIFEST — research/attempt3 (попытка 3 из 3)
+# sha256  bytes  path
+
+6a50047682f3b8fff11e76efe3c6a73ae1ef2589f06421e323290f4fc349ba98  5211  README.md
+9ff96b798b7852e504a8de166ae1fa2f39ef473fe02d610a5159c5fe5c2cc1c2  7572  build-executor-result.py
+1911ca091309606c72b4d3284f61a2e19732bca12d1112cd4edc64e80bc8aa58  132205  executor-result-attempt3.json
+9fac0d5562815e55358e0746e6edbfc9923e7990af09178ad4a4ada76580e4b9  124375  report-attempt3.md
+c1f4866f8f275fcc09ac1695d81bef2022c7fa69491976d0fb3c5632b4b3681e  3321  validate-executor-result.log
+99f8f43221a9aaac0f2f37f979815a7469fb1679b1c9bfd5538aefd3f9195aaf  7432  validate-executor-result.py
+
+# файлов: 6
+# суммарный размер: 280116 байт

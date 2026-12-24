@@ -31,7 +31,7 @@ RULES = (
     "не помещай секреты в данные задачи, имена файлов, журналы и ответы",
     "Если безопасного канала нет — остановись и скажи об этом",
     "Ответ ограничен 1 МиБ",
-    "вложенную base64-строку размером с файл программа отклонит",
+    "непрерывную base64-подобную строку от 8192 символов программа отклонит",
 )
 
 
@@ -99,14 +99,39 @@ class TestInlineFilePolicy(StoreTestCase):
                 with self.assertRaisesRegex(ValidationError, "base64"):
                     check_payload({"result_text": text})
 
+    def test_refusal_does_not_claim_a_file_for_certain(self):
+        """Проверка грубая: текст отказа говорит «возможно» и предлагает выход без файла."""
+        with self.assertRaises(ValidationError) as caught:
+            check_payload({"summary": blob()})
+        message = str(caught.exception)
+        self.assertIn("возможно, в ответ вложен файл", message)
+        self.assertIn("Если это обычный текст, сократите или разбейте", message)
+
     def test_answer_with_an_attached_file_is_refused_at_every_stage(self):
+        """Каждая стадия отвечает своим полем: отказ есть везде, и база после него та же."""
         self.store.create_project("Проект", "https://example.invalid/r", "proj-a")
         self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a")
-        self.assert_answer_refused({**self.answer(), "goal": blob()}, "base64", ValidationError)
-        self.apply()  # предложение миссии
-        self.assert_answer_refused({**self.answer(), "summary": blob()}, "base64", ValidationError)
-        self.apply()  # результат исполнителя
-        self.assert_answer_refused(self.answer(verdict="rework", remarks=[blob()]), "base64", ValidationError)
+
+        def refused(kind, stage, field, payload):
+            # assert_answer_refused сравнивает дамп базы до и после: состояние не меняется.
+            with self.subTest(kind=kind, stage=stage, field=field):
+                self.assertEqual(self.stage(), stage)
+                self.assert_answer_refused(payload, "base64", ValidationError)
+                self.assertEqual(self.stage(), stage)
+
+        refused("mission_proposal", "mission_proposal", "goal", {**self.answer(), "goal": blob()})
+        self.apply()
+        refused("executor_result", "awaiting_executor", "summary", {**self.answer(), "summary": blob()})
+        self.apply()
+        refused("auditor_result", "awaiting_auditor", "remarks",
+                self.answer(verdict="rework", remarks=[blob()]))
+        self.apply(verdict="clarification", clarification_question="Передан ли файл каналом?")
+        refused("clarification_answer", "awaiting_clarification", "answer",
+                {**self.answer(), "answer": blob()})
+        self.apply(answer="Файл передаётся каналом, в ответе его нет.")
+        self.apply()  # pass аудитора
+        refused("final_acceptance", "awaiting_final_acceptance", "remarks",
+                {**self.answer(), "remarks": [blob()]})
 
     def test_a_plain_answer_still_goes_through(self):
         self.start([card(code_change=False)])

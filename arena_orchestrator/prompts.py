@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable
 
 from . import process
 from .answers import CODE, TEXT, UNCLEAR
-from .validation import MAX_INPUT_BYTES
+from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
 FULL_CLOSED = 10  # столько последних закрытых проблем показывается полностью, остальные — одной строкой
 BRIEF_CHARS = 120
@@ -51,8 +51,8 @@ _FILES = (
     "  имена файлов, журналы и ответы. Если безопасного канала нет — остановись и скажи\n"
     "  об этом; обход вместо канала не годится.\n"
     "- Поля ответа — текст, а не передача файлов: ни самим файлам, ни base64 в них не\n"
-    f"  место. Ответ ограничен {_MIB} МиБ, а вложенную base64-строку размером с файл\n"
-    "  программа отклонит."
+    f"  место. Ответ ограничен {_MIB} МиБ, а непрерывную base64-подобную строку от\n"
+    f"  {MAX_INLINE_BASE64} символов программа отклонит: сократи её или передай данные каналом."
 )
 
 _ASK_FOR_DETAILS = (

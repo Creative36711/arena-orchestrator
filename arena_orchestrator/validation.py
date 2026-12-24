@@ -17,6 +17,9 @@ from .errors import ValidationError
 MAX_INPUT_BYTES = 1024 * 1024
 MAX_DEPTH = 16
 MAX_INT_DIGITS = 18
+# Непрерывная base64-строка такой длины — это уже файл (~6 КиБ байт), а не текст ответа.
+# Порог намеренно высокий: обычный текст, SHA и короткие base64 под него не попадают.
+MAX_INLINE_BASE64 = 8192
 PLACEHOLDER_PREFIX = "<<ЗАПОЛНИ"
 
 # fullmatch, а не «$»: иначе шаблон пропускает завершающий перевод строки.
@@ -26,6 +29,8 @@ _BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
 # Управляющие символы, кроме \t, \n и \r, и одиночные суррогаты: первые могут
 # подменить вывод в терминале, вторые нельзя записать в UTF-8.
 _BAD_CHARS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+# Файл, вложенный в ответ: непрерывный хвост base64 без пробелов и переносов.
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % MAX_INLINE_BASE64)
 
 
 def placeholder(hint: str) -> str:
@@ -90,10 +95,11 @@ def _no_constant(name: str) -> Any:
 
 
 def check_payload(payload: Any) -> None:
-    """Проверить весь ответ: вложенность, символы и незаполненные заглушки."""
+    """Проверить весь ответ: вложенность, символы, вложенные файлы и незаполненные заглушки."""
     unfilled = []
     for path, text in _strings(payload, "", 1):
         check_characters(text, path)
+        check_no_inline_file(text, path)
         if text.lstrip().startswith(PLACEHOLDER_PREFIX):
             unfilled.append(path)
     if unfilled:
@@ -124,6 +130,25 @@ def check_characters(text: str, field: str) -> None:
     bad = _BAD_CHARS_RE.search(text)
     if bad:
         raise ValidationError(f"{field}: недопустимый символ U+{ord(bad.group()):04X}")
+
+
+def check_no_inline_file(text: str, field: str) -> None:
+    """Ответ — это текст, а не канал передачи файлов.
+
+    Длинная непрерывная base64-строка означает, что файл собираются протащить
+    через текст модели. Программа такой ответ не принимает: файл передаётся
+    каналом, а не ответом. Проверка формальная — она видит только сам ответ и
+    ничего не знает о передаче за его пределами.
+    """
+    found = _BASE64_RUN_RE.search(text)
+    if found:
+        raise ValidationError(
+            f"{field}: непрерывная base64-строка длиной {len(found.group(0))} символов — это вложенный "
+            "файл, а не текст ответа. Оркестратор файлы не передаёт и ответы больше "
+            f"{MAX_INPUT_BYTES // (1024 * 1024)} МиБ не принимает: передайте файл файловым каналом, "
+            "прочитав его инструкции до передачи, и сверьте размер и SHA-256 на отправляющей и "
+            "принимающей сторонах. Если безопасного канала нет — остановитесь и сообщите владельцу."
+        )
 
 
 def require_text(value: Any, field: str) -> str:

@@ -108,6 +108,8 @@ def main() -> int:
     print("WINDOWS_CAPTURE_BYTES=%d WINDOWS_CAPTURE_SHA256=%s" % (len(win_bytes), win_sha))
     print("BYTE_IDENTICAL=%s" % (win_bytes == pilot_bytes))
     if win_bytes != pilot_bytes:
+        print("NOTE=с версии 0.3.3 в промпт добавлен раздел «Файлы и инструменты»: "
+              "побайтовое совпадение ожидается только на коммите 66b70f1...")
         import difflib
         a = pilot_bytes.decode("utf-8").replace("\r\n", "\n").splitlines()
         b = win_bytes.decode("utf-8").replace("\r\n", "\n").splitlines()

@@ -4,3 +4,5 @@
 # Побайтово воспроизводимый артефакт проверки: CRLF-окончания — часть
 # доказательства (SHA-256 6764b58c…), нормализация их сломала бы.
 research/auditor-prompt-step-3.txt -text
+
+research/attempt2/next-prompt-step6-c1777c93205444f6.txt -text

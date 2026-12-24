@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Побайтово воспроизводимый артефакт проверки: CRLF-окончания — часть
+# доказательства (SHA-256 6764b58c…), нормализация их сломала бы.
+research/auditor-prompt-step-3.txt -text

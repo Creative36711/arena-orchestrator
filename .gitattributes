@@ -10,3 +10,9 @@ research/auditor-prompt-step-3.txt -text
 # нормализация их сломала бы побайтовое сравнение с сервером.
 research/attempt2/server-auth/*.txt -text
 research/attempt2/win-logs/*.txt -text
+
+# Промпт аудитора шага 5, полученный с ПК владельца: файл записан Windows
+# в UTF-8 с BOM и CRLF-окончаниями, и это часть доказательства — SHA-256
+# 273862a9… совпадает с серверным телом relay_uploads id 29 и с файлом на ПК.
+# Нормализация окончаний строк сломала бы и байтовое сравнение, и хеш.
+research/attempt2/next-prompt-step5.txt -text

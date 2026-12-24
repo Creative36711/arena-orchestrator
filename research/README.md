@@ -78,6 +78,24 @@ Replay применяет ответы с настоящими random-id, а з�
 `active`, стадия — `awaiting_auditor`, пауза — `false`. Ответ аудитора не
 создавался и не применялся: проверка касалась только происхождения промпта.
 
+## Промпт шага 5
+
+После применения canonical `executor_result` попытки 2 на ПК получен следующий
+промпт цикла — для шага `step-5-2a5ccc160e6148e9` (карточка
+`research-windows-first-cycle`, попытка «2 из 3»). Файл сохранён побайтово в
+[`attempt2/next-prompt-step5.txt`](attempt2/next-prompt-step5.txt):
+109 703 байта, SHA-256
+`273862a9b174bf459e1ac77e5c259fa98eea443a5c3462f47991185a230489cb` — совпадает
+с серверным телом `relay_uploads` id 29 и с файлом на ПК владельца. Подробности
+переноса и сверки — в разделе «Промпт шага 5» файла
+[`attempt2/README.md`](attempt2/README.md).
+
+Состояние миссии на момент получения: `active`, стадия `awaiting_auditor`,
+шаг `step-5-2a5ccc160e6148e9`, `security_issues: []`, последнее событие истории —
+id 6 `executor_result_applied` (`awaiting_executor` → `awaiting_auditor`,
+`2026-12-24T17:14:36.891388+00:00`). Ответ аудитора не создавался и не
+применялся.
+
 ## Связанная проверка: `--out` против stdout
 
 Регенерация на ПК через `prompt --out` дала 55 396 байт с SHA-256

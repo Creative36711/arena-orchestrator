@@ -1,0 +1,420 @@
+"""Правила процесса: стадии, пределы и переходы между шагами.
+
+Модуль не обращается к базе. По состоянию миссии (``view``, его собирает
+``Store``) и ответу агента он либо отказывает, либо описывает переход.
+Из того же ``view`` строится промпт, поэтому требования промпта и проверка
+ответа не расходятся.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from . import answers
+from .errors import StateError, ValidationError
+
+# Пределы независимы: разъяснение не тратит попытку, а новая попытка не
+# возвращает израсходованные разъяснения.
+MAX_ATTEMPTS = 3
+MAX_CLARIFICATIONS = 3
+
+PROPOSAL = "mission_proposal"
+EXECUTOR = "awaiting_executor"
+AUDITOR = "awaiting_auditor"
+CLARIFICATION = "awaiting_clarification"
+FINAL = "awaiting_final_acceptance"
+COMPLETED = "completed"
+STOPPED = "stopped"
+
+EXPECTED_ANSWER = {
+    PROPOSAL: "mission_proposal",
+    EXECUTOR: "executor_result",
+    AUDITOR: "auditor_result",
+    CLARIFICATION: "clarification_answer",
+    FINAL: "final_acceptance",
+}
+
+_NEXT_ACTION = {
+    PROPOSAL: "Передайте Reviewer промпт из команды prompt.",
+    EXECUTOR: "Передайте Executor промпт из команды prompt.",
+    AUDITOR: "Откройте новую чистую сессию Auditor и передайте ей промпт из команды prompt.",
+    CLARIFICATION: "Передайте Reviewer промпт с вопросом аудитора из команды prompt.",
+    FINAL: "Передайте Reviewer промпт итоговой приёмки из команды prompt.",
+    COMPLETED: "Миссия завершена. Следующую начинает владелец командой new-mission.",
+    STOPPED: "Миссия остановлена и ждёт решения владельца: изучите history; "
+             "новую миссию начинает команда new-mission.",
+}
+
+
+@dataclass(frozen=True)
+class Transition:
+    """Переход, который вызывает принятый ответ.
+
+    ``None`` в ``card_index``, ``attempt`` и ``clarifications_used`` значит
+    «счётчик миссии не меняется».
+    """
+
+    event: str
+    stage: str
+    details: dict[str, Any] = field(default_factory=dict)
+    card_index: int | None = None
+    attempt: int | None = None
+    clarifications_used: int | None = None
+    audited_step_id: str | None = None
+    proposal: dict[str, Any] | None = None
+    opened_issues: list[dict[str, str]] = field(default_factory=list)
+    closed_issues: dict[str, str] = field(default_factory=dict)
+    stop_kind: str | None = None
+    stop_reason: str | None = None
+    warning: str | None = None
+
+
+def next_action(stage: str, paused: bool) -> str:
+    if paused:
+        return "Процесс приостановлен. Продолжить: команда resume."
+    return _NEXT_ACTION[stage]
+
+
+def open_after_end(stage: str, issue_ids: list[str]) -> str:
+    """Что сказать об открытых проблемах, когда миссия закончена. Сама собой проверка не повторится."""
+    names = ", ".join(issue_ids)
+    if stage == COMPLETED:
+        return (f"Но критичные проблемы открыты: {names}. Приёмка этого не учитывала и не повторялась: закрыть их "
+                "может только проверка в новой миссии.")
+    return f"Открытые критичные проблемы перейдут в неё: {names}. До их закрытия принять её будет нельзя."
+
+
+def decide(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    """Проверить ответ на текущий шаг и определить переход."""
+    return _DECISIONS[view["step"]["stage"]](view, payload)
+
+
+def answer_template(view: dict[str, Any]) -> dict[str, Any]:
+    """Шаблон ответа для текущего шага."""
+    step, record = view["step"], view["current"]
+    envelope = {"project_id": view["project"]["id"], "mission_id": view["mission"]["id"],
+                "step_id": step["id"]}
+    if record is not None:
+        envelope.update(card_id=record["card"]["id"], attempt=step["attempt"])
+    if step["stage"] == PROPOSAL:
+        return answers.proposal_template(envelope)
+    if step["stage"] == EXECUTOR:
+        return answers.executor_template(envelope, record["card"])
+    if step["stage"] == AUDITOR:
+        return answers.auditor_template(envelope, record["card"], _ids(record["remarks"]),
+                                        _ids(split_issues(view)[0]), concerns=possible_concerns(view),
+                                        compare=bool(commits_to_compare(view)))
+    if step["stage"] == CLARIFICATION:
+        return answers.clarification_template(envelope)
+    return answers.final_template(envelope, _card_ids(view), possible_concerns(view))
+
+
+# --- решения по стадиям ----------------------------------------------------------------
+
+def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    proposal = answers.read_proposal(payload)
+    return Transition(
+        event="mission_proposal_applied", stage=EXECUTOR,
+        details={"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]]},
+        card_index=0, attempt=1, clarifications_used=0, proposal=proposal,
+        warning=_plan_warning(proposal["cards"], view["open_issues"]),
+    )
+
+
+def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    step, record = view["step"], view["current"]
+    card = record["card"]
+    result = answers.read_executor_result(payload, card, step["attempt"])
+    if card["code_change"]:
+        _require_new_commit(view, result["sha"])
+    return Transition(
+        event="executor_result_applied", stage=AUDITOR,
+        details={"card_id": card["id"], "attempt": step["attempt"], "base_sha": record["base_sha"], **result},
+        audited_step_id=step["id"],
+        warning=None if result["pushed"] is not False else (
+            f"Исполнитель не отправил ветку {result['branch']}: аудитор не сможет получить коммит. "
+            "Сначала отправьте её или попросите об этом исполнителя."),
+    )
+
+
+def _decide_auditor(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    step, record, result = view["step"], view["current"], view["result"]
+    card = record["card"]
+    audit = answers.read_auditor_result(
+        payload, card, step["attempt"], audited_sha=result["sha"], remark_ids=_ids(record["remarks"]),
+        open_issues=view["open_issues"], concerns=possible_concerns(view),
+        rejected_shas=[item["sha"] for item in commits_to_compare(view)],
+    )
+    details = {"card_id": card["id"], "attempt": step["attempt"],
+               "audited_step_id": step["audited_step_id"], "sha": result["sha"]}
+    if audit["unavailable_commits"]:
+        details["unavailable_commits"] = audit["unavailable_commits"]
+    # Общее для всех вердиктов: без pass список закрытых проблем всегда пуст.
+    common = {"event": f"auditor_{audit['verdict']}", "details": details, "warning": _audit_warning(view, audit),
+              "opened_issues": audit["critical"], "closed_issues": audit["resolved_issues"]}
+
+    if audit["verdict"] == "pass":
+        if record["number"] < record["total"]:
+            return Transition(**common, stage=EXECUTOR, card_index=record["number"], attempt=1,
+                              clarifications_used=0)
+        return Transition(**common, stage=FINAL)
+
+    if audit["verdict"] == "rework":
+        if step["attempt"] >= MAX_ATTEMPTS:
+            return Transition(**common, stage=STOPPED, stop_kind="attempts_exhausted",
+                              stop_reason=f"Карточка {card['id']}: исчерпаны попытки ({MAX_ATTEMPTS}).")
+        return Transition(**common, stage=EXECUTOR, attempt=step["attempt"] + 1)
+
+    used = view["mission"]["clarifications_used"]
+    if used >= MAX_CLARIFICATIONS:
+        return Transition(**common, stage=STOPPED, stop_kind="clarifications_exhausted",
+                          stop_reason=f"Карточка {card['id']}: исчерпаны разъяснения ({MAX_CLARIFICATIONS}); "
+                                      "последний вопрос аудитора остался без ответа.")
+    return Transition(**common, stage=CLARIFICATION, clarifications_used=used + 1,
+                      audited_step_id=step["audited_step_id"])
+
+
+def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    step, card = view["step"], view["current"]["card"]
+    answers.read_clarification_answer(payload, card, step["attempt"])
+    # Проверяется тот же результат, но это новый шаг: прежний pass к нему не подойдёт.
+    return Transition(
+        event="clarification_answer_applied", stage=AUDITOR,
+        details={"card_id": card["id"], "attempt": step["attempt"],
+                 "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"]},
+        audited_step_id=step["audited_step_id"],
+    )
+
+
+def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    final = answers.read_final_acceptance(payload, card_ids=_card_ids(view),
+                                          open_issue_ids=_ids(view["open_issues"]),
+                                          concerns=possible_concerns(view))
+    details = {"decision": final["decision"], "sha": view["mission"]["result_sha"]}
+    if final["decision"] == "accept":
+        return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
+    return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
+                      opened_issues=final["critical"],
+                      warning=_type_warning(view, final["critical"]),
+                      stop_kind="final_rejected",
+                      stop_reason="Reviewer отклонил миссию при итоговой приёмке.")
+
+
+_DECISIONS: dict[str, Callable[[dict[str, Any], dict[str, Any]], Transition]] = {
+    PROPOSAL: _decide_proposal,
+    EXECUTOR: _decide_executor,
+    AUDITOR: _decide_auditor,
+    CLARIFICATION: _decide_clarification,
+    FINAL: _decide_final,
+}
+
+
+# --- критичные проблемы -------------------------------------------------------------------
+
+_WHO_CLOSES = ("Проблему в коде и неясную закрывает только аудит карточки с кодом, проблему в тексте — аудит "
+               "карточки с текстом.")
+
+
+def possible_concerns(view: dict[str, Any]) -> tuple[str, ...]:
+    """Чего может касаться новая проблема: текста — только если участнику показали текст исполнителя."""
+    return answers.CONCERNS if _seen_texts(view) else (answers.CODE, answers.UNCLEAR)
+
+
+def _seen_texts(view: dict[str, Any]) -> list[str]:
+    """Карточки, текст которых участнику показали: проверяемая и те, что приняты в этой миссии раньше."""
+    seen = view["cards"] if view["current"] is None else view["cards"][:view["current"]["number"]]
+    return [record["card"]["id"] for record in seen if not record["card"]["code_change"]]
+
+
+def split_issues(view: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Открытые проблемы проекта: те, что проверяет аудит текущей карточки, и остальные."""
+    others = _unchecked_by([view["current"]["card"]], view["open_issues"])
+    return [issue for issue in view["open_issues"] if issue not in others], others
+
+
+def _unchecked_by(cards: list[dict[str, Any]], issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [issue for issue in issues if _first_to_check(cards, issue) is None]
+
+
+def _first_to_check(cards: list[dict[str, Any]], issue: dict[str, Any]) -> dict[str, Any] | None:
+    """Первая карточка, аудит которой проверяет проблему. Закрыть её обязан он, о чём бы ни была карточка."""
+    return next((card for card in cards if answers.audit_checks(card["code_change"], issue["concerns"])), None)
+
+
+def _plan_warning(cards: list[dict[str, Any]], issues: list[dict[str, Any]]) -> str | None:
+    """О чём карточка, программа не понимает. Порядок карточек сверяет владелец, пока не потрачены попытки."""
+    if not issues:
+        return None
+    stuck = _unchecked_by(cards, issues)
+    duties = [f"{issue['id']} — {_first_to_check(cards, issue)['id']}" for issue in issues if issue not in stuck]
+    parts = []
+    if stuck:
+        parts.append(f"В плане нет карточки, аудит которой закрыл бы {', '.join(_ids(stuck))}: принять такую миссию "
+                     f"будет нельзя. {_WHO_CLOSES}")
+    if duties:
+        parts.append(f"Открытую проблему обязан закрыть аудит первой подходящей карточки: {', '.join(duties)}. Если "
+                     "карточка её не устраняет, честно получить pass она не сможет.")
+    parts.append("Сверьте это с описаниями карточек. Если план не подходит, остановите миссию командой stop и "
+                 "начните новую, попросив Reviewer добавить нужную карточку или поставить её раньше.")
+    return " ".join(parts)
+
+
+def _audit_warning(view: dict[str, Any], audit: dict[str, Any]) -> str | None:
+    """Что владельцу важно узнать сразу: какие проблемы остались открытыми и чего аудитор не увидел."""
+    card = view["current"]["card"]
+    later = [record["card"] for record in view["cards"][view["current"]["number"]:]]
+    left = split_issues(view)[1] if audit["verdict"] == "pass" else []
+    new = _unchecked_by([card], audit["critical"])
+    parts: list[str | None] = []
+    if left or new:
+        names = [*_ids(left), *(["новые из этого ответа"] if new else [])]
+        parts.append(f"Аудит карточки {card['id']} не закрывает критичные проблемы: {', '.join(names)}. Они "
+                     f"открыты, и до их закрытия accept невозможен. {_WHO_CLOSES}")
+        if _unchecked_by(later, [*left, *new]):
+            parts.append("Дальше в этой миссии подходящей карточки нет, поэтому принять её не удастся: проблема "
+                         "перейдёт в следующую миссию.")
+    parts += [_type_warning(view, audit["critical"]), _accepted_text_warning(view, audit["critical"]),
+              _unseen_warning(view, audit["resolved_issues"])]
+    if audit["unavailable_commits"]:
+        parts.append(f"Аудитор не получил отклонённые коммиты {', '.join(audit['unavailable_commits'])}: не "
+                     "вернулся ли тот же код, он не сравнил. Решите, достаточно ли вам этого.")
+    return " ".join(part for part in parts if part) or None
+
+
+def _accepted_text_warning(view: dict[str, Any], new_issues: list[dict[str, str]]) -> str | None:
+    """Принятый текст уже не изменится: проблему в нём исправит только карточка, чей текст займёт его место."""
+    done, left = view["cards"][:view["current"]["number"] - 1], view["cards"][view["current"]["number"] - 1:]
+    accepted = [record["card"]["id"] for record in done if not record["card"]["code_change"]]
+    if not accepted or not any(issue["concerns"] == answers.TEXT for issue in new_issues):
+        return None
+    nearest = next((record["card"]["id"] for record in left if not record["card"]["code_change"]), None)
+    return (f"Если проблема в уже принятом тексте ({', '.join(accepted)}), исправит её только карточка, чей текст "
+            "целиком заменит тот. " + (
+                "В новой миссии она должна идти первой среди карточек с текстом." if nearest is None else
+                f"Закрыть проблему обязан аудит карточки {nearest}. Если её текст тот не заменит, остановите миссию "
+                "командой stop и начните новую, где заменяющая карточка идёт первой среди карточек с текстом."))
+
+
+def _type_warning(view: dict[str, Any], new_issues: list[dict[str, str]]) -> str | None:
+    """Тип называет агент, а от него зависит, что увидит закрывающая проверка. Владелец узнаёт об этом сразу.
+
+    Если агент сам записал проблему и для кода, и для текста, предупреждать не о чем.
+    """
+    in_code, in_text = ({issue["description"] for issue in new_issues if issue["concerns"] == concerns}
+                        for concerns in (answers.CODE, answers.TEXT))
+    parts = []
+    if in_text - in_code:
+        parts.append("Новая проблема отнесена только к тексту: её закроет проверка текста, а кода она не касается.")
+    texts = _seen_texts(view)
+    if in_code - in_text and texts:
+        parts.append(f"Новая проблема отнесена только к коду, хотя нашедший видел и текст ({', '.join(texts)}): её "
+                     "закроет проверка кода, а текста она не касается.")
+    if not parts:
+        return None
+    parts.append("Тип назвал агент, программа его не проверяла: сверьте его с описанием в status. Исправляет его "
+                 "команда issue-type: code — если проблема в коде, both — если она есть или может быть и в коде, и в "
+                 "тексте.")
+    return " ".join(parts)
+
+
+def may_miss_other_area(view: dict[str, Any], issue: dict[str, Any]) -> bool:
+    """Не останется ли часть проблемы вне проверки текущей карточки, когда об этом ещё никто не сказал.
+
+    Если нашедший видел только код, проверка кода видит проблему целиком. Владелец мог решить, что она только
+    здесь, а вторая запись — отдать другую область её собственной проверке. Пояснение владельца не решает ничего.
+    """
+    by_code = view["current"]["card"]["code_change"]
+    if issue["concerns_reason"] or by_code and not issue["opened_text_steps"]:
+        return False
+    return not any(record["id"] in issue["same_as"] and area(record["concerns"]) != area(issue["concerns"])
+                   for record in [*view["open_issues"], *view["closed_issues"]])
+
+
+def _unseen_warning(view: dict[str, Any], closed: dict[str, str]) -> str | None:
+    """Проверка видела только свою область: закрытие не должно пройти молча, если проблема могла быть и в другой."""
+    names = [issue["id"] for issue in view["open_issues"] if issue["id"] in closed and may_miss_other_area(view, issue)]
+    if not names:
+        return None
+    seen, unseen = (("кода", "в тексте, который видел нашедший её") if view["current"]["card"]["code_change"]
+                    else ("текста", "в коде"))
+    return (f"Проверка {seen} закрыла {', '.join(names)}, но нет ли проблемы и {unseen}, она не проверяла. Если есть "
+            "или может быть, запишите это командой issue-type с --concerns both: откроется вторая запись.")
+
+
+# --- решение владельца о типе --------------------------------------------------------------
+
+# Область проблемы: где она, проверка чего её закрывает и с чем для этого нужна карточка.
+_AREAS = {answers.CODE: ("коде", "кода", "кодом"), answers.TEXT: ("тексте ответа", "текста", "текстом")}
+
+
+def area(concerns: str) -> str:
+    """Какую область смотрит проверка, которая закроет проблему. Неясную закрывает проверка кода."""
+    return answers.TEXT if concerns == answers.TEXT else answers.CODE
+
+
+def other_area(concerns: str) -> str:
+    return answers.CODE if area(concerns) == answers.TEXT else answers.TEXT
+
+
+def type_meaning(concerns: str, others: list[dict[str, Any]]) -> str:
+    """Что следует из типа: какая проверка закроет проблему и чего она не касается. ``others`` — её другие записи."""
+    (place, check, _), (other_place, other_check, _) = _AREAS[area(concerns)], _AREAS[other_area(concerns)]
+    elsewhere = [record["id"] for record in others if area(record["concerns"]) == other_area(concerns)]
+    if elsewhere:
+        return f"эта запись — о {place}, а о {other_place} — {', '.join(elsewhere)}. Каждую закрывает своя проверка"
+    return f"проблема только в {place}. Её закрывает проверка {check}, а {other_check} эта проверка не касается"
+
+
+def require_area_kept(issue: dict[str, Any], concerns: str, others: list[dict[str, Any]]) -> None:
+    """Не дать записям одной проблемы сойтись в одной области: проверку другой тогда никто бы не потребовал."""
+    before, after = area(issue["concerns"]), area(concerns)
+    ids = {name: [record["id"] for record in others if area(record["concerns"]) == name] for name in _AREAS}
+    if concerns == answers.BOTH or ids[before] or not ids[after]:
+        return
+    place, check, card = _AREAS[before]
+    raise StateError(
+        f"{issue['id']}: указать {concerns} нельзя. О {_AREAS[after][0]} уже есть запись {', '.join(ids[after])}, и "
+        f"проверку {check} после этого никто бы не потребовал. Если в {place} проблемы нет, запись закроет аудит "
+        f"карточки с {card}. Пояснение к ней записывает команда issue-explain.")
+
+
+# --- коммиты -------------------------------------------------------------------------------
+
+def commits_to_compare(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Отклонённые коммиты, с которыми аудитор сравнивает текущий результат. Тексту они не нужны."""
+    return rejected_commits(view) if view["current"]["card"]["code_change"] else []
+
+
+def rejected_commits(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Коммиты, отклонённые аудиторами в этой миссии, — на любой её карточке."""
+    return [{"sha": item["sha"], "card_id": record["card"]["id"], "attempt": item["attempt"]}
+            for record in view["cards"] for item in record["rejected"] if item["sha"]]
+
+
+def _require_new_commit(view: dict[str, Any], sha: str) -> None:
+    """Результат карточки с кодом — новый коммит: не база, не принятый и не отклонённый.
+
+    Сравниваются только SHA. Происхождение коммита и его содержимое проверяет аудитор.
+    """
+    known = {view["mission"]["base_sha"]}
+    known.update(record["accepted"]["sha"] for record in view["cards"] if record["accepted"])
+    if sha in known:
+        raise ValidationError(
+            f"sha: {sha} — базовый или уже принятый коммит миссии, изменений этой карточки в нём нет"
+        )
+    for rejected in rejected_commits(view):
+        if sha == rejected["sha"]:
+            raise ValidationError(
+                f"sha: {sha} уже отклонён аудитором (карточка {rejected['card_id']}, попытка "
+                f"{rejected['attempt']}) и в этой миссии больше не принимается. Нужен новый коммит; несогласие "
+                "с замечанием можно подтвердить, например, новым тестом"
+            )
+
+
+def _ids(items: list[dict[str, Any]]) -> list[str]:
+    return [item["id"] for item in items]
+
+
+def _card_ids(view: dict[str, Any]) -> list[str]:
+    return [record["card"]["id"] for record in view["cards"]]

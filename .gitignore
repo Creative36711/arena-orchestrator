@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.backup-*
+*.db.partial-*
+/prompt-*.txt
+/prompt-*.partial
+/answer-*.json
+/history-*.json

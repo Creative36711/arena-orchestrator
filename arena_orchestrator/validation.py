@@ -1,0 +1,210 @@
+"""Чтение внешнего ввода и строгая проверка отдельных значений.
+
+Сюда попадает всё, что пришло извне: ответы агентов, файлы и аргументы
+командной строки. Модуль только разбирает и отвергает: значения никогда не
+выполняются как команды, SQL или URL.
+"""
+
+from __future__ import annotations
+
+import codecs
+import json
+import re
+from typing import Any, Iterator
+
+from .errors import ValidationError
+
+MAX_INPUT_BYTES = 1024 * 1024
+MAX_DEPTH = 16
+MAX_INT_DIGITS = 18
+PLACEHOLDER_PREFIX = "<<ЗАПОЛНИ"
+
+# fullmatch, а не «$»: иначе шаблон пропускает завершающий перевод строки.
+_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
+# Управляющие символы, кроме \t, \n и \r, и одиночные суррогаты: первые могут
+# подменить вывод в терминале, вторые нельзя записать в UTF-8.
+_BAD_CHARS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def placeholder(hint: str) -> str:
+    """Заглушка шаблона. Ответ, в котором она осталась, не проходит проверку."""
+    return f"{PLACEHOLDER_PREFIX}: {hint}>>"
+
+
+# --- разбор ввода --------------------------------------------------------------
+
+def decode_text(raw: bytes, source: str) -> str:
+    """Прочитать UTF-8 (с BOM или без) либо UTF-16 с BOM; остальное — отказ."""
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValidationError(f"{source}: ввод больше допустимых {MAX_INPUT_BYTES} байт.")
+    is_utf16 = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    try:
+        text = raw.decode("utf-16" if is_utf16 else "utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValidationError(
+            f"{source}: не удалось прочитать текст. Нужен UTF-8 (с BOM или без) "
+            "либо UTF-16 с BOM; пересохраните файл в UTF-8."
+        ) from exc
+    if "\x00" in text:
+        raise ValidationError(f"{source}: в тексте есть нулевые байты; пересохраните файл в UTF-8.")
+    if not text.strip():
+        raise ValidationError(f"{source}: ввод пуст.")
+    return text
+
+
+def parse_json(text: str) -> Any:
+    """Разобрать ровно один JSON без повторяющихся полей и нестандартных чисел."""
+    if len(text) > MAX_INPUT_BYTES:
+        raise ValidationError(f"JSON больше допустимых {MAX_INPUT_BYTES} символов.")
+    try:
+        return json.loads(text, object_pairs_hook=_unique_keys, parse_int=_short_int,
+                          parse_constant=_no_constant)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(
+            f"Некорректный JSON (строка {exc.lineno}, столбец {exc.colno}): {exc.msg}. "
+            "Нужен ровно один JSON-объект, без текста и ограждения ``` вокруг него."
+        ) from exc
+    except RecursionError as exc:
+        raise ValidationError(f"JSON вложен глубже допустимых {MAX_DEPTH} уровней.") from exc
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValidationError(f"Поле {ascii(key)} повторяется в одном JSON-объекте.")
+        result[key] = value
+    return result
+
+
+def _short_int(literal: str) -> int:
+    if len(literal) > MAX_INT_DIGITS:
+        raise ValidationError("В JSON слишком длинное целое число.")
+    return int(literal)
+
+
+def _no_constant(name: str) -> Any:
+    raise ValidationError(f"Значение {name} недопустимо в JSON.")
+
+
+def check_payload(payload: Any) -> None:
+    """Проверить весь ответ: вложенность, символы и незаполненные заглушки."""
+    unfilled = []
+    for path, text in _strings(payload, "", 1):
+        check_characters(text, path)
+        if text.lstrip().startswith(PLACEHOLDER_PREFIX):
+            unfilled.append(path)
+    if unfilled:
+        raise ValidationError(
+            f"Остались незаполненные заглушки «{PLACEHOLDER_PREFIX}…» в полях: {', '.join(unfilled)}."
+        )
+
+
+def _strings(value: Any, path: str, depth: int) -> Iterator[tuple[str, str]]:
+    if depth > MAX_DEPTH:
+        raise ValidationError(f"JSON вложен глубже допустимых {MAX_DEPTH} уровней.")
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValidationError("Имена полей должны быть строками.")
+            yield "имя поля", key
+            yield from _strings(item, f"{path}.{key}" if path else key, depth + 1)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _strings(item, f"{path}[{index}]", depth + 1)
+
+
+# --- отдельные значения ----------------------------------------------------------
+
+def check_characters(text: str, field: str) -> None:
+    bad = _BAD_CHARS_RE.search(text)
+    if bad:
+        raise ValidationError(f"{field}: недопустимый символ U+{ord(bad.group()):04X}")
+
+
+def require_text(value: Any, field: str) -> str:
+    """Непустой текст, возможно многострочный."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{field}: ожидается непустая строка")
+    check_characters(value, field)
+    return value
+
+
+def require_line(value: Any, field: str) -> str:
+    """Непустой текст в одну строку: он попадает в заголовки промптов."""
+    text = require_text(value, field)
+    if text.splitlines() != [text]:
+        raise ValidationError(f"{field}: ожидается одна строка без переносов")
+    return text
+
+
+def require_texts(value: Any, field: str, *, allow_empty: bool) -> list[str]:
+    if not isinstance(value, list) or (not value and not allow_empty):
+        raise ValidationError(f"{field}: ожидается {'список' if allow_empty else 'непустой список'} строк")
+    return [require_text(item, f"{field}[{index}]") for index, item in enumerate(value)]
+
+
+def require_objects(value: Any, field: str, keys: set[str]) -> list[dict[str, Any]]:
+    """Список объектов, у каждого из которых ровно заданные поля."""
+    if not isinstance(value, list):
+        raise ValidationError(f"{field}: ожидается список объектов")
+    for index, item in enumerate(value):
+        require_keys(item, keys, set(), f"{field}[{index}]")
+    return value
+
+
+def require_keys(value: Any, required: set[str], optional: set[str], where: str) -> None:
+    if not isinstance(value, dict):
+        raise ValidationError(f"{where}: ожидается JSON-объект")
+    missing = required - value.keys()
+    if missing:
+        raise ValidationError(f"{where}: отсутствуют обязательные поля: {', '.join(sorted(missing))}")
+    unknown = value.keys() - required - optional
+    if unknown:
+        raise ValidationError(f"{where}: неизвестные поля: {', '.join(sorted(unknown))}")
+
+
+def require_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{field}: ожидается целое число")
+    return value
+
+
+def require_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValidationError(f"{field}: ожидается true или false")
+    return value
+
+
+def require_choice(value: Any, field: str, choices: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise ValidationError(f"{field}: ожидается одно из значений: {', '.join(choices)}")
+    return value
+
+
+def require_id(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise ValidationError(
+            f"{field}: допустимы латинские буквы, цифры, «_» и «-», первый символ — буква или цифра, "
+            "не длиннее 100 символов"
+        )
+    return value
+
+
+def require_sha(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not _SHA_RE.fullmatch(value) or set(value) == {"0"}:
+        raise ValidationError(
+            f"{field}: ожидается полный SHA коммита — ровно 40 шестнадцатеричных символов"
+        )
+    return value.lower()
+
+
+def require_branch(value: Any, field: str) -> str:
+    # Имя попадает в промпт аудитора, поэтому допускается только безопасный набор символов.
+    if not isinstance(value, str) or not _BRANCH_RE.fullmatch(value) or ".." in value:
+        raise ValidationError(f"{field}: ожидается имя ветки из латинских букв, цифр и символов . _ / + -")
+    return value

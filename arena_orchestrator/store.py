@@ -18,7 +18,7 @@ from . import process
 from .answers import BOTH, CODE, TEXT, UNCLEAR, audit_checks, fingerprint, read_envelope
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
-from .feedback import (CRITICAL, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
+from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
                        feedback_owner_action, read_tool_feedback)
 from .process import Transition
 from .prompts import build_prompt
@@ -176,10 +176,18 @@ class Store:
                     " Критичные замечания об инструментах этого проекта требуют разбора: "
                     + ", ".join(record["id"] for record in pending)
                     + ". Используйте feedback-list и feedback-show")
-                if any(record["concerns"] == UNCLEAR and not record["scope_classified"] for record in pending):
-                    result["next_action"] += (
-                        " Для unclear сначала явно выполните issue-type с code, text или both; затем нужный аудит "
-                        "и feedback-triage. Export и публикация блокировку не снимают")
+                instructions = []
+                if any(not record["scope_classified"] for record in pending):
+                    instructions.append(
+                        "Сначала явно подтвердите область владельцем через issue-type: для агентского code/text "
+                        "повторите тот же тип с --confirm, для unclear выберите code, text или both")
+                if any(record.get("code_issue_open") and not record.get("mission_has_code_card", True)
+                       for record in pending):
+                    instructions.append(
+                        "Для открытой code-области в миссии без code card нужна отдельная миссия с code_change=true; "
+                        "не переклассифицируйте её автоматически")
+                if instructions:
+                    result["next_action"] += " " + " ".join(instructions)
                 else:
                     result["next_action"] += ". feedback-triage и export не заменяют аудит"
             if feedback:
@@ -456,9 +464,10 @@ class Store:
         """Записать решение владельца/Reviewer, не меняя исходное наблюдение.
 
         Для critical обязательны basis и impact-check. ``resolved`` доступно
-        только после закрытия связанной критичной проблемы обычным аудитом;
-        ``dismissed`` для critical запрещено. Для wish решение не блокирует
-        обычные задачи и не создаёт критичную проблему.
+        только после явного owner decision по каждой связанной области и
+        закрытия связанных критичных проблем обычным аудитом; ``dismissed``
+        для critical запрещено. Для wish решение не блокирует обычные задачи
+        и не создаёт критичную проблему.
         """
         identifier = require_text(identifier, "feedback")
         decision = require_choice(decision, "decision", TRIAGE_DECISIONS)
@@ -478,16 +487,16 @@ class Store:
                     raise ValidationError("impact-check: для критичного feedback обязательна проверка влияния "
                                           "на затронутую миссию")
                 if decision == "resolved":
-                    if record["concerns"] == UNCLEAR and not record["scope_classified"]:
+                    if not record["scope_classified"]:
                         raise StateError(
-                            f"{identifier}: decision=resolved недоступно, пока область неясна. "
-                            + record["next_action"]
+                            f"{identifier}: decision=resolved недоступно, пока область не подтверждена "
+                            "явным решением владельца через issue-type. " + record["next_action"]
                         )
                     if not record["related_issues_closed"]:
                         raise StateError(
                             f"{identifier}: decision=resolved недоступно, пока все связанные критичные проблемы "
                             "не закрыты обычным аудитом с подходящей проверкой. Можно записать decision=reviewed, "
-                            "но миссию это не разблокирует"
+                            "но миссию это не разблокирует. " + record["next_action"]
                         )
             details = {"feedback_id": identifier, "decision": decision, "basis": basis}
             if record["security_issue"]:
@@ -499,7 +508,7 @@ class Store:
         next_action = feedback_owner_action(updated)
         if decision == "resolved":
             next_action = "Решение записано. " + next_action
-        return {**updated, "next_action": next_action}
+        return {**updated, "next_action": next_action, "warning": FEEDBACK_DATA_WARNING}
 
     def export_feedback(self, project_id: str, *, tool: str | None = None, version: str | None = None,
                         severity: str | None = None, status: str | None = None,
@@ -523,7 +532,7 @@ class Store:
             "items": selected["items"],
             "warning": ("Перед публикацией вручную проверьте каждый текст, включая basis и impact-check. "
                         "Фильтра секретов нет. Экспорт не закрывает критичное замечание и не заменяет решение "
-                        "владельца/Reviewer или обычный аудит критичной проблемы"),
+                        "владельца/Reviewer или обычный аудит критичной проблемы. " + FEEDBACK_DATA_WARNING),
         }
 
     # --- промпт и ответ ---------------------------------------------------------------------
@@ -674,8 +683,8 @@ def _check_feedback_transition(conn: sqlite3.Connection, view: dict[str, Any], t
     pass/accept не сохраняется: агент должен вернуть допустимый rework,
     clarification или reject с тем же наблюдением. При итоговой приёмке также
     проверяется, что прежние критичные наблюдения этой миссии вручную
-    разобраны владельцем/Reviewer после закрытия связанной проблемы. На другие
-    проекты это ограничение не распространяется.
+    разобраны владельцем/Reviewer после owner decision и закрытия связанных
+    проблем. На другие проекты это ограничение не распространяется.
     """
     allowed_concerns = process.possible_concerns(view)
     for index, item in enumerate(feedback):
@@ -699,12 +708,11 @@ def _check_feedback_transition(conn: sqlite3.Connection, view: dict[str, Any], t
     ]
     if pending:
         names = ", ".join(record["id"] for record in pending)
-        unclear = next((record for record in pending
-                        if record["concerns"] == UNCLEAR and not record["scope_classified"]), None)
-        if unclear is not None:
+        unconfirmed = next((record for record in pending if not record["scope_classified"]), None)
+        if unconfirmed is not None:
             raise ValidationError(
-                f"accept невозможен: критичное замечание {unclear['id']} имеет неопределённую область. "
-                + unclear["next_action"]
+                f"accept невозможен: критичное замечание {unconfirmed['id']} не имеет подтверждённой владельцем области. "
+                + unconfirmed["next_action"]
             )
         raise ValidationError(
             f"accept невозможен: критичные замечания об инструментах {names} этого проекта ещё не разобраны. "
@@ -743,7 +751,8 @@ def _feedback_warning(links: list[dict[str, str | None]]) -> str:
     names = ", ".join(f"{link['id']} → {link['security_issue']}" for link in critical)
     return (f"Критичное feedback сохранено как критичные проблемы: {names}. Владелец и Reviewer видят его в "
             "status, промптах и feedback-list. Закрыть проблему может только существующий аудит с основанием; "
-            "после этого нужен feedback-triage с impact-check. Публичный экспорт не закрывает замечание")
+            "агентское code/text нужно явно подтвердить владельцем через issue-type --confirm (unclear требует "
+            "выбора code/text/both). После этого нужен feedback-triage с impact-check. Публичный экспорт не закрывает замечание")
 
 
 def _open_step(conn: sqlite3.Connection, project_id: str, mission_id: str, stage: str, *,
@@ -844,6 +853,26 @@ def _add_event(conn: sqlite3.Connection, project_id: str, mission_id: str | None
 
 # --- чтение состояния ----------------------------------------------------------------------------
 
+def _feedback_card_capabilities(conn: sqlite3.Connection, project_id: str) -> tuple[dict[str, dict[str, bool]], bool]:
+    """Какие области проверяет каждая миссия проекта, без изменения плана."""
+    by_mission: dict[str, dict[str, bool]] = {}
+    project_has_code = False
+    for row in conn.execute("SELECT id, cards_json FROM missions WHERE project_id = ?", (project_id,)):
+        try:
+            cards = json.loads(row["cards_json"] or "[]")
+        except (TypeError, ValueError):
+            cards = []
+        if not isinstance(cards, list):
+            cards = []
+        flags = {
+            "code": any(isinstance(card, dict) and bool(card.get("code_change")) for card in cards),
+            "text": any(isinstance(card, dict) and not bool(card.get("code_change")) for card in cards),
+        }
+        by_mission[row["id"]] = flags
+        project_has_code = project_has_code or flags["code"]
+    return by_mission, project_has_code
+
+
 def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
     """Восстановить feedback из принятых ответов и append-only событий.
 
@@ -875,6 +904,7 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
                 "impact_check": details.get("impact_check"),
             })
     issues: dict[str, dict[str, Any]] | None = None
+    capabilities: tuple[dict[str, dict[str, bool]], bool] | None = None
     records: list[dict[str, Any]] = []
     for answer in answers:
         payload = json.loads(answer["payload_json"])
@@ -882,6 +912,8 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
             identifier = feedback_id(answer["step_id"], index)
             link = links_by_step.get(answer["step_id"], {}).get(identifier, {})
             security_issue_id = link.get("security_issue")
+            if capabilities is None:
+                capabilities = _feedback_card_capabilities(conn, project_id)
             if item["severity"] == CRITICAL and issues is None:
                 issues = {issue["id"]: issue for issue in _load_issues(conn, project_id)}
             issue = issues.get(security_issue_id) if issues is not None and security_issue_id else None
@@ -891,14 +923,18 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
             ]
             related_closed = bool(related) and all(candidate["status"] == "closed" for candidate in related)
             scope_event_ids = [candidate.get("scope_decision_event_id") for candidate in related]
-            scope_classified = item.get("concerns") != UNCLEAR or (
-                bool(related)
-                and all(candidate["concerns"] != UNCLEAR
-                        and isinstance(candidate.get("concerns_set_by"), str)
-                        and candidate["concerns_set_by"].startswith("владелец")
-                        for candidate in related)
-            )
+            scope_confirmation_required = [
+                {"issue": candidate["id"], "concerns": candidate["concerns"]}
+                for candidate in related
+                if candidate["concerns"] == UNCLEAR
+                or not isinstance(candidate.get("concerns_set_by"), str)
+                or not candidate["concerns_set_by"].startswith("владелец")
+            ]
+            # Агентское code/text/unclear — только предложение. Для resolved
+            # нужен owner decision по каждой связанной записи, включая both.
+            scope_classified = item["severity"] == WISH or (bool(related) and not scope_confirmation_required)
             scope_event_id = max((event_id for event_id in scope_event_ids if event_id is not None), default=0)
+            cap = capabilities[0].get(answer["mission_id"], {}) if capabilities is not None else {}
             history = triages.get(identifier, [])
             latest = history[-1] if history else None
             if item["severity"] == WISH:
@@ -906,12 +942,12 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
             elif issue is None or not related_closed:
                 status = "reviewed" if latest and latest["decision"] == "reviewed" else "open"
             elif (latest and latest["decision"] == "resolved" and scope_classified
-                  and (item.get("concerns") != UNCLEAR or latest["event_id"] > scope_event_id)):
+                  and latest["event_id"] > scope_event_id):
                 status = "resolved"
             else:
-                # Закрытие проблемы само по себе не снимает ручную блокировку.
-                # Для unclear сначала нужна явная классификация владельцем, а
-                # после изменения области — новое решение владельца.
+                # Закрытие проблемы само по себе не снимает ручную блокировку:
+                # каждый агентский тип сначала подтверждает владелец, а после
+                # изменения области нужно новое решение владельца.
                 status = "awaiting_owner"
             record = {
                 **item, "id": identifier, "project_id": project_id, "mission_id": answer["mission_id"],
@@ -919,8 +955,15 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
                 "security_issue": security_issue_id, "security_issue_record": issue,
                 "security_issue_status": issue["status"] if issue else None,
                 "related_security_issues": [candidate["id"] for candidate in related],
-                "related_issues_closed": related_closed, "scope_classified": scope_classified,
-                "scope_decision_event_id": scope_event_id or None,
+                "related_concerns": [candidate["concerns"] for candidate in related],
+                "related_issues_closed": related_closed,
+                "code_issue_open": any(candidate["concerns"] == CODE and candidate["status"] != "closed"
+                                       for candidate in related),
+                "mission_has_code_card": cap.get("code", False),
+                "mission_has_text_card": cap.get("text", False),
+                "project_has_code_card": capabilities[1] if capabilities is not None else False,
+                "scope_confirmation_required": scope_confirmation_required,
+                "scope_classified": scope_classified, "scope_decision_event_id": scope_event_id or None,
                 "status": status, "triage": latest, "triage_history": history,
             }
             record["next_action"] = feedback_owner_action(record)

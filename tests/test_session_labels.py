@@ -174,6 +174,41 @@ class TestLabelLifecycle(StoreTestCase):
         self.assertIn("Отозван", prompt)
         self.assertEqual(self.store.status("proj-a")["mission"]["step_id"], exec2["step_id"])
 
+    def test_owner_confirmation_works_with_labels_and_cli_confirm(self):
+        self.start([card(code_change=False)])
+        self.store.set_session_label("proj-a", "executor", label="ORC-EXE-H1")
+        answer = self.answer(result_text="Только текстовый результат")
+        answer["tool_feedback"] = [{
+            "tool": "file-bridge", "version": "1", "expected": "ожидание",
+            "actual": "факт", "basis": "вымышленный пример", "severity": "critical", "concerns": "text",
+        }]
+        identifier = self.store.apply_result(answer)["tool_feedback"][0]
+        self.store.set_session_label("proj-a", "auditor", label="ORC-AUD-H1")
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "--confirm", StateError)
+        self.apply()  # text audit closes sec-1, but does not confirm the owner scope
+        self.assertEqual(self.issues()["sec-1"], "closed")
+        words = ("--project", "proj-a", "--issue", "sec-1", "--concerns", "text",
+                 "--reason", "Владелец сверил описание")
+        refused = run_cli(self.db, "issue-type", *words)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--confirm", refused.stderr)
+        confirmed = run_cli(self.db, "issue-type", *words, "--confirm")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        self.assertTrue(json.loads(confirmed.stdout)["concerns_set_by"].startswith("владелец"))
+        resolved = self.store.triage_feedback("proj-a", identifier, "resolved", "аудит проверен", "влияние проверено")
+        self.assertEqual(resolved["status"], "resolved")
+        self.store.set_session_label("proj-a", "reviewer", label="ORC-REV-H1")
+        final = self.answer()
+        self.assertEqual(self.store.apply_result(final)["status"], "completed")
+        labels = self.store.status("proj-a")["session_labels"]
+        self.assertEqual({item["label"] for item in labels},
+                         {"ORC-EXE-H1", "ORC-AUD-H1", "ORC-REV-H1"})
+        self.assertTrue(all("не подтверждает личность" in item["note"] for item in labels))
+        self.store.create_project("Другой проект", f"{REPO}-other", "proj-other")
+        self.assertEqual(self.store.status("proj-other")["session_labels"], [])
+
     def test_owner_can_rename_and_clear_label_without_losing_history(self):
         self.start()
         step_id = self.store.status("proj-a")["mission"]["step_id"]

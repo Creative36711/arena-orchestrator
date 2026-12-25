@@ -47,6 +47,17 @@ class FeedbackTestCase(StoreTestCase):
     def list(self, project="proj-a", **options):
         return self.store.list_feedback(project, **options)["items"]
 
+    def text_mission_with_feedback(self, concerns, project="proj-a", mission="mission-a"):
+        """Чистая текстовая миссия; агентское critical observation на executor result."""
+        self.store.create_project("Проект", f"{REPO}-{project}", project)
+        self.store.new_mission(project, "Только текст", BASE, mission)
+        self.store.apply_result(fill(self.store.next_prompt(project),
+                                     cards=[card("report", code_change=False)]))
+        answer = self.with_feedback(self.answer(project, result_text="Вымышленный текст отчёта"),
+                                    observation("critical", concerns=concerns))
+        identifier = self.store.apply_result(answer)["tool_feedback"][0]
+        return identifier, answer
+
 
 class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
     def test_old_answer_without_feedback_is_still_accepted(self):
@@ -100,6 +111,32 @@ class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
         self.assertTrue(report["migrated"])
         self.assertEqual(Store(legacy).list_feedback("formal")["items"], [])
         self.assertEqual(Store(legacy).list_feedback("mixed")["items"], [])
+
+    def test_old_databases_keep_critical_feedback_unconfirmed(self):
+        for name, sql, project, migrate in (
+                ("v030", SAME_SCHEMA_SQL, "named-code", False),
+                ("v021", PREVIOUS_SQL, "open", True)):
+            with self.subTest(database=name):
+                legacy = self.dir / f"critical-{name}.db"
+                with closing(sqlite3.connect(legacy)) as conn:
+                    conn.executescript(sql)
+                if migrate:
+                    self.assertTrue(database.migrate(legacy)["migrated"])
+                store = Store(legacy)
+                answer = fill(store.next_prompt(project))
+                answer["tool_feedback"] = [observation("critical", concerns="unclear")]
+                if answer["type"] == "auditor_result":
+                    answer.update(verdict="rework", remarks=["Старая миссия требует доработки"],
+                                  resolved_remarks=[], resolved_security_issues=[])
+                identifier = store.apply_result(answer)["tool_feedback"][0]
+                record = store.feedback_record(project, identifier)
+                self.assertFalse(record["scope_classified"])
+                self.assertEqual(record["status"], "open")
+                before = dump(legacy)
+                with self.assertRaises(StateError):
+                    store.triage_feedback(project, identifier, "resolved", "основа", "влияние")
+                self.assertEqual(dump(legacy), before)
+                self.assertFalse(database.migrate(legacy)["migrated"])
 
     def test_critical_concern_must_match_what_this_step_can_see(self):
         self.start()
@@ -167,6 +204,7 @@ class TestFeedbackReview(FeedbackTestCase):
         self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
         final = self.answer()
         self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        self.store.set_issue_type("proj-a", "sec-1", "code", "Владелец подтвердил область", confirm=True)
         resolved = self.store.triage_feedback("proj-a", identifier, "resolved", "аудит проверил", "миссия проверена")
         self.assertEqual(resolved["status"], "resolved")
         self.assertEqual(self.store.apply_result(final)["status"], "completed")
@@ -247,6 +285,104 @@ class TestFeedbackReview(FeedbackTestCase):
             "proj-a", identifier, "resolved", "обе области проверены", "обе миссии проверены")["status"], "resolved")
         self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
 
+    def test_agent_text_requires_owner_confirm_after_previous_audit(self):
+        identifier, answer = self.text_mission_with_feedback("text")
+        record = self.store.feedback_record("proj-a", identifier)
+        self.assertFalse(record["scope_classified"])
+        self.assertEqual(record["scope_confirmation_required"], [{"issue": "sec-1", "concerns": "text"}])
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "--confirm", StateError)
+
+        self.store.apply_result(self.answer())  # text audit closes sec-1
+        self.assertEqual(self.issues()["sec-1"], "closed")
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "--confirm", StateError)
+        self.assertTrue(self.store.apply_result(answer)["duplicate"])
+        self.assertEqual(len(self.list()), 1)
+
+        self.store.set_issue_type("proj-a", "sec-1", "text", "Владелец подтвердил текст", confirm=True)
+        self.assertEqual(self.store.triage_feedback(
+            "proj-a", identifier, "resolved", "аудит подтверждён", "влияние проверено")["status"], "resolved")
+        self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
+
+    def test_unclear_in_pure_text_mission_requires_owner_choice(self):
+        identifier, _ = self.text_mission_with_feedback("unclear")
+        self.assertFalse(self.store.feedback_record("proj-a", identifier)["scope_classified"])
+        self.assertNotIn("code_change=true", self.store.feedback_record("proj-a", identifier)["next_action"])
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "issue-type", StateError)
+        self.store.set_issue_type("proj-a", "sec-1", "text", "Владелец установил текстовую область")
+        self.store.apply_result(self.answer())  # fresh text audit closes sec-1
+        self.assertEqual(self.issues()["sec-1"], "closed")
+        self.assertEqual(self.store.triage_feedback(
+            "proj-a", identifier, "resolved", "текст проверен", "влияние проверено")["status"], "resolved")
+        self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
+
+    def test_code_and_both_in_text_only_mission_require_code_mission(self):
+        for owner_choice in ("code", "both"):
+            with self.subTest(owner_choice=owner_choice):
+                project = f"proj-{owner_choice}"
+                mission = f"mission-{owner_choice}"
+                initial = "code" if owner_choice == "code" else "unclear"
+                identifier, _ = self.text_mission_with_feedback(initial, project, mission)
+                self.assert_refused(
+                    lambda: self.store.triage_feedback(project, identifier, "resolved", "основа", "влияние"),
+                    "--confirm" if initial == "code" else "issue-type", StateError)
+                if owner_choice == "code":
+                    self.store.set_issue_type(project, "sec-1", "code", "Владелец подтвердил code", confirm=True)
+                    self.assert_refused(
+                        lambda: self.store.set_issue_type(project, "sec-1", "text", "Нежелательное сужение"),
+                        "отнести её к тексту нельзя", StateError)
+                else:
+                    self.store.set_issue_type(project, "sec-1", "both", "Владелец сохранил обе области")
+
+                self.store.apply_result(self.answer(project))  # text audit; code remains open
+                self.assertEqual(self.issues(project)["sec-1"], "open")
+                self.assertEqual([issue["concerns"] for issue in self.store.status(project)["security_issues"]],
+                                 ["code", "text"] if owner_choice == "both" else ["code"])
+                if owner_choice == "both":
+                    self.assertEqual(self.issues(project)["sec-2"], "closed")
+                    self.assertEqual(self.store.feedback_record(project, identifier)["related_security_issues"],
+                                     ["sec-1", "sec-2"])
+                self.assertTrue(self.store.feedback_record(project, identifier)["code_issue_open"])
+                self.assertIn("code_change=true", self.store.feedback_record(project, identifier)["next_action"])
+                self.assertIn("new-mission", self.store.feedback_record(project, identifier)["next_action"])
+                self.assertIn("code_change=true", self.store.status(project)["next_action"])
+                self.assert_answer_refused(self.answer(project), "accept невозможен", ValidationError)
+                self.assert_refused(
+                    lambda: self.store.triage_feedback(project, identifier, "resolved", "основа", "влияние"),
+                    "все связанные", StateError)
+
+                # Safe exit: a separate mission with a code card, without changing the scope.
+                self.store.stop_mission(project, "Нужна проверка кода")
+                self.store.new_mission(project, "Кодовая проверка", BASE, mission + "-code")
+                self.store.apply_result(fill(self.store.next_prompt(project), cards=[card("fix")]))
+                self.store.apply_result(self.answer(project))  # code executor
+                self.store.apply_result(self.answer(project))  # code audit closes sec-1
+                if owner_choice == "both":
+                    self.assertEqual(self.issues(project)["sec-2"], "closed")
+                self.assertEqual(self.store.triage_feedback(
+                    project, identifier, "resolved", "обе области проверены", "влияние проверено")["status"], "resolved")
+                self.assertEqual(self.store.apply_result(self.answer(project))["status"], "completed")
+
+    def test_agent_code_expanded_to_both_keeps_code_audit_required(self):
+        identifier, _ = self.text_mission_with_feedback("code", "proj-code-both", "mission-code-both")
+        self.store.set_issue_type("proj-code-both", "sec-1", "both",
+                                  "Владелец явно сохранил код и текст")
+        record = self.store.feedback_record("proj-code-both", identifier)
+        self.assertEqual(record["related_concerns"], ["code", "text"])
+        self.assertTrue(record["scope_classified"])
+        self.store.apply_result(self.answer("proj-code-both"))  # только text audit
+        self.assertEqual(self.issues("proj-code-both"), {"sec-1": "open", "sec-2": "closed"})
+        self.assertFalse(self.store.feedback_record("proj-code-both", identifier)["related_issues_closed"])
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-code-both", identifier, "resolved", "основа", "влияние"),
+            "все связанные", StateError)
+
     def test_unclear_code_audit_cannot_bypass_final_accept_gate(self):
         self.store.create_project("Проект", f"{REPO}-unclear", "proj-a")
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
@@ -272,6 +408,7 @@ class TestFeedbackReview(FeedbackTestCase):
         audit["resolved_security_issues"] = [{"id": "sec-1", "basis": "вымышленный аудит кода"}]
         self.store.apply_result(audit)
         self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
+        self.store.set_issue_type("proj-a", "sec-1", "code", "Владелец подтвердил область", confirm=True)
         self.store.triage_feedback("proj-a", identifier, "resolved", "вымышленное решение", "миссия проверена")
         self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
 
@@ -287,6 +424,7 @@ class TestFeedbackReview(FeedbackTestCase):
         audit = self.answer()
         audit["resolved_security_issues"] = [{"id": "sec-1", "basis": "вымышленный аудит после разъяснения"}]
         self.store.apply_result(audit)
+        self.store.set_issue_type("proj-a", "sec-1", "code", "Владелец подтвердил область", confirm=True)
         self.store.triage_feedback("proj-a", identifier, "resolved", "вымышленное решение", "миссия проверена")
         self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
 
@@ -301,6 +439,7 @@ class TestFeedbackReview(FeedbackTestCase):
         self.store.apply_result(audit)
         final = self.answer()
         self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        self.store.set_issue_type("proj-a", "sec-1", "code", "Владелец подтвердил область", confirm=True)
         self.store.triage_feedback("proj-a", identifier, "resolved", "вымышленное решение", "обе миссии проверены")
         self.assertEqual(self.store.apply_result(final)["status"], "completed")
 
@@ -481,6 +620,7 @@ class TestFeedbackCli(TempDirTestCase):
                           "--decision", "resolved", "--basis", "вымышленное решение")
         self.assertEqual(triaged.returncode, 0, triaged.stderr)
         self.assertEqual(json.loads(triaged.stdout)["status"], "resolved")
+        self.assertIn("Недоверенный текст:", json.loads(triaged.stdout)["warning"])
         target = self.dir / "public.json"
         refused = run_cli(self.db, "feedback-export", "--project", "p", "--out", target)
         self.assertEqual(refused.returncode, 2)

@@ -107,7 +107,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="code — файлов или истории репозитория, text — только текста из ответа исполнителя, "
                               "both — и того и другого: появится вторая запись, каждую закроет своя проверка")
     command.add_argument("--confirm", action="store_true",
-                         help="подтвердить тип, который назвал агент: нужен, только если --concerns его повторяет")
+                         help="подтвердить тип, который назвал агент: нужен, только если --concerns его повторяет; "
+                              "это ручное решение, а не аутентификация личности")
     command.add_argument("--reason", required=True, help=f"почему вы так решили; {_WHO_READS}")
 
     command = commands.add_parser("issue-explain", help="пояснить критичную проблему агентам; тип это не подтверждает")

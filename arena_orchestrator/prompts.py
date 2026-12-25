@@ -87,6 +87,7 @@ def build_prompt(view: dict[str, Any]) -> str:
 # --- роли -------------------------------------------------------------------------------
 
 def _proposal(view: dict[str, Any]) -> list[str]:
+    parallel = process.is_parallel(view)
     issues = _issues(
         "Незакрытые критичные проблемы безопасности проекта:", view["open_issues"],
         "Пока открыта хотя бы одна, миссию нельзя принять. Проблему в коде и неясную закрывает\n"
@@ -102,19 +103,38 @@ def _proposal(view: dict[str, Any]) -> list[str]:
                 f"Базовый SHA миссии: {view['mission']['base_sha']} — от него начнётся работа"),
         _DATA_NOTE,
         _quoted("Запрос владельца — цель миссии:", view["mission"]["owner_goal"]),
-        "Разбей этот запрос на упорядоченные карточки. Не придумывай другую задачу и\n"
-        "не расширяй запрос. Если он неясен или невыполним, не возвращай JSON: задай\n"
-        "вопрос владельцу обычным текстом.",
+        ("Разбей этот запрос на карточки и укажи зависимости между ними. Независимые карточки "
+         "выполнятся одновременно разными агентами. Не придумывай другую задачу и\n"
+         "не расширяй запрос. Если он неясен или невыполним, не возвращай JSON: задай\n"
+         "вопрос владельцу обычным текстом." if parallel else
+         "Разбей этот запрос на упорядоченные карточки. Не придумывай другую задачу и\n"
+         "не расширяй запрос. Если он неясен или невыполним, не возвращай JSON: задай\n"
+         "вопрос владельцу обычным текстом."),
         issues,
         _check_types(view["open_issues"]),
-        "Требования к карточкам:\n"
-        "- карточки выполняются по порядку; следующая начинается от принятого\n"
-        "  результата предыдущей;\n"
-        "- каждый критерий проверяется независимо: назови, что именно должно быть\n"
-        "  верно, а не общее намерение;\n"
-        '- "code_change": true — результатом будет новый коммит; false — результатом\n'
-        "  будет текст в ответе исполнителя, файлы репозитория не меняются;\n"
-        "- id карточки: латинские буквы, цифры, «_» и «-».",
+        ("Требования к карточкам (параллельный режим):\n"
+         '- для каждой карточки явно укажи "depends_on": список id карточек, которые должны\n'
+         "  быть приняты аудитором раньше, или пустой список [] для независимой карточки;\n"
+         "- зависимая карточка получит промпт только после pass всех её зависимостей;\n"
+         "  циклы и ссылки на отсутствующие карточки программа отклонит;\n"
+         "- независимые карточки с кодом ветвятся от базового SHA миссии одновременно;\n"
+         "  зависимая карточка с кодом включает принятые результаты зависимостей в свою\n"
+         "  ветку до своих изменений;\n"
+         "- итоговую интеграцию программа не выполняет: на итоговой приёмке ты соберёшь\n"
+         "  интегрированный коммит вручную и укажешь его SHA и основание;\n"
+         "- каждый критерий проверяется независимо: назови, что именно должно быть\n"
+         "  верно, а не общее намерение;\n"
+         '- "code_change": true — результатом будет новый коммит; false — результатом\n'
+         "  будет текст в ответе исполнителя, файлы репозитория не меняются;\n"
+         "- id карточки: латинские буквы, цифры, «_» и «-»." if parallel else
+         "Требования к карточкам:\n"
+         "- карточки выполняются по порядку; следующая начинается от принятого\n"
+         "  результата предыдущей;\n"
+         "- каждый критерий проверяется независимо: назови, что именно должно быть\n"
+         "  верно, а не общее намерение;\n"
+         '- "code_change": true — результатом будет новый коммит; false — результатом\n'
+         "  будет текст в ответе исполнителя, файлы репозитория не меняются;\n"
+         "- id карточки: латинские буквы, цифры, «_» и «-»."),
     ]
 
 
@@ -187,6 +207,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
                 "твоём тексте, убери её из текста."),
         _check_types(view["open_issues"]),
         delivery,
+        _parallel_executor_note(view),
         'Поле "summary" сохранится в истории, но аудитор его не увидит: он проверяет сам\n'
         "результат, а не объяснения.",
     ]
@@ -194,7 +215,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
 
 def _auditor(view: dict[str, Any]) -> list[str | None]:
     record, sha = view["current"], view["result"]["sha"]
-    used = view["mission"]["clarifications_used"]
+    used = len(record["clarifications"]) if process.is_parallel(view) else view["mission"]["clarifications_used"]
     here, elsewhere = process.split_issues(view)
     return [
         _header(view, "независимый Auditor",
@@ -270,6 +291,28 @@ def _clarification(view: dict[str, Any]) -> list[str]:
 
 def _final(view: dict[str, Any]) -> list[str]:
     mission = view["mission"]
+    if process.is_parallel(view):
+        return [
+            _header(view, "Reviewer — итоговая приёмка", _READ_ONLY,
+                    f"Базовый SHA миссии: {mission['base_sha']}\n"
+                    "Интегрированного результата у миссии ещё нет: его нужно собрать вручную ниже."),
+            _DATA_NOTE,
+            *_goals(mission),
+            *(_accepted_card(record) for record in view["cards"]),
+            _final_issues(view),
+            _parallel_integration(view),
+            "Проверь интегрированный результат сам: выполни checkout указанного тобой integrated_sha, "
+            "изучил diff от базового SHA целиком и запусти проверки именно на интегрированном дереве.\n"
+            "По каждой карточке дай отдельный вывод в \"card_reviews\".\n"
+            '- "accept" — только если интегрированный результат проверен целиком, каждая карточка '
+            'подтверждена ("confirmed" с основанием), а критичных проблем нет. В "integration_basis" '
+            "назови интегрированный SHA, как разрешались конфликты и что именно запущено на нём.\n"
+            '- "reject" — перечисли замечания в "remarks". Миссия остановится и будет ждать\n'
+            "  решения владельца.\n"
+            '- Новую критичную проблему безопасности укажи в "critical_security_issues"\n'
+            "  вместе с reject: она сохранится как незакрытая и перейдёт в следующую миссию.\n"
+            f"{_new_issue_rules(view)}",
+        ]
     return [
         _header(view, "Reviewer — итоговая приёмка", _READ_ONLY,
                 f"Базовый SHA миссии: {mission['base_sha']}\nИтоговый SHA: {mission['result_sha']}"),
@@ -319,6 +362,12 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
             f" ({record['number']} из {record['total']})",
             f"Попытка: {step['attempt']} из {process.MAX_ATTEMPTS}",
         ]
+    if process.is_parallel(view):
+        lines.append(
+            "Режим миссии: параллельный — независимые карточки идут одновременно, "
+            "зависимые получают промпт только после pass своих зависимостей.")
+        if record is not None and record["card"].get("depends_on"):
+            lines.append(f"Зависимости этой карточки: {', '.join(record['card']['depends_on'])}.")
     if extra:
         lines.append(extra)
     return "\n".join(lines)
@@ -358,11 +407,108 @@ def _task(view: dict[str, Any]) -> list[str]:
 
 def _previous_results(view: dict[str, Any]) -> str:
     """Что уже принято: SHA карточек с кодом и полный текст карточек без кода."""
+    if process.is_parallel(view):
+        return _parallel_context(view)
     items = []
     for record in view["cards"][:view["current"]["number"] - 1]:
         accepted, card = record["accepted"], record["card"]
         items.append((f"{card['id']} — {card['title']}:", accepted["sha"] or accepted["text"]))
     return _quoted_items("Принятые результаты предыдущих карточек:", items)
+
+
+def _parallel_context(view: dict[str, Any]) -> str:
+    """Контекст карточки в параллельной миссии: принятые прямые и транзитивные
+    зависимости целиком — это то, с чем карточка обязана совместиться и что
+    программа считает увиденным участником текстом. Другие принятые независимые
+    карточки видны только одной строкой: их diff не является базой этой карточки,
+    а их тексты участнику не показывались и увиденными не считаются."""
+    current = view["current"]
+    direct_ids = set(current["card"].get("depends_on") or [])
+    dependencies = process.dependency_records(view)
+    dependency_ids = {record["card"]["id"] for record in dependencies}
+    sections = []
+    dep_items = []
+    other_items = []
+    for record in dependencies:
+        if record["accepted"] is None:
+            continue
+        card, accepted = record["card"], record["accepted"]
+        suffix = "" if card["id"] in direct_ids else " (транзитивная зависимость)"
+        dep_items.append((f"{card['id']} — {card['title']}{suffix}:",
+                          accepted["sha"] or accepted["text"]))
+    for record in view["cards"]:
+        if record["accepted"] is None or record is current or record["card"]["id"] in dependency_ids:
+            continue
+        card, accepted = record["card"], record["accepted"]
+        if accepted["sha"]:
+            other_items.append((f"{card['id']} — {card['title']}:",
+                                f"SHA {accepted['sha']} (независимая карточка, не база этой)"))
+        else:
+            other_items.append((f"{card['id']} — {card['title']}:",
+                                "принятый текст независимой карточки (её полный текст не включён)"))
+    deps_note = ("Кодовые зависимости включаются в твою ветку до собственных изменений "
+                 "(merge или cherry-pick принятых SHA прямых зависимостей; транзитивные "
+                 "уже являются их предками); текстовые приводятся целиком выше.") \
+        if dep_items and current["card"]["code_change"] else ""
+    sections.append(_quoted_items(
+        "Принятые зависимости этой карточки — прямые и транзитивные (обязательный контекст):",
+        dep_items, deps_note))
+    sections.append(_quoted_items(
+        "Другие уже принятые независимые карточки (одной строкой, не база):", other_items))
+    return "\n".join(section for section in sections if section)
+
+
+def _parallel_executor_note(view: dict[str, Any]) -> str:
+    """Параллельный исполнитель: своя ветка и зависимости до собственных изменений."""
+    if not process.is_parallel(view):
+        return ""
+    card = view["current"]["card"]
+    if not card["code_change"]:
+        return ("Параллельный режим: выполни только эту карточку и верни её текст целиком. "
+                "Независимые карточки идут параллельно, зависимые уже приняты аудитором и показаны выше как контекст.")
+    deps = card.get("depends_on") or []
+    text = ("Параллельный режим: работай только в своей рабочей ветке (и отдельном worktree, если среда общая "
+            "с другими агентами); в основную ветку и чужие карточные ветки не пиши и ничего не мержи. "
+            "Итоговую интеграцию с остальными карточками сделает Reviewer при приёмке.")
+    if deps:
+        text += (" Сначала включи в свою ветку принятые результаты зависимостей "
+                 f"({', '.join(deps)}): для кодовых — merge/cherry-pick их SHA, чтобы твой коммит был их "
+                 "потомком; конфликт, который не разрешить без владельца, — повод не возвращать JSON, "
+                 "а сообщить владельцу. Аудитор проверит предков обоих SHA.")
+    return text
+
+
+def _parallel_integration(view: dict[str, Any]) -> str:
+    """Раздел итоговой приёмки параллельной миссии: интеграция делается вручную и явно."""
+    code_cards, text_cards = [], []
+    for record in view["cards"]:
+        card, accepted = record["card"], record["accepted"]
+        if record["accepted"] is None:
+            continue
+        if card["code_change"]:
+            code_cards.append((f"{card['id']} — {card['title']}:",
+                               f"SHA {accepted['sha']}, ветка {accepted['branch']}"))
+        else:
+            text_cards.append((f"{card['id']} — {card['title']}:",
+                               "принятый текст — см. карточку выше целиком"))
+    parts = [
+        "Интеграция параллельных результатов — вручную Reviewer, не программа:\n"
+        "- программа принятые SHA не собирала, слияния не проверяла и по files_changed отдельных "
+        "карточек отсутствие конфликтов не утверждает;\n"
+        "- собери интегрированный коммит сам от базового SHA миссии: влей принятые ветки карточек "
+        "(merge/cherry-pick), конфликты разреши вручную и проверь дерево целиком;\n"
+        "- запусти содержательные проверки на интегрированном результате (тесты, сборку), а не на "
+        "отдельных карточках; интегрированный SHA укажи в \"integrated_sha\", способ интеграции, "
+        "проверку конфликтов и запущенные проверки — в \"integration_basis\".",
+    ]
+    if code_cards:
+        parts.append(_quoted_items("Принятые кодовые карточки для интеграции:", code_cards))
+    if text_cards:
+        parts.append(_quoted_items(
+            "Принятые текстовые карточки:", text_cards,
+            "Как эти тексты входят в итоговый результат и чем это подтверждено, напиши в integration_basis; "
+            "для миссии без карточек с кодом integrated_sha укажи null."))
+    return "\n".join(parts)
 
 
 def _audited_result(view: dict[str, Any]) -> str:
@@ -396,13 +542,31 @@ def _audit_steps(view: dict[str, Any]) -> str:
         f"   Перейди на него: git checkout --detach {sha}.\n"
         '   Вывод git rev-parse HEAD укажи в поле "sha".\n'
         f"2. Убедись, что база — предок результата: git merge-base --is-ancestor {base} {sha}.\n"
-        f"   Изучи весь diff: git diff {base} {sha}. Изменения вне карточки —\n"
+        + _parallel_ancestors(view, base, sha)
+        + f"   Изучи весь diff: git diff {base} {sha}. Изменения вне карточки —\n"
         "   повод для замечания.\n"
         "3. Фактически выполни доступные проверки на этом коммите: тесты, сборку, запуск.\n"
         '   В "basis" пиши, что запускал и что получил. Не выполнялось — "not_checked".\n'
         "Если коммит так и не получен, не выноси вердикт и не возвращай JSON: сообщи владельцу,\n"
         "что ветку нужно отправить. Шаг останется открытым, попытка не потратится."
     )
+
+
+def _parallel_ancestors(view: dict[str, Any], _base: str, sha: str) -> str:
+    """Параллельная карточка с кодовыми зависимостями: их SHA — предки результата."""
+    if not process.is_parallel(view):
+        return ""
+    deps = [(record["card"]["id"], record["accepted"]["sha"])
+            for record in process.dependency_records(view)
+            if record["accepted"] and record["accepted"]["sha"]]
+    if not deps:
+        return ""
+    lines = "".join(
+        f"   И что принятая зависимость {card_id} включена: git merge-base --is-ancestor {dep_sha} {sha} "
+        "должен завершиться успешно.\n"
+        for card_id, dep_sha in deps)
+    return (lines + "   Diff от базы включает и изменения зависимостей: собственные изменения карточки "
+            "отличай от интегрированных; недостающая зависимость — замечание.\n")
 
 
 def _rejected_commits(view: dict[str, Any]) -> str:
@@ -416,7 +580,10 @@ def _rejected_commits(view: dict[str, Any]) -> str:
         "Если git отвечает «bad object», этого коммита у тебя нет: после amend или push --force на\n"
         "него не указывает ни одна ветка. Попробуй git fetch origin <отклонённый SHA>, но сервер не\n"
         "обязан его отдать. Не получил — сравнения не было: назови этот SHA в \"unavailable_commits\"\n"
-        "и проверь замечания прямо на новом коммите. Сравнил со всеми — верни там [].")
+        "и проверь замечания прямо на новом коммите. Сравнил со всеми — верни там []."
+        + (" В параллельной миссии в \"compared_commits\" оставь только те SHA из этого списка, "
+           "которые действительно сравнил; остальные перенеси в \"unavailable_commits\"."
+            if process.is_parallel(view) else ""))
 
 
 def _accepted_card(record: dict[str, Any]) -> str:

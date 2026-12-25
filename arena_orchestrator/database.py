@@ -22,16 +22,17 @@ from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, Unco
 from .files import can_publish, publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BUSY_TIMEOUT_MS = 5000
 
 MISSING = "missing"
 EMPTY = "empty"
 LEGACY = "legacy"    # база версии 0.1.0: без метки, распознаётся по точному набору таблиц
 PREVIOUS = "previous"  # база версий 0.2.0 и 0.2.1: схема 2
+PREVIOUS3 = "previous3"  # база версий 0.3.x: схема 3
 CURRENT = "current"
 
-_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2"}
+_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3"}
 
 _LEGACY_COLUMNS = {
     "projects": {"id", "name", "repo_url", "created_at"},
@@ -96,6 +97,11 @@ _NEW_MISSION_COLUMNS = (
     "ALTER TABLE missions ADD COLUMN clarifications_used INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE missions ADD COLUMN stop_kind TEXT",
     "ALTER TABLE missions ADD COLUMN stop_reason TEXT",
+    # Режим миссии включает только владелец (new-mission --parallel): без него миссия
+    # идёт по прежним последовательным правилам, а базы прежних версий получают
+    # 'sequential' при миграции и продолжают начатое как раньше.
+    "ALTER TABLE missions ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sequential'"
+    " CHECK (execution_mode IN ('sequential', 'parallel'))",
 )
 _NEW_TABLES = (
     "CREATE UNIQUE INDEX one_active_mission ON missions(project_id) WHERE status = 'active'",
@@ -117,7 +123,11 @@ _NEW_TABLES = (
         CHECK (stage NOT IN ('awaiting_auditor', 'awaiting_clarification') OR audited_step_id IS NOT NULL)
     )
     """,
-    "CREATE UNIQUE INDEX one_open_step ON steps(mission_id) WHERE status = 'open'",
+    # Индекс one_open_step из схем 2–3 здесь больше не создаётся: параллельная миссия
+    # держит несколько открытых шагов. Один открытый шаг последовательной миссии
+    # теперь гарантирует код внутри IMMEDIATE-транзакции (см. store._open_step):
+    # частичный индекс не может зависеть от строки missions, а SQLite всё равно
+    # сериализует запись. Миграция прежнего индекса снимает DROP INDEX ниже.
     # Принятые ответы целиком: по ним восстанавливаются история и состояние карточек.
     """
     CREATE TABLE answers (
@@ -156,6 +166,16 @@ _ISSUE_COLUMNS = (
     "ALTER TABLE security_issues ADD COLUMN concerns TEXT NOT NULL DEFAULT 'unclear'"
     " CHECK (concerns IN ('code', 'text', 'unclear'))",
     "ALTER TABLE security_issues ADD COLUMN concerns_reason TEXT",  # если тип указал владелец
+)
+
+# Всё, что добавила версия 4: режим миссии и отказ от индекса одного открытого шага.
+# Колонка добавляется со значением 'sequential', поэтому активные и остановленные
+# миссии прежних версий продолжаются по прежним правилам, а не превращаются в
+# параллельные задним числом. DROP INDEX IF EXISTS идемпотентен при повторе migrate.
+_PARALLEL_COLUMNS = (
+    "ALTER TABLE missions ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sequential'"
+    " CHECK (execution_mode IN ('sequential', 'parallel'))",
+    "DROP INDEX IF EXISTS one_open_step",
 )
 
 
@@ -216,6 +236,8 @@ def _identify(conn: sqlite3.Connection, path: Path) -> str:
             return CURRENT
         if version == 2:
             return PREVIOUS
+        if version == 3:
+            return PREVIOUS3
         raise DatabaseFileError(
             f"{path}: база создана другой версией программы (схема {version}, поддерживается "
             f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
@@ -312,11 +334,20 @@ def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
             if state == CURRENT:  # базу только что обновил другой процесс
                 return {"migrated": False, "database": str(path)}
             ready.append(_back_up(path, state))
-            stopped = _upgrade_from_0_1_0(conn) if state == LEGACY else []
-            for statement in _ISSUE_COLUMNS:
-                conn.execute(statement)
+            if state == LEGACY:
+                stopped = _upgrade_from_0_1_0(conn)
+                for statement in _ISSUE_COLUMNS:
+                    conn.execute(statement)
+            elif state == PREVIOUS:
+                stopped = []
+                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS):
+                    conn.execute(statement)
+            else:  # PREVIOUS3: типы проблем уже записаны, неясных задним числом не появляется
+                stopped = []
+                for statement in _PARALLEL_COLUMNS:
+                    conn.execute(statement)
             _mark(conn)
-            unclear = _unclear_issues(conn)
+            unclear = _unclear_issues(conn) if state in (LEGACY, PREVIOUS) else {}
     return {"migrated": True, "database": str(path), "backup": str(ready[0]), "stopped_missions": stopped, **unclear}
 
 

@@ -92,16 +92,19 @@ class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
                                            ValidationError)
         self.assertEqual(self.list(), [])
 
-    def test_existing_schema_needs_no_migration_and_stays_unchanged(self):
-        # Схема остаётся v3: feedback хранится в answers/events.
+    def test_schema_030_migrates_without_inventing_feedback(self):
+        # Схема 0.3.x — прежняя для текущей программы: migrate с копией, feedback не выдумывается.
         legacy = self.dir / "legacy.db"
         with closing(sqlite3.connect(legacy)) as conn:
             conn.executescript(SAME_SCHEMA_SQL)
         before = dump(legacy)
+        self.assertEqual(database.inspect(legacy), database.PREVIOUS3)
+        report = database.migrate(legacy)
+        self.assertTrue(report["migrated"])
+        self.assertEqual(dump(report["backup"]), before)
         self.assertEqual(database.inspect(legacy), database.CURRENT)
         self.assertEqual(database.migrate(legacy), {"migrated": False, "database": str(legacy)})
         self.assertEqual(Store(legacy).list_feedback("named-text")["items"], [])
-        self.assertEqual(dump(legacy), before)
 
     def test_previous_database_migrates_without_inventing_feedback(self):
         legacy = self.dir / "previous.db"
@@ -114,7 +117,7 @@ class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
 
     def test_old_databases_keep_critical_feedback_unconfirmed(self):
         for name, sql, project, migrate in (
-                ("v030", SAME_SCHEMA_SQL, "named-code", False),
+                ("v030", SAME_SCHEMA_SQL, "named-code", True),
                 ("v021", PREVIOUS_SQL, "open", True)):
             with self.subTest(database=name):
                 legacy = self.dir / f"critical-{name}.db"

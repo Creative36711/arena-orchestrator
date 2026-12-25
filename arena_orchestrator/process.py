@@ -26,6 +26,13 @@ CLARIFICATION = "awaiting_clarification"
 FINAL = "awaiting_final_acceptance"
 COMPLETED = "completed"
 STOPPED = "stopped"
+# Этап миссии в параллельном режиме, пока карточки идут независимыми цепочками
+# executor/auditor. У каждого шага свой этап; этап миссии один и этот.
+PARALLEL = "parallel_execution"
+
+SEQUENTIAL = "sequential"
+PARALLEL_MODE = "parallel"
+EXECUTION_MODES = (SEQUENTIAL, PARALLEL_MODE)
 
 ROLE_REVIEWER = "reviewer"
 ROLE_EXECUTOR = "executor"
@@ -64,6 +71,8 @@ _NEXT_ACTION = {
     AUDITOR: "Откройте новую чистую сессию Auditor и передайте ей промпт из команды prompt.",
     CLARIFICATION: "Передайте Reviewer промпт с вопросом аудитора из команды prompt.",
     FINAL: "Передайте Reviewer промпт итоговой приёмки из команды prompt.",
+    PARALLEL: ("Параллельная миссия: промпт каждой готовой карточки выдаёт команда prompt "
+               "с --step <id> или --card <id>."),
     COMPLETED: "Миссия завершена. Следующую начинает владелец командой new-mission.",
     STOPPED: "Миссия остановлена и ждёт решения владельца: изучите history; "
              "новую миссию начинает команда new-mission.",
@@ -113,8 +122,15 @@ def open_after_end(stage: str, issue_ids: list[str]) -> str:
     return f"Открытые критичные проблемы перейдут в неё: {names}. До их закрытия принять её будет нельзя."
 
 
+def is_parallel(view: dict[str, Any]) -> bool:
+    """Режим миссии из вида шага. Старые виды без поля считаются последовательными."""
+    return view["mission"].get("execution_mode") == PARALLEL_MODE
+
+
 def decide(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     """Проверить ответ на текущий шаг и определить переход."""
+    if is_parallel(view):
+        return _PARALLEL_DECISIONS[view["step"]["stage"]](view, payload)
     return _DECISIONS[view["step"]["stage"]](view, payload)
 
 
@@ -126,22 +142,31 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
     if record is not None:
         envelope.update(card_id=record["card"]["id"], attempt=step["attempt"])
     if step["stage"] == PROPOSAL:
-        return answers.proposal_template(envelope)
+        return answers.proposal_template(envelope, parallel=is_parallel(view))
     if step["stage"] == EXECUTOR:
         return answers.executor_template(envelope, record["card"])
     if step["stage"] == AUDITOR:
         return answers.auditor_template(envelope, record["card"], _ids(record["remarks"]),
                                         _ids(split_issues(view)[0]), concerns=possible_concerns(view),
-                                        compare=bool(commits_to_compare(view)))
+                                        compare=bool(commits_to_compare(view)),
+                                        compared_shas=[item["sha"] for item in commits_to_compare(view)],
+                                        include_compared=is_parallel(view))
     if step["stage"] == CLARIFICATION:
         return answers.clarification_template(envelope)
-    return answers.final_template(envelope, _card_ids(view), possible_concerns(view))
+    return answers.final_template(envelope, _card_ids(view), possible_concerns(view),
+                                  parallel=is_parallel(view))
 
 
 # --- решения по стадиям ----------------------------------------------------------------
 
 def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     proposal = answers.read_proposal(payload)
+    declared = [card["id"] for card in proposal["cards"] if card.get("depends_on")]
+    if declared:
+        raise ValidationError(
+            f"depends_on: карточки {', '.join(declared)} объявляют зависимости, но миссия не параллельная. "
+            "Параллельный режим включается владельцем явно при создании миссии (new-mission --parallel); "
+            "в последовательной миссии зависимости не выполняются и карточка получила бы промпт молча не тогда")
     return Transition(
         event="mission_proposal_applied", stage=EXECUTOR,
         details={"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]]},
@@ -238,6 +263,130 @@ _DECISIONS: dict[str, Callable[[dict[str, Any], dict[str, Any]], Transition]] = 
 }
 
 
+# --- решения параллельного режима ---------------------------------------------------------
+# card_index в этих переходах — карточка-субъект шага (куда открывать следующий
+# шаг), а не «текущая карточка миссии»: в параллельном режиме такой одной нет.
+# Счётчики миссии (attempt, clarifications_used) здесь не трогаются: у каждой
+# карточки свои попытка и разъяснения, они выводятся из её шагов при replay.
+
+
+def _subject(view: dict[str, Any]) -> int:
+    return view["current"]["number"] - 1
+
+
+def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    proposal = answers.read_proposal(payload)
+    deps = {card["id"]: list(card.get("depends_on") or []) for card in proposal["cards"]
+            if card.get("depends_on")}
+    details = {"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]],
+               "execution_mode": PARALLEL_MODE}
+    if deps:
+        details["depends_on"] = deps
+    return Transition(
+        event="mission_proposal_applied", stage=EXECUTOR, details=details,
+        proposal=proposal,
+        warning=_plan_warning(proposal["cards"], view["open_issues"], parallel=True),
+    )
+
+
+def _decide_executor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    step, record = view["step"], view["current"]
+    card = record["card"]
+    result = answers.read_executor_result(payload, card, step["attempt"])
+    if card["code_change"]:
+        _require_new_commit(view, result["sha"])
+    return Transition(
+        event="executor_result_applied", stage=AUDITOR,
+        details={"card_id": card["id"], "attempt": step["attempt"], "base_sha": record["base_sha"], **result},
+        card_index=_subject(view), audited_step_id=step["id"],
+        warning=None if result["pushed"] is not False else (
+            f"Исполнитель не отправил ветку {result['branch']}: аудитор не сможет получить коммит. "
+            "Сначала отправьте её или попросите об этом исполнителя."),
+    )
+
+
+def _decide_auditor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    step, record, result = view["step"], view["current"], view["result"]
+    card = record["card"]
+    audit = answers.read_auditor_result(
+        payload, card, step["attempt"], audited_sha=result["sha"], remark_ids=_ids(record["remarks"]),
+        open_issues=view["open_issues"], concerns=possible_concerns(view),
+        rejected_shas=[item["sha"] for item in commits_to_compare(view)],
+        already_closed_issues=_shown_closed_issues(view),
+        prompt_rejected_shas=view.get("prompt_rejected_shas"),
+    )
+    details = {"card_id": card["id"], "attempt": step["attempt"],
+               "audited_step_id": step["audited_step_id"], "sha": result["sha"]}
+    if audit["unavailable_commits"]:
+        details["unavailable_commits"] = audit["unavailable_commits"]
+    common = {"event": f"auditor_{audit['verdict']}", "details": details, "warning": _audit_warning(view, audit),
+              "opened_issues": audit["critical"], "closed_issues": audit["resolved_issues"],
+              "card_index": _subject(view)}
+
+    if audit["verdict"] == "pass":
+        others_done = all(item["accepted"] is not None
+                          for item in view["cards"] if item is not record)
+        if others_done:
+            return Transition(**common, stage=FINAL)
+        # Следующие шаги Store откроет карточкам, чьи зависимости теперь выполнены.
+        return Transition(**common, stage=EXECUTOR)
+
+    if audit["verdict"] == "rework":
+        if step["attempt"] >= MAX_ATTEMPTS:
+            return Transition(**common, stage=STOPPED, stop_kind="attempts_exhausted",
+                              stop_reason=f"Карточка {card['id']}: исчерпаны попытки ({MAX_ATTEMPTS}).")
+        return Transition(**common, stage=EXECUTOR, attempt=step["attempt"] + 1)
+
+    used = len(record["clarifications"])
+    if used >= MAX_CLARIFICATIONS:
+        return Transition(**common, stage=STOPPED, stop_kind="clarifications_exhausted",
+                          stop_reason=f"Карточка {card['id']}: исчерпаны разъяснения ({MAX_CLARIFICATIONS}); "
+                                      "последний вопрос аудитора остался без ответа.")
+    return Transition(**common, stage=CLARIFICATION, clarifications_used=used + 1,
+                      audited_step_id=step["audited_step_id"])
+
+
+def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    step, card = view["step"], view["current"]["card"]
+    answers.read_clarification_answer(payload, card, step["attempt"])
+    return Transition(
+        event="clarification_answer_applied", stage=AUDITOR,
+        details={"card_id": card["id"], "attempt": step["attempt"],
+                 "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"]},
+        card_index=_subject(view), audited_step_id=step["audited_step_id"],
+    )
+
+
+def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    accepted_code = [record["accepted"]["sha"] for record in view["cards"]
+                     if record["card"]["code_change"] and record["accepted"]]
+    final = answers.read_final_acceptance(
+        payload, card_ids=_card_ids(view), open_issue_ids=_ids(view["open_issues"]),
+        concerns=possible_concerns(view), parallel=True,
+        has_code=any(record["card"]["code_change"] for record in view["cards"]),
+        base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code,
+        rejected_code_shas=[item["sha"] for item in rejected_commits(view)])
+    details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
+               "integrated_sha": final.get("integrated_sha"),
+               "integration_basis": final.get("integration_basis")}
+    if final["decision"] == "accept":
+        return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
+    return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
+                      opened_issues=final["critical"],
+                      warning=_type_warning(view, final["critical"]),
+                      stop_kind="final_rejected",
+                      stop_reason="Reviewer отклонил миссию при итоговой приёмке.")
+
+
+_PARALLEL_DECISIONS: dict[str, Callable[[dict[str, Any], dict[str, Any]], Transition]] = {
+    PROPOSAL: _decide_proposal_parallel,
+    EXECUTOR: _decide_executor_parallel,
+    AUDITOR: _decide_auditor_parallel,
+    CLARIFICATION: _decide_clarification_parallel,
+    FINAL: _decide_final_parallel,
+}
+
+
 # --- критичные проблемы -------------------------------------------------------------------
 
 _WHO_CLOSES = ("Проблему в коде и неясную закрывает только аудит карточки с кодом, проблему в тексте — аудит "
@@ -249,10 +398,68 @@ def possible_concerns(view: dict[str, Any]) -> tuple[str, ...]:
     return answers.CONCERNS if _seen_texts(view) else (answers.CODE, answers.UNCLEAR)
 
 
+def _visible_records(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Карточки, чьи результаты видны участнику текущего шага.
+
+    Последовательно это проверяемая и все принятые раньше. Параллельно — сама
+    карточка и (транзитивно) её зависимости: независимые карточки друг друга не
+    видят, иначе область «text» разрешилась бы там, где текста не показывали.
+    """
+    if view["current"] is None:
+        return list(view["cards"])
+    if not is_parallel(view):
+        return view["cards"][:view["current"]["number"]]
+    by_id = {record["card"]["id"]: record for record in view["cards"]}
+    seen: list[dict[str, Any]] = []
+    stack = [view["current"]]
+    visited: set[str] = set()
+    while stack:
+        record = stack.pop()
+        if record["card"]["id"] in visited:
+            continue
+        visited.add(record["card"]["id"])
+        seen.append(record)
+        stack.extend(by_id[dep] for dep in record["card"].get("depends_on") or [] if dep in by_id)
+    return seen
+
+
+def dependency_records(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Прямые и транзитивные зависимости текущей карточки в порядке плана.
+
+    Это ровно тот контекст, который промпт показывает участнику целиком и чьи
+    тексты ``_seen_texts`` считает увиденными им: ни больше, ни меньше.
+    Независимые (не предки) карточки сюда не попадают, даже если уже приняты.
+    """
+    if view["current"] is None or not is_parallel(view):
+        return []
+    visible_ids = {record["card"]["id"] for record in _visible_records(view)}
+    visible_ids.discard(view["current"]["card"]["id"])
+    return [record for record in view["cards"]
+            if record["card"]["id"] in visible_ids]
+
+
+def _shown_closed_issues(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Проблемы, приближённо отнесённые программой к показанным этому шагу.
+
+    Журнала выдачи или чтения промпта у программы нет, и она не знает, какая
+    проблема была фактически показана или прочитана аудитором. Приближение
+    строится только по времени: проблема открыта не позже открытия шага
+    (``opened_at <= step.created_at``) и закрыта после него (``closed_at``
+    позже). Только такие записи допустимы в ``resolved_security_issues``
+    устаревшего ответа; уже закрытая до открытия шага запись подтверждением
+    не становится.
+    """
+    created_at = view["step"].get("created_at")
+    if not created_at:
+        return []
+    return [issue for issue in view["closed_issues"]
+            if issue.get("opened_at") and issue.get("closed_at")
+            and issue["opened_at"] <= created_at < issue["closed_at"]]
+
+
 def _seen_texts(view: dict[str, Any]) -> list[str]:
-    """Карточки, текст которых участнику показали: проверяемая и те, что приняты в этой миссии раньше."""
-    seen = view["cards"] if view["current"] is None else view["cards"][:view["current"]["number"]]
-    return [record["card"]["id"] for record in seen if not record["card"]["code_change"]]
+    """Карточки, текст которых участнику показали: проверяемая и принятые зависимости (транзитивно)."""
+    return [record["card"]["id"] for record in _visible_records(view) if not record["card"]["code_change"]]
 
 
 def split_issues(view: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -270,7 +477,8 @@ def _first_to_check(cards: list[dict[str, Any]], issue: dict[str, Any]) -> dict[
     return next((card for card in cards if answers.audit_checks(card["code_change"], issue["concerns"])), None)
 
 
-def _plan_warning(cards: list[dict[str, Any]], issues: list[dict[str, Any]]) -> str | None:
+def _plan_warning(cards: list[dict[str, Any]], issues: list[dict[str, Any]], *,
+                  parallel: bool = False) -> str | None:
     """О чём карточка, программа не понимает. Порядок карточек сверяет владелец, пока не потрачены попытки."""
     if not issues:
         return None
@@ -281,8 +489,18 @@ def _plan_warning(cards: list[dict[str, Any]], issues: list[dict[str, Any]]) -> 
         parts.append(f"В плане нет карточки, аудит которой закрыл бы {', '.join(_ids(stuck))}: принять такую миссию "
                      f"будет нельзя. {_WHO_CLOSES}")
     if duties:
-        parts.append(f"Открытую проблему обязан закрыть аудит первой подходящей карточки: {', '.join(duties)}. Если "
-                     "карточка её не устраняет, честно получить pass она не сможет.")
+        if parallel:
+            # Какая из подходящих карточек пройдёт аудит первой, решает ход работы,
+            # а не порядок в плане: pass обязан подтвердить закрытие каждой такой проблемы.
+            duties_text = ", ".join(
+                f"{issue['id']} — аудит первой прошедшей карточки с "
+                f"{'текстом' if area(issue['concerns']) == answers.TEXT else 'кодом'}"
+                for issue in issues if issue not in stuck)
+            parts.append(f"Открытую проблему закроет pass той проверки, которая её видит: {duties_text}. Если "
+                         "карточка её не устраняет, честно получить pass она не сможет.")
+        else:
+            parts.append(f"Открытую проблему обязан закрыть аудит первой подходящей карточки: {', '.join(duties)}. Если "
+                         "карточка её не устраняет, честно получить pass она не сможет.")
     parts.append("Сверьте это с описаниями карточек. Если план не подходит, остановите миссию командой stop и "
                  "начните новую, попросив Reviewer добавить нужную карточку или поставить её раньше.")
     return " ".join(parts)
@@ -291,7 +509,11 @@ def _plan_warning(cards: list[dict[str, Any]], issues: list[dict[str, Any]]) -> 
 def _audit_warning(view: dict[str, Any], audit: dict[str, Any]) -> str | None:
     """Что владельцу важно узнать сразу: какие проблемы остались открытыми и чего аудитор не увидел."""
     card = view["current"]["card"]
-    later = [record["card"] for record in view["cards"][view["current"]["number"]:]]
+    if is_parallel(view):
+        later = [record["card"] for record in view["cards"]
+                 if record["accepted"] is None and record is not view["current"]]
+    else:
+        later = [record["card"] for record in view["cards"][view["current"]["number"]:]]
     left = split_issues(view)[1] if audit["verdict"] == "pass" else []
     new = _unchecked_by([card], audit["critical"])
     parts: list[str | None] = []
@@ -312,6 +534,15 @@ def _audit_warning(view: dict[str, Any], audit: dict[str, Any]) -> str | None:
 
 def _accepted_text_warning(view: dict[str, Any], new_issues: list[dict[str, str]]) -> str | None:
     """Принятый текст уже не изменится: проблему в нём исправит только карточка, чей текст займёт его место."""
+    if is_parallel(view):
+        accepted = [record["card"]["id"] for record in view["cards"]
+                    if record["accepted"] and not record["card"]["code_change"]
+                    and record is not view["current"]]
+        if not accepted or not any(issue["concerns"] == answers.TEXT for issue in new_issues):
+            return None
+        return (f"Если проблема в уже принятом тексте ({', '.join(accepted)}), закрытие запишет аудит "
+                "текстовой карточки, чей результат тот текст заменит: сверьте, что основание аудита говорит "
+                "именно об этом тексте, а не о другой карточке.")
     done, left = view["cards"][:view["current"]["number"] - 1], view["cards"][view["current"]["number"] - 1:]
     accepted = [record["card"]["id"] for record in done if not record["card"]["code_change"]]
     if not accepted or not any(issue["concerns"] == answers.TEXT for issue in new_issues):
@@ -437,6 +668,16 @@ def _require_new_commit(view: dict[str, Any], sha: str) -> None:
                 f"sha: {sha} уже отклонён аудитором (карточка {rejected['card_id']}, попытка "
                 f"{rejected['attempt']}) и в этой миссии больше не принимается. Нужен новый коммит; несогласие "
                 "с замечанием можно подтвердить, например, новым тестом"
+            )
+    # Параллельно: SHA, уже сданный другой карточкой и ещё ожидающий аудита, тоже
+    # не новый результат этой карточки. Иначе две независимые карточки приняли бы
+    # один коммит двумя разными аудитами, а последовательный режим такой SHA не принял бы.
+    for submitted in view.get("executor_results") or []:
+        if submitted.get("sha") == sha:
+            raise ValidationError(
+                f"sha: {sha} уже сдан исполнителем карточки {submitted.get('card_id')} "
+                f"(шаг {submitted.get('step_id')}, попытка {submitted.get('attempt')}) и в этой миссии "
+                "не принимается повторно. Нужен собственный новый коммит этой карточки"
             )
 
 

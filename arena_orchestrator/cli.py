@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
+from . import process
 from .answers import BOTH, CODE, TEXT
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
@@ -136,6 +137,25 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить локальный файл в новый файл UTF-8")
     command.add_argument("--confirm-reviewed", "--manual-review", dest="confirm_reviewed", action="store_true",
                          help="подтвердить ручную проверку всего содержимого перед возможной публикацией")
+    command = commands.add_parser("label-set", help="назначить, изменить или снять справочную метку агентской сессии")
+    _require_project(command)
+    command.add_argument("--role", required=True, choices=process.ROLES,
+                         help="роль шага: reviewer, executor или auditor")
+    action = command.add_mutually_exclusive_group(required=True)
+    action.add_argument("--label", metavar="МЕТКА",
+                        help="короткая справочная метка (латинские буквы, цифры, «_» и «-», до 32 символов), "
+                             "например ORC-EXE-02")
+    action.add_argument("--clear", action="store_true", help="снять назначенную метку с шага")
+    command.add_argument("--step", metavar="ID",
+                         help="id шага; без него — текущий открытый шаг активной миссии проекта")
+    command.add_argument("--attempt", type=int, metavar="N",
+                         help="проверить номер попытки шага (только для шагов карточки)")
+
+    command = commands.add_parser("label-show", help="показать справочные метки агентских сессий проекта, шага или по метке")
+    _allow_project(command)
+    target = command.add_mutually_exclusive_group()
+    target.add_argument("--step", metavar="ID", help="показать метку одного шага")
+    target.add_argument("--label", metavar="МЕТКА", help="найти шаг по назначенной метке")
     return parser
 
 
@@ -241,6 +261,9 @@ def _run(args: argparse.Namespace) -> Any:
         saved = _save(_as_text(result), args.out, prefix="feedback")
         warning = result["warning"] + (f" {saved['warning']}" if saved.get("warning") else "")
         return {**result, **saved, "warning": warning}
+    if args.command == "label-set":
+        return store.set_session_label(args.project, args.role, label=args.label, clear=args.clear,
+                                       step_id=args.step, attempt=args.attempt)
 
     project_id = store.get_selected_project_id() if args.project is None else args.project
     if project_id is None:
@@ -249,6 +272,8 @@ def _run(args: argparse.Namespace) -> Any:
         return store.get_project(project_id)
     if args.command == "status":
         return store.status(project_id)
+    if args.command == "label-show":
+        return store.session_labels(project_id, step_id=args.step, label=args.label)
     result = _history(store, project_id, args) if args.command == "history" else store.next_prompt(project_id)
     return result if args.out is None else _save(_as_text(result), args.out)
 

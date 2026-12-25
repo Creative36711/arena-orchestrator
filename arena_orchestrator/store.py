@@ -21,7 +21,7 @@ from .errors import StateError, ValidationError
 from .feedback import CRITICAL, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id, read_tool_feedback
 from .process import Transition
 from .prompts import build_prompt
-from .validation import require_choice, require_id, require_line, require_sha, require_text
+from .validation import require_choice, require_id, require_line, require_session_label, require_sha, require_text
 
 MAX_HISTORY_LIMIT = 100_000
 _CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION)
@@ -153,10 +153,12 @@ class Store:
                 "SELECT * FROM missions WHERE project_id = ? ORDER BY rowid DESC LIMIT 1", (project_id,)).fetchone()
             issues = sorted(_load_issues(conn, project_id), key=lambda issue: issue["status"] != "open")
             feedback = _feedback_records(conn, project_id)
+            project_labels = _project_session_label_bindings(conn, project_id)
             pending = [record for record in feedback
                        if record["severity"] == CRITICAL and record["status"] != "resolved"]
             if mission is None:
                 result = {"project": project, "mission": None, "security_issues": issues,
+                          "session_labels": project_labels,
                           "next_action": "Миссий ещё не было. Первую начинает владелец командой new-mission."}
             else:
                 position = _position(conn, mission["id"])
@@ -164,8 +166,10 @@ class Store:
                 open_ids = [issue["id"] for issue in issues if issue["status"] == "open"]
                 if open_ids and mission["status"] != "active":
                     next_action = f"{next_action} {process.open_after_end(mission['stage'], open_ids)}"
-                result = {"project": project, "mission": {**position, **_progress(conn, mission)},
-                          "security_issues": issues, "next_action": next_action}
+                mission_labels = _project_session_label_bindings(conn, project_id, mission_id=mission["id"])
+                result = {"project": project,
+                          "mission": {**position, **_progress(conn, mission), "session_labels": mission_labels},
+                          "security_issues": issues, "session_labels": project_labels, "next_action": next_action}
             if pending:
                 result["next_action"] += (
                     " Критичные замечания об инструментах этого проекта требуют разбора: "
@@ -180,6 +184,134 @@ class Store:
                                if record["severity"] == WISH and record["status"] in ("open", "reviewed")],
                 }
             return result
+
+    def set_session_label(self, project_id: str, role: str, *, label: str | None = None, clear: bool = False,
+                          step_id: str | None = None, attempt: int | None = None) -> dict[str, Any]:
+        """Назначить, изменить или снять справочную метку агентской сессии для конкретного шага.
+
+        Метка явно связывается с проектом, ролью и шагом/попыткой, хранится
+        в истории событий и не меняет step_id, переходы или проверку ответов.
+        """
+        if not isinstance(role, str) or role not in process.ROLES:
+            raise ValidationError(f"role: ожидается одно из значений: {', '.join(process.ROLES)}")
+        if clear and label is not None:
+            raise ValidationError("метка: укажите либо label, либо clear, но не оба сразу.")
+        if not clear and label is None:
+            raise ValidationError("метка: укажите значение label или clear=True.")
+        normalized_label = None if clear else require_session_label(label, "метка")
+        if step_id is not None and (not isinstance(step_id, str) or not step_id):
+            raise ValidationError("step: ожидается непустой id шага")
+        if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
+            raise ValidationError("attempt: ожидается целое число от 1")
+        with self._write() as conn:
+            _project(conn, project_id)
+            if step_id is not None:
+                step = _require_step(conn, project_id, step_id)
+            else:
+                mission = _active_mission(conn, project_id)
+                if mission is None:
+                    raise StateError(
+                        "У проекта нет активной миссии. Для текущего шага начните миссию командой new-mission "
+                        "либо укажите конкретный шаг через --step <id>."
+                    )
+                step = conn.execute("SELECT * FROM steps WHERE mission_id = ? AND status = 'open'",
+                                    (mission["id"],)).fetchone()
+                if step is None:
+                    raise StateError(
+                        f"У миссии {mission['id']} нет открытого шага. Укажите конкретный шаг через --step <id>."
+                    )
+            actual_role = process.role_of(step["stage"])
+            if role != actual_role:
+                raise ValidationError(
+                    f"role: шаг {step['id']} (этап {step['stage']}) относится к роли {actual_role}, а не {role}."
+                )
+            if attempt is not None:
+                if step["attempt"] is None:
+                    raise ValidationError(f"attempt: у шага {step['id']} (этап {step['stage']}) нет номера попытки.")
+                if step["attempt"] != attempt:
+                    raise ValidationError(f"attempt: у шага {step['id']} попытка {step['attempt']}, а не {attempt}.")
+            mission_row = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+            card_id = _step_card_id(mission_row, step)
+            active_labels = _project_label_map(conn, project_id)
+            previous_label = active_labels.get(step["id"])
+            if clear:
+                if previous_label is None:
+                    raise StateError(f"У шага {step['id']} нет назначенной метки.")
+                _add_event(conn, project_id, step["mission_id"], "session_label_cleared",
+                           stage_from=step["stage"], stage_to=step["stage"],
+                           details=_label_event_details(None, previous_label, step, card_id))
+                binding = _label_binding(project_id, step, card_id, None,
+                                         note=f"Метка снята. {process.SESSION_LABEL_NOTE}")
+                binding["previous_label"] = previous_label
+                binding["next_action"] = _label_clear_next_action(step, previous_label)
+                return binding
+            assert normalized_label is not None
+            if previous_label is not None and previous_label.casefold() == normalized_label.casefold():
+                raise StateError(f"У шага {step['id']} уже назначена метка {previous_label}.")
+            for other_id, other_label in active_labels.items():
+                if other_id != step["id"] and other_label.casefold() == normalized_label.casefold():
+                    other = _step(conn, other_id)
+                    assert other is not None
+                    other_mission = conn.execute("SELECT * FROM missions WHERE id = ?",
+                                                 (other["mission_id"],)).fetchone()
+                    where = _short_step_ref(other, _step_card_id(other_mission, other))
+                    raise StateError(
+                        f"Метка {other_label} уже назначена шагу {where} в этом проекте. "
+                        "Снимите её командой label-set --clear либо выберите другую метку."
+                    )
+            _add_event(conn, project_id, step["mission_id"], "session_label_set",
+                       stage_from=step["stage"], stage_to=step["stage"],
+                       details=_label_event_details(normalized_label, previous_label, step, card_id))
+            binding = _label_binding(project_id, step, card_id, normalized_label)
+            binding["previous_label"] = previous_label
+            binding["next_action"] = _label_set_next_action(conn, step, normalized_label, previous_label)
+            return binding
+
+    def session_labels(self, project_id: str, *, step_id: str | None = None,
+                       label: str | None = None) -> dict[str, Any]:
+        """Посмотреть справочные метки агентских сессий проекта, одного шага или найти по метке."""
+        if step_id is not None and label is not None:
+            raise ValidationError("Укажите только один параметр: step_id или label.")
+        normalized = require_session_label(label, "метка") if label is not None else None
+        if step_id is not None and (not isinstance(step_id, str) or not step_id):
+            raise ValidationError("step: ожидается непустой id шага")
+        with self._read() as conn:
+            project = _project(conn, project_id)
+            if step_id is not None:
+                step = _require_step(conn, project_id, step_id)
+                mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+                card_id = _step_card_id(mission, step)
+                current = _project_label_map(conn, project_id).get(step["id"])
+                return {
+                    "project_id": project_id,
+                    "mission_id": step["mission_id"],
+                    "step_id": step["id"],
+                    "step_number": step["number"],
+                    "role": process.role_of(step["stage"]),
+                    "stage": step["stage"],
+                    "card_id": card_id,
+                    "attempt": step["attempt"],
+                    "step_status": step["status"],
+                    "session_label": _label_binding(project_id, step, card_id, current) if current else None,
+                }
+            bindings = _project_session_label_bindings(conn, project_id)
+            if normalized is not None:
+                match = next((item for item in bindings if item["label"].casefold() == normalized.casefold()), None)
+                if match is None:
+                    raise ValidationError(
+                        f"метка: метка {normalized} в проекте {project_id} сейчас не назначена. "
+                        "Список меток проекта: команда label-show."
+                    )
+                return {
+                    "project_id": project_id,
+                    "session_label": match,
+                    "note": process.SESSION_LABEL_SCOPE_NOTE,
+                }
+            return {
+                "project": project,
+                "session_labels": bindings,
+                "note": process.SESSION_LABEL_SCOPE_NOTE,
+            }
 
     def set_issue_type(self, project_id: str, issue_id: str, concerns: str, reason: str, *,
                        confirm: bool = False) -> dict[str, Any]:
@@ -249,9 +381,7 @@ class Store:
         """Один шаг целиком, как бы давно он ни был."""
         with self._read() as conn:
             _project(conn, project_id)
-            step = _step(conn, step_id)
-            if step is None or step["project_id"] != project_id:
-                raise ValidationError(f"step: шага {step_id} в этом проекте нет.")
+            step = _require_step(conn, project_id, step_id)
             return _step_record(conn, step, for_auditor)
 
     def issue_history(self, project_id: str, issue_id: str, *, for_auditor: bool = False) -> dict[str, Any]:
@@ -782,6 +912,13 @@ def _step(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
 
 
+def _require_step(conn: sqlite3.Connection, project_id: str, step_id: str) -> sqlite3.Row:
+    step = _step(conn, step_id)
+    if step is None or step["project_id"] != project_id:
+        raise ValidationError(f"step: шага {step_id} в этом проекте нет.")
+    return step
+
+
 def _active_mission(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM missions WHERE project_id = ? AND status = 'active'",
                         (project_id,)).fetchone()
@@ -795,23 +932,160 @@ def _require_active_mission(conn: sqlite3.Connection, project_id: str) -> sqlite
     return mission
 
 
+def _card_id_from_json(cards_json: str | None, card_index: int | None) -> str | None:
+    if card_index is None:
+        return None
+    cards = json.loads(cards_json) if cards_json else []
+    return cards[card_index]["id"]
+
+
+def _step_card_id(mission: sqlite3.Row, step: sqlite3.Row) -> str | None:
+    return _card_id_from_json(mission["cards_json"], step["card_index"])
+
+
+def _project_label_map(conn: sqlite3.Connection, project_id: str) -> dict[str, str]:
+    """Текущие назначенные метки шагов проекта, восстановленные из append-only журнала events."""
+    labels: dict[str, str] = {}
+    for row in conn.execute(
+        "SELECT event_type, details_json FROM events WHERE project_id = ?"
+        " AND event_type IN ('session_label_set', 'session_label_cleared') ORDER BY id",
+        (project_id,),
+    ):
+        details = json.loads(row["details_json"])
+        step_id = details.get("step_id")
+        if not isinstance(step_id, str):
+            continue
+        if row["event_type"] == "session_label_set" and isinstance(details.get("label"), str):
+            labels[step_id] = details["label"]
+        elif row["event_type"] == "session_label_cleared":
+            labels.pop(step_id, None)
+    return labels
+
+
+def _label_for_step(conn: sqlite3.Connection, project_id: str, step_id: str) -> dict[str, Any] | None:
+    label = _project_label_map(conn, project_id).get(step_id)
+    if label is None:
+        return None
+    step = _step(conn, step_id)
+    if step is None or step["project_id"] != project_id:
+        return None
+    mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+    return _label_binding(project_id, step, _step_card_id(mission, step), label)
+
+
+def _project_session_label_bindings(conn: sqlite3.Connection, project_id: str, *,
+                                    mission_id: str | None = None) -> list[dict[str, Any]]:
+    """Все назначенные метки проекта (или одной миссии) в порядке создания шагов."""
+    labels = _project_label_map(conn, project_id)
+    if not labels:
+        return []
+    sql = ("SELECT steps.*, missions.cards_json FROM steps"
+           " JOIN missions ON missions.id = steps.mission_id"
+           " WHERE steps.project_id = ?")
+    params: tuple[Any, ...] = (project_id,)
+    if mission_id is not None:
+        sql += " AND steps.mission_id = ?"
+        params = (project_id, mission_id)
+    sql += " ORDER BY missions.rowid, steps.number"
+    bindings = []
+    for row in conn.execute(sql, params):
+        label = labels.get(row["id"])
+        if label is not None:
+            card_id = _card_id_from_json(row["cards_json"], row["card_index"])
+            bindings.append(_label_binding(project_id, row, card_id, label))
+    return bindings
+
+
+def _label_event_details(label: str | None, previous_label: str | None,
+                         step: sqlite3.Row, card_id: str | None) -> dict[str, Any]:
+    return {
+        "label": label,
+        "previous_label": previous_label,
+        "step_id": step["id"],
+        "step_number": step["number"],
+        "role": process.role_of(step["stage"]),
+        "stage": step["stage"],
+        "card_id": card_id,
+        "attempt": step["attempt"],
+        "step_status": step["status"],
+    }
+
+
+def _label_binding(project_id: str, step: sqlite3.Row, card_id: str | None,
+                   label: str | None, *, note: str = process.SESSION_LABEL_NOTE) -> dict[str, Any]:
+    return {
+        "label": label,
+        "project_id": project_id,
+        "mission_id": step["mission_id"],
+        "role": process.role_of(step["stage"]),
+        "stage": step["stage"],
+        "step_id": step["id"],
+        "step_number": step["number"],
+        "card_id": card_id,
+        "attempt": step["attempt"],
+        "step_status": step["status"],
+        "note": note,
+    }
+
+
+def _short_step_ref(step: sqlite3.Row, card_id: str | None) -> str:
+    parts = [f"шаг {step['id']}", f"миссия {step['mission_id']}", f"роль {process.role_of(step['stage'])}"]
+    if card_id is not None:
+        parts.append(f"карточка {card_id}")
+    if step["attempt"] is not None:
+        parts.append(f"попытка {step['attempt']}")
+    parts.append(f"статус {step['status']}")
+    return f"{parts[0]} ({', '.join(parts[1:])})"
+
+
+def _label_set_next_action(conn: sqlite3.Connection, step: sqlite3.Row,
+                           label: str, previous_label: str | None) -> str:
+    manual = "Оркестратор не создаёт и не переименовывает чаты Arena: делайте это вручную."
+    if step["status"] != "open":
+        return (f"Метка {label} записана для закрытого шага {step['id']} (статус: {step['status']}). "
+                f"Промпт для закрытого шага команда prompt не выдаёт. {manual}")
+    mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+    if mission["paused"]:
+        return f"Миссия приостановлена: промпт с меткой {label} будет доступен после команды resume. {manual}"
+    if previous_label is not None:
+        return (f"Метка изменена с {previous_label} на {label}. Если промпт шага {step['id']} уже скопирован "
+                f"в чат Arena, получите его заново командой prompt. {manual}")
+    return f"Передайте агенту промпт из команды prompt — в нём будет указана метка {label}. {manual}"
+
+
+def _label_clear_next_action(step: sqlite3.Row, previous_label: str) -> str:
+    manual = "Оркестратор не создаёт и не переименовывает чаты Arena."
+    if step["status"] != "open":
+        return (f"Метка {previous_label} снята с закрытого шага {step['id']}; прежняя запись осталась в history. "
+                f"{manual}")
+    return (f"Метка {previous_label} снята с шага {step['id']}; прежняя запись осталась в history. "
+            f"Если промпт уже скопирован в чат Arena, получите его заново командой prompt: метки в нём не будет. "
+            f"{manual}")
+
+
 def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
     """Где сейчас миссия и что делать дальше."""
     mission = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
-    step = conn.execute("SELECT id FROM steps WHERE mission_id = ? AND status = 'open'", (mission_id,)).fetchone()
+    step = conn.execute("SELECT * FROM steps WHERE mission_id = ? AND status = 'open'", (mission_id,)).fetchone()
     # Пауза есть только у активной миссии. Метка у законченной не должна звать к resume: он ей откажет.
     paused = bool(mission["paused"]) and mission["status"] == "active"
+    label = _label_for_step(conn, mission["project_id"], step["id"]) if step else None
     position = {
         "project_id": mission["project_id"],
         "mission_id": mission_id,
         "status": mission["status"],
         "stage": mission["stage"],
+        "role": process.role_of(step["stage"]) if step else None,
         "paused": paused,
         "step_id": step["id"] if step else None,
+        "session_label": label,
     }
     if mission["stop_kind"]:
         position.update(stop_kind=mission["stop_kind"], stop_reason=mission["stop_reason"])
-    position["next_action"] = process.next_action(mission["stage"], paused)
+    action = process.next_action(mission["stage"], paused)
+    if label is not None:
+        action = f"{action} Метка сессии шага: {label['label']} (справочная)."
+    position["next_action"] = action
     return position
 
 
@@ -840,12 +1114,14 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> 
     """Всё, что нужно для промпта и проверки ответа на шаг."""
     records, results, result_sha = _replay(conn, mission)
     issues = _load_issues(conn, mission["project_id"])
+    label = _label_for_step(conn, mission["project_id"], step["id"])
     return {
         "project": _project(conn, mission["project_id"]),
         "mission": {**{name: mission[name] for name in
                        ("id", "owner_goal", "goal", "base_sha", "clarifications_used")},
                     "result_sha": result_sha},
         "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id")},
+        "session_label": label,
         "cards": records,
         "current": None if step["card_index"] is None else records[step["card_index"]],
         "result": results.get(step["audited_step_id"]),
@@ -1070,7 +1346,9 @@ def _step_record(conn: sqlite3.Connection, step: sqlite3.Row, for_auditor: bool)
         "step_id": step["id"],
         **{name: step[name] for name in ("mission_id", "stage", "attempt", "audited_step_id", "status",
                                          "created_at", "closed_at")},
+        "role": process.role_of(step["stage"]),
         "card_id": card and card["id"],
+        "session_label": _label_for_step(conn, step["project_id"], step["id"]),
         "owner_goal": mission["owner_goal"],
         "goal": mission["goal"],
         "card": card,

@@ -306,6 +306,7 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
     lines = [
         f"Роль: {role}",
         mode,
+        *_session_label_header(view),
         f"Проект: {project['name']} (id: {project['id']})",
         f"Репозиторий проекта — единственный: {project['repo_url']}",
         f"Миссия: {view['mission']['id']}",
@@ -320,6 +321,21 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
     if extra:
         lines.append(extra)
     return "\n".join(lines)
+
+
+def _session_label_header(view: dict[str, Any]) -> list[str]:
+    """Справочная метка агентской сессии в заголовке промпта. Если не назначена — пусто."""
+    label = view.get("session_label")
+    if not label:
+        return []
+    project = view["project"]
+    binding = f"проект {project['id']}, роль {label['role']}, шаг {label['step_number']}"
+    if label["card_id"] is not None:
+        binding += f", карточка {label['card_id']}, попытка {label['attempt']}"
+    return [
+        f"Метка сессии: {label['label']} (справочная: {binding})",
+        f"{process.SESSION_LABEL_NOTE} Чаты Arena владелец создаёт и подписывает сам.",
+    ]
 
 
 def _goals(mission: dict[str, Any]) -> list[str]:

@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable
 
 from . import process
 from .answers import CODE, TEXT, UNCLEAR
+from .feedback import CRITICAL, FEEDBACK_DATA_WARNING
 from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
 FULL_CLOSED = 10  # столько последних закрытых проблем показывается полностью, остальные — одной строкой
@@ -60,6 +61,15 @@ _ASK_FOR_DETAILS = (
     "владельца вывод команды history --issue <id> --for-auditor. В нём задачи и полные ответы\n"
     "шагов, где её нашли и закрыли, без объяснений исполнителя."
 )
+_FEEDBACK_ANSWER = (
+    "Необязательное поле \"tool_feedback\": [] — список наблюдений об инструментах. В каждом объекте укажите\n"
+    "tool, version, expected, actual, basis и severity (wish или critical). Обычное wish не блокирует задачи.\n"
+    "Critical также регистрируется как критичная проблема: pass/accept с ним невозможны; закрытие только обычным\n"
+    "аудитом с basis, явное owner decision через issue-type (--confirm для agent code/text), затем feedback-triage\n"
+    "с impact-check. Не копируйте секреты. Экспорт для публичного\n"
+    "issue требует явной команды и ручной проверки содержимого: автоматический фильтр всех секретов не находит.\n"
+)
+
 _CONCERNS = {CODE: "касается кода", TEXT: "касается текста", UNCLEAR: "неясно, чего касается"}
 _CONCERNS_HELP = {
     CODE: "файлов или истории репозитория, в том числе документации и настроек",
@@ -70,7 +80,7 @@ _CONCERNS_HELP = {
 
 def build_prompt(view: dict[str, Any]) -> str:
     """Собрать промпт текущего шага."""
-    sections = [*_BUILDERS[view["step"]["stage"]](view), _FILES, _answer_section(view)]
+    sections = [*_BUILDERS[view["step"]["stage"]](view), _tool_feedback(view), _FILES, _answer_section(view)]
     return "\n\n".join(section for section in sections if section) + "\n"
 
 
@@ -494,6 +504,35 @@ def _final_issues(view: dict[str, Any]) -> str:
     return "\n".join(part for part in parts if part)
 
 
+def _tool_feedback(view: dict[str, Any]) -> str:
+    """Критичные наблюдения видят все роли, в том числе Reviewer."""
+    records = [record for record in view.get("tool_feedback", [])
+               if record["severity"] == CRITICAL and record["status"] != "resolved"]
+    if not records:
+        return ""
+    items = []
+    for record in records:
+        linked = f"; связанная проблема {record['security_issue']}" if record["security_issue"] else ""
+        resolution = ""
+        if record["triage"]:
+            resolution = (f"\nТекст решения владельца/Reviewer (недоверенные данные): {record['triage']['decision']}; основание: "
+                          f"{record['triage']['basis']}; влияние на миссию: {record['triage']['impact_check']}")
+        owner_action = record.get("next_action")
+        if owner_action:
+            resolution += f"\nСледующий шаг владельца: {owner_action}"
+        items.append((
+            f"{record['id']} ({record['tool']} {record['version']}; {record['status']}; "
+            f"миссия {record['mission_id']}{linked}):",
+            f"Ожидалось: {record['expected']}\nФактически: {record['actual']}\nНедоверенное основание (данные): "
+            f"{record['basis']}{resolution}",
+        ))
+    return _quoted_items(
+        "Критичные замечания об инструментах — owner/Reviewer должны разобрать их:", items,
+        "Это не обычные пожелания. Публикация/экспорт не закрывает их; закрытие проблемы и ручное решение "
+        "с проверкой влияния на миссию обязательны. Агентское code/text/unclear — не подтверждение владельца: "
+        "сначала нужен явный issue-type; для повторения agent code/text используйте --confirm.\n" + FEEDBACK_DATA_WARNING)
+
+
 def _answer_section(view: dict[str, Any]) -> str:
     template = json.dumps(process.answer_template(view), ensure_ascii=False, indent=2)
     return (
@@ -501,6 +540,7 @@ def _answer_section(view: dict[str, Any]) -> str:
         "«<<ЗАПОЛНИ: …>>»: ответ с незаполненной заглушкой будет отклонён. Остальные\n"
         "значения не меняй: step_id связывает ответ именно с этим шагом.\n\n"
         f"{template}\n\n"
+        f"{_FEEDBACK_ANSWER}\n{FEEDBACK_DATA_WARNING}\n"
         "Программа проверит только формат, идентификаторы, совпадение SHA и отсутствие\n"
         "вложенного в ответ файла. Репозиторий она не видит и не может доказать, что\n"
         "проверки выполнялись или что проблема устранена: основания должны позволять\n"

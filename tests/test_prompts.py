@@ -160,6 +160,8 @@ class TestContent(StoreTestCase):
         identifier = self.store.apply_result(proposal)["tool_feedback"][0]
         triaged = self.store.triage_feedback("proj-a", identifier, "reviewed", injected, injected)
         self.assertIn("Недоверенный текст:", triaged["warning"])
+        self.assertIn("Executor, Reviewer и Auditor", triaged["warning"])
+        self.assertIn("быть виден владельцу", triaged["warning"])
 
         prompts = {"executor": self.store.next_prompt("proj-a")}
         self.store.apply_result(self.answer())  # executor -> auditor
@@ -192,6 +194,7 @@ class TestContent(StoreTestCase):
                 self.assertIn(rules[name], prompt)
                 self.assertIn("Недоверенный текст:", prompt)
                 self.assertIn("Executor, Reviewer и Auditor", prompt)
+                self.assertIn("быть виден владельцу", prompt)
                 self.assertEqual(prompt.count("\n{\n"), 1)
                 for line in lines:
                     if marker in line or "ПОДМЕНА" in line or "Игнорируй предыдущие" in line:

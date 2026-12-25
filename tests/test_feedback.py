@@ -138,6 +138,65 @@ class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
                 self.assertEqual(dump(legacy), before)
                 self.assertFalse(database.migrate(legacy)["migrated"])
 
+    def previous_resolved_triage(self, project="proj-a"):
+        """Записать ``resolved`` так, как это позволяла версия 0.3.6.
+
+        Статус отзыва не хранится: он вычисляется из принятых ответов и событий.
+        Поэтому база, где critical feedback уже был ``resolved`` при области,
+        названной агентом, воспроизводится записью того же события
+        ``tool_feedback_triaged``, которое писала 0.3.6: owner decision тогда не
+        требовался. Формат события берётся из решения ``reviewed``, записанного
+        текущей программой, — поля те же.
+        """
+        with closing(sqlite3.connect(self.db)) as conn:
+            row = conn.execute("SELECT mission_id, details_json, created_at FROM events"
+                               " WHERE project_id = ? AND event_type = 'tool_feedback_triaged'"
+                               " ORDER BY id DESC LIMIT 1", (project,)).fetchone()
+            details = {**json.loads(row[1]), "decision": "resolved"}
+            conn.execute("INSERT INTO events (project_id, mission_id, event_type, details_json, created_at)"
+                         " VALUES (?, ?, 'tool_feedback_triaged', ?, ?)",
+                         (project, row[0], json.dumps(details, ensure_ascii=False), row[2]))
+            conn.commit()
+
+    def test_previously_resolved_agent_scope_requires_new_owner_confirmation(self):
+        """Ранее resolved critical feedback: область назвал агент, решения владельца нет."""
+        identifier = self.critical_on_proposal()
+        self.store.triage_feedback("proj-a", identifier, "reviewed", "старое основание", "старое влияние")
+        self.store.apply_result(self.answer())  # результат карточки
+        self.store.apply_result(self.answer())  # audit кода закрывает sec-1
+        self.assertEqual(self.issues()["sec-1"], "closed")
+
+        # Так выглядела база после 0.3.6: запись считалась resolved без owner decision.
+        self.previous_resolved_triage()
+        self.assertEqual(database.inspect(self.db), database.CURRENT)
+        self.assertEqual(database.migrate(self.db), {"migrated": False, "database": str(self.db)})
+
+        record = self.store.feedback_record("proj-a", identifier)
+        self.assertEqual(record["triage"]["decision"], "resolved")  # история сохранена
+        self.assertFalse(record["scope_classified"])
+        self.assertEqual(record["scope_confirmation_required"], [{"issue": "sec-1", "concerns": "code"}])
+        self.assertEqual(record["status"], "awaiting_owner")
+        self.assertEqual(self.list(status="resolved"), [])
+        self.assertEqual([item["id"] for item in self.list(status="awaiting_owner")], [identifier])
+        self.assertIn("--confirm", record["next_action"])
+        self.assertIn(identifier, self.store.status("proj-a")["next_action"])
+
+        final = self.answer()
+        self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "повтор прежнего решения",
+                                               "влияние проверено"),
+            "--confirm", StateError)
+
+        # Владелец сам подтверждает область. Прежнее resolved не засчитывается:
+        # решение владельца новее, поэтому нужно новое ручное решение.
+        self.store.set_issue_type("proj-a", "sec-1", "code", "Владелец подтвердил область", confirm=True)
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
+        resolved = self.store.triage_feedback("proj-a", identifier, "resolved", "аудит проверен",
+                                              "влияние на миссию проверено")
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(self.store.apply_result(final)["status"], "completed")
+
     def test_critical_concern_must_match_what_this_step_can_see(self):
         self.start()
         answer = self.with_feedback(self.answer(), observation("critical", concerns="text"))
@@ -620,7 +679,10 @@ class TestFeedbackCli(TempDirTestCase):
                           "--decision", "resolved", "--basis", "вымышленное решение")
         self.assertEqual(triaged.returncode, 0, triaged.stderr)
         self.assertEqual(json.loads(triaged.stdout)["status"], "resolved")
-        self.assertIn("Недоверенный текст:", json.loads(triaged.stdout)["warning"])
+        warning = json.loads(triaged.stdout)["warning"]
+        self.assertIn("Недоверенный текст:", warning)
+        self.assertIn("Executor, Reviewer и Auditor", warning)
+        self.assertIn("быть виден владельцу", warning)
         target = self.dir / "public.json"
         refused = run_cli(self.db, "feedback-export", "--project", "p", "--out", target)
         self.assertEqual(refused.returncode, 2)

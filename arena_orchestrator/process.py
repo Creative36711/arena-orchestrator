@@ -27,6 +27,29 @@ FINAL = "awaiting_final_acceptance"
 COMPLETED = "completed"
 STOPPED = "stopped"
 
+ROLE_REVIEWER = "reviewer"
+ROLE_EXECUTOR = "executor"
+ROLE_AUDITOR = "auditor"
+ROLES = (ROLE_REVIEWER, ROLE_EXECUTOR, ROLE_AUDITOR)
+
+STAGE_ROLE = {
+    PROPOSAL: ROLE_REVIEWER,
+    EXECUTOR: ROLE_EXECUTOR,
+    AUDITOR: ROLE_AUDITOR,
+    CLARIFICATION: ROLE_REVIEWER,
+    FINAL: ROLE_REVIEWER,
+}
+
+SESSION_LABEL_NOTE = (
+    "Метка — только справочная пометка владельца для поиска сессии: "
+    "она не подтверждает личность, независимость аудитора или выполнение работы и не заменяет step_id."
+)
+SESSION_LABEL_SCOPE_NOTE = (
+    "Метки сессий — только справочные пометки владельца для поиска чатов Arena; "
+    "оркестратор не создаёт и не переименовывает чаты, а метки не подтверждают "
+    "личность, независимость аудитора или выполнение работы и не заменяют step_id."
+)
+
 EXPECTED_ANSWER = {
     PROPOSAL: "mission_proposal",
     EXECUTOR: "executor_result",
@@ -68,6 +91,11 @@ class Transition:
     stop_kind: str | None = None
     stop_reason: str | None = None
     warning: str | None = None
+
+
+def role_of(stage: str) -> str:
+    """Роль агента для этапа шага."""
+    return STAGE_ROLE[stage]
 
 
 def next_action(stage: str, paused: bool) -> str:

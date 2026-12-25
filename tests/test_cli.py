@@ -219,7 +219,8 @@ class TestTargetProject(CliTestCase):
         self.ok("project-create", "--name", "Другой", "--repo", f"{REPO}-b", "--id", "proj-b")
         self.ok("project-select", "proj-b")  # мог выполнить другой процесс
         for command in (["pause"], ["resume"], ["stop", "--reason", "x"],
-                        ["new-mission", "--goal", "x", "--base-sha", BASE]):
+                        ["new-mission", "--goal", "x", "--base-sha", BASE],
+                        ["label-set", "--role", "reviewer", "--label", "ORC-REV-01"]):
             with self.subTest(command=command[0]):
                 self.refused(*command, text="--project")
         self.assertEqual(self.ok_json("pause", "--project", "proj-a")["mission_id"], "mission-a")
@@ -227,7 +228,7 @@ class TestTargetProject(CliTestCase):
 
     def test_reading_without_project_needs_a_selection(self):
         self.prepare()
-        for command in ("status", "history", "prompt", "project-show"):
+        for command in ("status", "history", "prompt", "project-show", "label-show"):
             self.refused(command, text="Проект не выбран")
         self.refused("status", "--project", "нет такого", text="не найден")
         self.assertEqual(self.ok_json("project-show", "proj-a")["id"], "proj-a")

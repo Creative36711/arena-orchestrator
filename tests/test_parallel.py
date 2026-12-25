@@ -21,7 +21,7 @@ from unittest import mock
 from arena_orchestrator import answers, database, store as store_module
 from arena_orchestrator.errors import ConcurrencyError, DatabaseFileError, StateError, ValidationError
 from arena_orchestrator.store import Store
-from support import (BASE, EXPLAINED_SQL, LEGACY_SQL, PREVIOUS_SQL, REPO, SAME_SCHEMA_SQL, StoreTestCase,
+from support import (BASE, EXPLAINED_SQL, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, SAME_SCHEMA_SQL, StoreTestCase,
                      TempDirTestCase, card, dump, fill, finish, new_issue, run_cli, start_cli)
 
 
@@ -773,6 +773,58 @@ class TestAuditorFixSeparateProcesses(ParallelCase):
             saved = json.loads(conn.execute("SELECT payload_json FROM answers WHERE step_id = ?",
                                             (first["step_id"],)).fetchone()[0])
         self.assertIn(saved["summary"], {first["summary"], second["summary"]})
+
+
+class TestAuditorFixWordingR1(ParallelCase):
+    """R-1: формулировки не приписывают программе знание о том, что аудитор видел."""
+
+    def test_out_of_window_refusal_describes_approximation_and_safe_retry(self):
+        self.start_parallel([pcard("a"), pcard("d")])
+        self.apply_for("a")
+        self.apply_for("a", verdict="rework", remarks=[], critical_security_issues=[new_issue("Утечка")])
+        self.apply_for("a")
+        self.apply_for("a")  # sec-1 закрыта; аудиторский шаг d открывается позже, вне окна
+        self.apply_for("d")
+        forged = {**self.answer_for("d"), "resolved_security_issues": [{"id": "sec-1", "basis": "Подтверждаю"}]}
+        before = dump(self.db)
+        with self.assertRaises(ValidationError) as caught:
+            self.store.apply_result(forged)
+        self.assertEqual(dump(self.db), before)  # отказ ничего не сохраняет
+        message = str(caught.exception)
+        self.assertIn("sec-1", message)
+        self.assertIn("не знает, какая проблема была фактически", message)
+        self.assertIn("приближённо определяет это по времени", message)
+        self.assertIn("не по журналу выдачи или чтения промпта", message)
+        self.assertIn("Получите актуальный prompt этого же шага заново", message)
+        self.assertIn("проверьте ответ по нему", message)
+        self.assertIn("замечания не потеряны", message)
+        self.assertNotIn("выданном промпте", message)
+        self.assertNotIn("показали открытой", message)
+
+    def test_stale_unavailable_refusal_describes_snapshot_and_safe_retry(self):
+        self.start_parallel([pcard("a"), pcard("b")])
+        executor_a = self.answer_for("a")
+        self.store.apply_result(executor_a)
+        self.apply_for("b")
+        stale_b = self.answer_for("b")  # промпт выдан до отклонения a
+        self.apply_for("a", verdict="rework", remarks=["Не работает"])
+        with self.assertRaises(ValidationError) as caught:
+            self.store.apply_result(stale_b)
+        message = str(caught.exception)
+        self.assertIn(executor_a["sha"], message)
+        self.assertIn("а не журнал выдачи промпта", message)
+        self.assertIn("замечания не потеряны", message)
+        self.assertIn("Получите актуальный prompt этого же шага заново", message)
+        self.assertNotIn("В выданном промпте", message)
+
+    def test_readme_describes_window_as_approximation(self):
+        text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("не знает, какая проблема была фактически показана или прочитана аудитором", text)
+        self.assertIn("приближённо определяет", text)
+        self.assertIn("окну времени создания шага и закрытия проблемы", text)
+        self.assertIn("актуальный промпт этого же шага заново", text)
+        self.assertNotIn("«Показанной»", text)
+        self.assertNotIn("была открыта в промпте этого шага", text)
 
 if __name__ == "__main__":
     unittest.main()

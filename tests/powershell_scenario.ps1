@@ -153,12 +153,11 @@ try {
             $feedbackId = $feedback.items[0].id
             $shownFeedback = Invoke-Orchestrator 'feedback-show', '--project', 'proj-ps', '--feedback', $feedbackId | ConvertFrom-Json
             Confirm-That ($shownFeedback.tool -eq 'file-bridge') 'feedback-show сохраняет имя инструмента'
-            $null = Invoke-Orchestrator 'feedback-triage', '--project', 'proj-ps', '--feedback', $feedbackId `
-                --decision resolved --basis 'fictional owner basis'
+            $null = Invoke-Orchestrator 'feedback-triage', '--project', 'proj-ps', '--feedback', $feedbackId, '--decision', 'resolved', '--basis', 'fictional owner basis'
             $exportFile = Join-Path $work 'feedback-public.json'
             $null = Invoke-Orchestrator 'feedback-export', '--project', 'proj-ps', '--out', $exportFile -Code 2
             Confirm-That (-not (Test-Path $exportFile)) 'export без ручного подтверждения ничего не создаёт'
-            $null = Invoke-Orchestrator 'feedback-export', '--project', 'proj-ps', '--out', $exportFile --confirm-reviewed
+            $null = Invoke-Orchestrator 'feedback-export', '--project', 'proj-ps', '--out', $exportFile, '--confirm-reviewed'
             Confirm-That (Test-Path $exportFile) 'явный локальный export создаёт JSON'
             Confirm-That ((Get-Content -Raw $exportFile).Contains('manual_review_required')) 'export напоминает о ручной проверке'
         }

@@ -121,11 +121,23 @@ try {
     $null = Invoke-Orchestrator 'new-mission', '--project', 'proj-ps', '--goal-file', $goalFile, '--base-sha', $base
 
     for ($i = 0; $i -lt $answers.Count; $i++) {
+        if ($i -eq 1) {
+            $labeled = Invoke-Orchestrator 'label-set', '--project', 'proj-ps', '--role', 'executor', '--label', 'PS-EXE-01', '--attempt', '1' | ConvertFrom-Json
+            Confirm-That ($labeled.label -eq 'PS-EXE-01' -and $labeled.role -eq 'executor' -and $labeled.attempt -eq 1) 'метка сессии назначена с привязкой к роли и попытке'
+            $labeledStatus = Invoke-Orchestrator 'status', '--project', 'proj-ps' | ConvertFrom-Json
+            Confirm-That ($labeledStatus.mission.session_label.label -eq 'PS-EXE-01' -and @($labeledStatus.session_labels)[0].label -eq 'PS-EXE-01') 'метка видна в status'
+            $foundLabel = Invoke-Orchestrator 'label-show', '--project', 'proj-ps', '--label', 'ps-exe-01' | ConvertFrom-Json
+            Confirm-That ($foundLabel.session_label.label -eq 'PS-EXE-01') 'label-show находит метку без учёта регистра'
+            $null = Invoke-Orchestrator 'label-set', '--project', 'proj-ps', '--role', 'executor', '--label', 'PS-EXE-01' -Code 2
+        }
         $promptFile = Join-Path $work "промпт-$($i + 1).txt"
         $answerFile = Join-Path $work "ответ-$($i + 1).json"
         $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps', '--out', $promptFile
         $prompt = Get-Content -Raw $promptFile  # без -Encoding: кодировку PowerShell узнаёт сама
         Confirm-That ($prompt.Contains($project) -and $prompt.Contains($goal)) "промпт $($i + 1): кириллица цела"
+        if ($i -eq 1) {
+            Confirm-That ($prompt.Contains('Метка сессии: PS-EXE-01') -and $prompt.Contains('не заменяет step_id')) 'метка видна в промпте и помечена как справочная'
+        }
         $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps', '--out', $promptFile -Code 2
         Confirm-That ($prompt.Equals((Get-Content -Raw $promptFile))) 'готовый файл не перезаписан'
         if ($i -in 4, 6) { Confirm-That ($prompt.Contains($said)) 'аудитор видит пояснение владельца' }
@@ -169,6 +181,7 @@ try {
     Confirm-That ($status.mission.result_sha -eq $sha) 'итоговый SHA верный'
     $issue = @($status.security_issues)[0]
     Confirm-That ($issue.status -eq 'closed' -and $issue.closed_sha -eq $sha) 'проблема закрыта на точном SHA кода'
+    Confirm-That ($null -eq $status.mission.session_label -and @($status.session_labels)[0].label -eq 'PS-EXE-01') 'метка сохранена на закрытом шаге и не перенеслась на следующий'
 
     # Историю проблемы владелец передаёт аудитору файлом: без объяснений исполнителя, но с пометкой о них.
     $issueFile = Join-Path $work 'проблема sec-1.json'

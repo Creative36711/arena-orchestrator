@@ -60,6 +60,13 @@ EVERY_OPERATION = {
     "issue-type both": lambda store: store.set_issue_type("proj-a", "sec-1", "both", "Причина"),
     "issue-type --confirm": lambda store: store.set_issue_type("proj-a", "sec-1", "code", "Причина", confirm=True),
     "issue-explain": lambda store: store.explain_issue("proj-a", "sec-1", "Пояснение"),
+    "label-set": lambda store: store.set_session_label("proj-a", "reviewer", label="ORC-REV-01"),
+    "label-set --clear": lambda store: store.set_session_label("proj-a", "reviewer", clear=True),
+    "label-set --step": lambda store: store.set_session_label("proj-a", "reviewer", label="ORC-REV-01",
+                                                              step_id="step-1"),
+    "label-show": lambda store: store.session_labels("proj-a"),
+    "label-show --step": lambda store: store.session_labels("proj-a", step_id="step-1"),
+    "label-show --label": lambda store: store.session_labels("proj-a", label="ORC-REV-01"),
     "migrate": lambda store: database.migrate(store.path),
 }
 
@@ -742,6 +749,7 @@ class TestAtomicity(StoreTestCase):
             "pause": lambda: self.store.pause("proj-a"),
             "stop": lambda: self.store.stop_mission("proj-a", "Причина"),
             "project-create": lambda: self.store.create_project("Второй", REPO, "proj-b"),
+            "label-set": lambda: self.store.set_session_label("proj-a", "executor", label="ORC-EXE-01"),
         }
         for moment in ("INSERT ON events", "UPDATE ON missions", "INSERT ON steps", "INSERT ON answers"):
             with closing(sqlite3.connect(self.db)) as conn:

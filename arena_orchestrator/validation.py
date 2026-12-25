@@ -23,11 +23,13 @@ MAX_INT_DIGITS = 18
 # остаётся грубой: допустимый непрерывный текст такого вида она тоже отклонит, а
 # другие способы кодирования не увидит.
 MAX_INLINE_BASE64 = 8192
+MAX_LABEL_CHARS = 32
 PLACEHOLDER_PREFIX = "<<ЗАПОЛНИ"
 
 # fullmatch, а не «$»: иначе шаблон пропускает завершающий перевод строки.
 _SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+_SESSION_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,%d}" % (MAX_LABEL_CHARS - 1))
 _BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
 # Управляющие символы, кроме \t, \n и \r, и одиночные суррогаты: первые могут
 # подменить вывод в терминале, вторые нельзя записать в UTF-8.
@@ -223,6 +225,16 @@ def require_id(value: Any, field: str) -> str:
         raise ValidationError(
             f"{field}: допустимы латинские буквы, цифры, «_» и «-», первый символ — буква или цифра, "
             "не длиннее 100 символов"
+        )
+    return value
+
+
+def require_session_label(value: Any, field: str) -> str:
+    """Короткая справочная метка агентской сессии: латинские буквы, цифры, «_» и «-»."""
+    if not isinstance(value, str) or not _SESSION_LABEL_RE.fullmatch(value):
+        raise ValidationError(
+            f"{field}: допустимы латинские буквы, цифры, «_» и «-», первый символ — буква или цифра, "
+            f"от 1 до {MAX_LABEL_CHARS} символов (например, ORC-EXE-02)"
         )
     return value
 

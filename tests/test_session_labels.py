@@ -404,6 +404,30 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
 
+    def test_existing_databases_support_joint_labels_and_feedback(self):
+        for name, sql, project, role, migrate in (
+                ("v030", SAME_SCHEMA_SQL, "named-code", "auditor", False),
+                ("v021", PREVIOUS_SQL, "open", "auditor", True)):
+            with self.subTest(database=name):
+                db = self.load_sql(sql, f"joint-{name}")
+                if migrate:
+                    self.assertTrue(database.migrate(db)["migrated"])
+                store = Store(db)
+                answer = fill(store.next_prompt(project))
+                answer["tool_feedback"] = [{
+                    "tool": "old-bridge", "version": "1", "expected": "ожидалось",
+                    "actual": "фактически", "basis": "вымышленное основание", "severity": "wish",
+                }]
+                label = f"JOINT-{name.upper()}"
+                store.set_session_label(project, role, label=label)
+                self.assertTrue(store.apply_result(answer)["applied"])
+                records = store.list_feedback(project)["items"]
+                self.assertEqual(len(records), 1)
+                self.assertEqual(records[0]["tool"], "old-bridge")
+                self.assertTrue(store.apply_result(answer)["duplicate"])
+                self.assertEqual(len(store.list_feedback(project)["items"]), 1)
+                self.assertEqual(store.session_labels(project, label=label)["session_label"]["label"], label)
+
     def test_existing_0_3_0_and_0_3_1_databases_keep_all_data_and_support_labels_without_migration(self):
         for name, sql, project, role, label in (
                 ("v030", SAME_SCHEMA_SQL, "named-code", "auditor", "NC-AUD-01"),

@@ -171,9 +171,99 @@ class TestFeedbackReview(FeedbackTestCase):
         self.assertEqual(resolved["status"], "resolved")
         self.assertEqual(self.store.apply_result(final)["status"], "completed")
 
+    def test_same_observation_on_a_new_step_is_a_new_case(self):
+        self.start()
+        first = self.with_feedback(self.answer(), observation(actual="одинаковое вымышленное наблюдение"))
+        self.store.apply_result(first)
+        self.store.apply_result(self.answer())  # auditor pass
+        second = self.with_feedback(self.answer(), observation(actual="одинаковое вымышленное наблюдение"))
+        self.store.apply_result(second)  # final accept; wish не блокирует
+
+        records = self.list()
+        self.assertEqual(len(records), 2)
+        self.assertNotEqual(records[0]["id"], records[1]["id"])
+        self.assertNotEqual(records[0]["step_id"], records[1]["step_id"])
+        self.assertTrue(self.store.apply_result(first)["duplicate"])
+        self.assertTrue(self.store.apply_result(second)["duplicate"])
+        self.assertEqual(len(self.list()), 2)
+
+    def test_unclear_text_feedback_requires_owner_scope_and_text_audit(self):
+        self.store.create_project("Проект", f"{REPO}-mixed", "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        proposal = self.with_feedback(self.answer(), observation("critical"))  # concerns по умолчанию unclear
+        proposal["cards"] = [card("code", code_change=True), card("text", code_change=False)]
+        identifier = self.store.apply_result(proposal)["tool_feedback"][0]
+        self.store.apply_result(self.answer())  # результат карточки с кодом
+        code_audit = self.answer()
+        self.assertEqual(code_audit["resolved_security_issues"][0]["id"], "sec-1")
+        self.store.apply_result(code_audit)
+
+        # Кодовый audit закрыл sec-1, но не классифицировал неясную область
+        # и не снял ручную блокировку feedback.
+        record = self.store.feedback_record("proj-a", identifier)
+        self.assertEqual((record["security_issue_status"], record["status"]), ("closed", "awaiting_owner"))
+        self.assertFalse(record["scope_classified"])
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "issue-type", StateError)
+        exported = self.store.export_feedback("proj-a", confirm_reviewed=True)
+        self.assertEqual(exported["items"][0]["status"], "awaiting_owner")
+
+        # Владелец сам решает, что проблема только в тексте. Прежнее закрытие
+        # кодом больше не засчитывается, поэтому нужен audit текстовой карточки.
+        self.store.set_issue_type("proj-a", "sec-1", "text", "Владелец проверил описание и текст")
+        self.assertEqual(self.issues()["sec-1"], "open")
+        self.store.apply_result(self.answer())  # текстовый executor
+        text_audit = self.answer()
+        self.assertEqual(text_audit["resolved_security_issues"][0]["id"], "sec-1")
+        self.store.apply_result(text_audit)
+        self.assertEqual(self.stage(), "awaiting_final_acceptance")
+        final = self.answer()
+        self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        resolved = self.store.triage_feedback("proj-a", identifier, "resolved", "аудит текста проверен",
+                                               "влияние на обе карточки проверено")
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(self.store.apply_result(final)["status"], "completed")
+
+    def test_both_feedback_waits_for_both_audits(self):
+        self.store.create_project("Проект", f"{REPO}-both", "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        proposal = self.with_feedback(self.answer(), observation("critical"))
+        proposal["cards"] = [card("code", code_change=True), card("text", code_change=False)]
+        identifier = self.store.apply_result(proposal)["tool_feedback"][0]
+        self.store.set_issue_type("proj-a", "sec-1", "both", "Владелец подтвердил обе области")
+        self.store.apply_result(self.answer())  # code executor
+        self.store.apply_result(self.answer())  # code audit closes sec-1
+        record = self.store.feedback_record("proj-a", identifier)
+        self.assertEqual(record["related_security_issues"], ["sec-1", "sec-2"])
+        self.assertFalse(record["related_issues_closed"])
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "все связанные", StateError)
+        self.store.apply_result(self.answer())  # text executor
+        self.store.apply_result(self.answer())  # text audit closes sec-2
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
+        self.assertEqual(self.store.triage_feedback(
+            "proj-a", identifier, "resolved", "обе области проверены", "обе миссии проверены")["status"], "resolved")
+        self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
+
+    def test_unclear_code_audit_cannot_bypass_final_accept_gate(self):
+        self.store.create_project("Проект", f"{REPO}-unclear", "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        proposal = self.with_feedback(self.answer(), observation("critical"))
+        identifier = self.store.apply_result(proposal)["tool_feedback"][0]
+        self.store.apply_result(self.answer())  # executor
+        self.store.apply_result(self.answer())  # code audit закрывает sec-1
+        self.assertEqual(self.stage(), "awaiting_final_acceptance")
+        final = self.answer()
+        self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        self.assert_refused(
+            lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа", "влияние"),
+            "issue-type", StateError)
+
     def test_critical_on_executor_result_is_linked_and_reconstructed(self):
         self.start()
-        answer = self.with_feedback(self.answer(), observation("critical"))
+        answer = self.with_feedback(self.answer(), observation("critical", concerns="code"))
         applied = self.store.apply_result(answer)
         identifier = applied["tool_feedback"][0]
         self.assertEqual(self.store.feedback_record("proj-a", identifier)["security_issue"], "sec-1")
@@ -190,7 +280,7 @@ class TestFeedbackReview(FeedbackTestCase):
         self.apply()
         self.apply(verdict="clarification", remarks=["Уточнить вымышленный результат"],
                    clarification_question="Вымышленный вопрос")
-        answer = self.with_feedback(self.answer(), observation("critical"))
+        answer = self.with_feedback(self.answer(), observation("critical", concerns="code"))
         applied = self.store.apply_result(answer)
         identifier = applied["tool_feedback"][0]
         self.assertEqual(self.store.feedback_record("proj-a", identifier)["security_issue"], "sec-1")
@@ -268,6 +358,28 @@ class TestFeedbackExport(FeedbackTestCase):
 
 
 class TestFeedbackAtomicityAndRaces(FeedbackTestCase):
+    def test_label_and_feedback_are_atomic_and_repeatable(self):
+        self.start()
+        step_id = self.store.status("proj-a")["mission"]["step_id"]
+        self.store.set_session_label("proj-a", "executor", label="ORC-EXE-02")
+        answer = self.with_feedback(self.answer(), observation("critical", concerns="code"))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("CREATE TRIGGER joint_failure BEFORE INSERT ON security_issues "
+                         "BEGIN SELECT RAISE(ABORT, 'вымышленный сбой joint'); END")
+        with self.assertRaises(DatabaseFileError):
+            self.store.apply_result(answer)
+        self.assertEqual(self.list(), [])
+        self.assertEqual(self.store.status("proj-a")["mission"]["step_id"], step_id)
+        self.assertEqual(self.store.status("proj-a")["mission"]["session_label"]["label"], "ORC-EXE-02")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DROP TRIGGER joint_failure")
+
+        self.store.apply_result(answer)
+        self.assertEqual(len(self.list()), 1)
+        self.assertTrue(self.store.apply_result(answer)["duplicate"])
+        self.assertEqual(len(self.list()), 1)
+        self.assertEqual(self.store.step_history("proj-a", step_id)["session_label"]["label"], "ORC-EXE-02")
+
     def test_failure_rolls_back_answer_feedback_and_security_issue(self):
         self.start()
         answer = self.with_feedback(self.answer(), observation("critical"))
@@ -322,6 +434,31 @@ class TestFeedbackAtomicityAndRaces(FeedbackTestCase):
 
 
 class TestFeedbackCli(TempDirTestCase):
+    def test_label_and_feedback_cli_workflow_and_repeat(self):
+        from support import run_cli
+
+        self.assertEqual(run_cli(self.db, "init").returncode, 0)
+        self.assertEqual(run_cli(self.db, "project-create", "--id", "p", "--name", "P", "--repo", REPO).returncode, 0)
+        self.assertEqual(run_cli(self.db, "new-mission", "--project", "p", "--goal", "Цель", "--base-sha", BASE).returncode, 0)
+        labelled = run_cli(self.db, "label-set", "--project", "p", "--role", "reviewer", "--label", "ORC-REV-01")
+        self.assertEqual(labelled.returncode, 0, labelled.stderr)
+        prompt = run_cli(self.db, "prompt", "--project", "p")
+        self.assertIn("Метка сессии: ORC-REV-01", prompt.stdout)
+        answer = fill(prompt.stdout, cards=[card()])
+        answer["tool_feedback"] = [observation()]
+        answer_file = self.dir / "joint-answer.json"
+        answer_file.write_text(json.dumps(answer), encoding="utf-8")
+        self.assertEqual(run_cli(self.db, "apply", "--file", answer_file).returncode, 0)
+        repeated = run_cli(self.db, "apply", "--file", answer_file)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertTrue(json.loads(repeated.stdout)["duplicate"])
+        listed = run_cli(self.db, "feedback-list", "--project", "p")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(len(json.loads(listed.stdout)["items"]), 1)
+        labels = run_cli(self.db, "label-show", "--project", "p")
+        self.assertEqual(labels.returncode, 0, labels.stderr)
+        self.assertEqual(json.loads(labels.stdout)["session_labels"][0]["label"], "ORC-REV-01")
+
     def test_export_requires_confirmation_and_never_overwrites(self):
         from support import run_cli
 

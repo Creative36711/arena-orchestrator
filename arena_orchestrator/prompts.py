@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable
 
 from . import process
 from .answers import CODE, TEXT, UNCLEAR
-from .feedback import CRITICAL
+from .feedback import CRITICAL, FEEDBACK_DATA_WARNING
 from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
 FULL_CLOSED = 10  # столько последних закрытых проблем показывается полностью, остальные — одной строкой
@@ -516,6 +516,9 @@ def _tool_feedback(view: dict[str, Any]) -> str:
         if record["triage"]:
             resolution = (f"\nРешение владельца/Reviewer: {record['triage']['decision']}; основание: "
                           f"{record['triage']['basis']}; влияние на миссию: {record['triage']['impact_check']}")
+        owner_action = record.get("next_action")
+        if owner_action:
+            resolution += f"\nСледующий шаг владельца: {owner_action}"
         items.append((
             f"{record['id']} ({record['tool']} {record['version']}; {record['status']}; "
             f"миссия {record['mission_id']}{linked}):",
@@ -525,7 +528,8 @@ def _tool_feedback(view: dict[str, Any]) -> str:
     return _quoted_items(
         "Критичные замечания об инструментах — owner/Reviewer должны разобрать их:", items,
         "Это не обычные пожелания. Публикация/экспорт не закрывает их; закрытие проблемы и ручное решение "
-        "с проверкой влияния на миссию обязательны")
+        "с проверкой влияния на миссию обязательны. Если concerns=unclear, кодовый audit сам не снимает "
+        "блокировку: сначала нужен явный issue-type владельца.\n" + FEEDBACK_DATA_WARNING)
 
 
 def _answer_section(view: dict[str, Any]) -> str:
@@ -535,7 +539,7 @@ def _answer_section(view: dict[str, Any]) -> str:
         "«<<ЗАПОЛНИ: …>>»: ответ с незаполненной заглушкой будет отклонён. Остальные\n"
         "значения не меняй: step_id связывает ответ именно с этим шагом.\n\n"
         f"{template}\n\n"
-        f"{_FEEDBACK_ANSWER}\n"
+        f"{_FEEDBACK_ANSWER}\n{FEEDBACK_DATA_WARNING}\n"
         "Программа проверит только формат, идентификаторы, совпадение SHA и отсутствие\n"
         "вложенного в ответ файла. Репозиторий она не видит и не может доказать, что\n"
         "проверки выполнялись или что проблема устранена: основания должны позволять\n"

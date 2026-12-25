@@ -18,7 +18,8 @@ from . import process
 from .answers import BOTH, CODE, TEXT, UNCLEAR, audit_checks, fingerprint, read_envelope
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
-from .feedback import CRITICAL, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id, read_tool_feedback
+from .feedback import (CRITICAL, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
+                       feedback_owner_action, read_tool_feedback)
 from .process import Transition
 from .prompts import build_prompt
 from .validation import require_choice, require_id, require_line, require_session_label, require_sha, require_text
@@ -174,7 +175,13 @@ class Store:
                 result["next_action"] += (
                     " Критичные замечания об инструментах этого проекта требуют разбора: "
                     + ", ".join(record["id"] for record in pending)
-                    + ". Используйте feedback-list и feedback-triage; экспорт не закрывает их")
+                    + ". Используйте feedback-list и feedback-show")
+                if any(record["concerns"] == UNCLEAR and not record["scope_classified"] for record in pending):
+                    result["next_action"] += (
+                        " Для unclear сначала явно выполните issue-type с code, text или both; затем нужный аудит "
+                        "и feedback-triage. Export и публикация блокировку не снимают")
+                else:
+                    result["next_action"] += ". feedback-triage и export не заменяют аудит"
             if feedback:
                 result["tool_feedback"] = {
                     "total": len(feedback),
@@ -471,11 +478,16 @@ class Store:
                     raise ValidationError("impact-check: для критичного feedback обязательна проверка влияния "
                                           "на затронутую миссию")
                 if decision == "resolved":
-                    issue = record.get("security_issue_record")
-                    if issue is None or issue["status"] != "closed":
+                    if record["concerns"] == UNCLEAR and not record["scope_classified"]:
                         raise StateError(
-                            f"{identifier}: decision=resolved недоступно, пока связанная критичная проблема "
-                            "не закрыта обычным аудитом. Можно записать decision=reviewed, но миссию это не разблокирует"
+                            f"{identifier}: decision=resolved недоступно, пока область неясна. "
+                            + record["next_action"]
+                        )
+                    if not record["related_issues_closed"]:
+                        raise StateError(
+                            f"{identifier}: decision=resolved недоступно, пока все связанные критичные проблемы "
+                            "не закрыты обычным аудитом с подходящей проверкой. Можно записать decision=reviewed, "
+                            "но миссию это не разблокирует"
                         )
             details = {"feedback_id": identifier, "decision": decision, "basis": basis}
             if record["security_issue"]:
@@ -484,17 +496,9 @@ class Store:
                 details["impact_check"] = impact_check
             _add_event(conn, project_id, record["mission_id"], "tool_feedback_triaged", details=details)
             updated = _find_feedback(conn, project_id, identifier)
-        if record["severity"] == CRITICAL:
-            if decision == "resolved":
-                next_action = "Решение записано; связанная критичная проблема закрыта, feedback resolved."
-            elif updated["security_issue_status"] == "closed":
-                next_action = ("Проверка записана, но для завершения нужен decision=resolved с basis и impact-check; "
-                               "итоговая приёмка затронутой миссии пока заблокирована")
-            else:
-                next_action = ("Проверка записана, но критичная проблема ещё требует обычного закрытия аудита; "
-                               "итоговая приёмка затронутой миссии останется заблокированной")
-        else:
-            next_action = "Решение о необязательном пожелании записано; обычные задачи от него не блокируются"
+        next_action = feedback_owner_action(updated)
+        if decision == "resolved":
+            next_action = "Решение записано. " + next_action
         return {**updated, "next_action": next_action}
 
     def export_feedback(self, project_id: str, *, tool: str | None = None, version: str | None = None,
@@ -695,9 +699,16 @@ def _check_feedback_transition(conn: sqlite3.Connection, view: dict[str, Any], t
     ]
     if pending:
         names = ", ".join(record["id"] for record in pending)
+        unclear = next((record for record in pending
+                        if record["concerns"] == UNCLEAR and not record["scope_classified"]), None)
+        if unclear is not None:
+            raise ValidationError(
+                f"accept невозможен: критичное замечание {unclear['id']} имеет неопределённую область. "
+                + unclear["next_action"]
+            )
         raise ValidationError(
             f"accept невозможен: критичные замечания об инструментах {names} этого проекта ещё не разобраны. "
-            "Сначала закройте связанные критичные проблемы обычным аудитом, затем выполните feedback-triage "
+            "Сначала закройте все связанные критичные проблемы обычным аудитом, затем выполните feedback-triage "
             "с decision=resolved, основанием и impact-check. Экспорт и публикация этого не заменяют"
         )
 
@@ -838,7 +849,9 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
 
     Отдельной таблицы не нужно: payload answer и детали перехода записаны в
     одной транзакции, а id стабильно выводятся из step_id и номера пункта.
-    поэтому старые базы без tool_feedback читаются как пустой список.
+    Поэтому старые базы без tool_feedback читаются как пустой список. Повтор
+    того же ответа не создаёт запись; то же наблюдение на другом step_id — новый
+    случай, а не глобальный дубликат.
     """
     answers = conn.execute(
         "SELECT steps.id AS step_id, steps.mission_id, steps.number AS step_number, answers.payload_json"
@@ -872,25 +885,46 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
             if item["severity"] == CRITICAL and issues is None:
                 issues = {issue["id"]: issue for issue in _load_issues(conn, project_id)}
             issue = issues.get(security_issue_id) if issues is not None and security_issue_id else None
+            related = ([issue] if issue else []) + [
+                issues[other] for other in (issue["same_as"] if issue else [])
+                if other in issues
+            ]
+            related_closed = bool(related) and all(candidate["status"] == "closed" for candidate in related)
+            scope_event_ids = [candidate.get("scope_decision_event_id") for candidate in related]
+            scope_classified = item.get("concerns") != UNCLEAR or (
+                bool(related)
+                and all(candidate["concerns"] != UNCLEAR
+                        and isinstance(candidate.get("concerns_set_by"), str)
+                        and candidate["concerns_set_by"].startswith("владелец")
+                        for candidate in related)
+            )
+            scope_event_id = max((event_id for event_id in scope_event_ids if event_id is not None), default=0)
             history = triages.get(identifier, [])
             latest = history[-1] if history else None
             if item["severity"] == WISH:
                 status = latest["decision"] if latest else "open"
-            elif issue is None or issue["status"] != "closed":
+            elif issue is None or not related_closed:
                 status = "reviewed" if latest and latest["decision"] == "reviewed" else "open"
-            elif latest and latest["decision"] == "resolved":
+            elif (latest and latest["decision"] == "resolved" and scope_classified
+                  and (item.get("concerns") != UNCLEAR or latest["event_id"] > scope_event_id)):
                 status = "resolved"
             else:
-                # Сама проблема закрыта, но владельцу/Reviewer ещё нужно
-                # записать решение и проверку влияния на миссию.
+                # Закрытие проблемы само по себе не снимает ручную блокировку.
+                # Для unclear сначала нужна явная классификация владельцем, а
+                # после изменения области — новое решение владельца.
                 status = "awaiting_owner"
-            records.append({
+            record = {
                 **item, "id": identifier, "project_id": project_id, "mission_id": answer["mission_id"],
                 "step_id": answer["step_id"], "answer_step_id": answer["step_id"], "index": index + 1,
                 "security_issue": security_issue_id, "security_issue_record": issue,
                 "security_issue_status": issue["status"] if issue else None,
+                "related_security_issues": [candidate["id"] for candidate in related],
+                "related_issues_closed": related_closed, "scope_classified": scope_classified,
+                "scope_decision_event_id": scope_event_id or None,
                 "status": status, "triage": latest, "triage_history": history,
-            })
+            }
+            record["next_action"] = feedback_owner_action(record)
+            records.append(record)
     return records
 
 
@@ -1153,6 +1187,7 @@ def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, An
                 opened["accepted_texts"])
         decided = decisions.get(issue["id"], [])
         issue["concerns_reason"] = decided[-1]["reason"] if decided else None
+        issue["scope_decision_event_id"] = decided[-1]["event_id"] if decided else None
         issue["concerns_set_by"] = (
             None if issue["concerns"] == UNCLEAR else "владелец; это его решение, а не проверка" if decided else
             "агент; программа этого не проверяла, сверьте с описанием")

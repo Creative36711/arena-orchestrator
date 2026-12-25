@@ -14,6 +14,7 @@ import json
 from typing import Any
 
 from .errors import ValidationError
+from .feedback import CODE, CONCERNS, TEXT, UNCLEAR
 from .validation import (
     check_payload,
     placeholder,
@@ -40,7 +41,8 @@ _IF_OLD_PROMPT = ("Если ответ дан на промпт прежней �
 
 # Чего касается критичная проблема. Это называет тот, кто её нашёл: сообщить о дефекте кода может и
 # проверка текста, и итоговая приёмка, поэтому по источнику ответа тип не определить.
-CODE, TEXT, UNCLEAR = CONCERNS = ("code", "text", "unclear")
+# Области и разбор tool_feedback живут в feedback.py, чтобы старые и новые ответы
+# использовали один и тот же набор значений.
 BOTH = "both"  # только решение владельца: запись появляется для каждой области. Агент пишет такую проблему дважды.
 
 
@@ -72,6 +74,7 @@ def proposal_template(envelope: dict[str, Any]) -> dict[str, Any]:
             "criteria": [placeholder("проверяемый критерий")],
             "code_change": placeholder("true или false"),
         }],
+        "tool_feedback": [],
     }
 
 
@@ -80,6 +83,7 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
         "type": "executor_result",
         **envelope,
         "summary": placeholder("что фактически сделано"),
+        "tool_feedback": [],
     }
     if card["code_change"]:
         return {
@@ -123,6 +127,7 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
         "resolved_security_issues": [
             {"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in issue_ids
         ],
+        "tool_feedback": [],
     }
 
 
@@ -138,6 +143,7 @@ def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
         "type": "clarification_answer",
         **envelope,
         "answer": placeholder("ответ на вопрос аудитора"),
+        "tool_feedback": [],
     }
 
 
@@ -156,6 +162,7 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         ],
         "remarks": [placeholder("замечание; если замечаний нет — пустой список []")],
         "critical_security_issues": _new_issues_template(concerns),
+        "tool_feedback": [],
     }
 
 
@@ -180,7 +187,7 @@ def read_envelope(payload: Any) -> dict[str, str]:
 
 
 def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
-    require_keys(payload, _ENVELOPE | {"goal", "cards"}, set(), "mission_proposal")
+    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback"}, "mission_proposal")
     goal = require_text(payload["goal"], "goal")
     raw_cards = require_objects(payload["cards"], "cards",
                                 {"id", "title", "description", "criteria", "code_change"})
@@ -202,7 +209,7 @@ def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
 
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
-                 {"sha", "branch", "pushed", "result_text"}, "executor_result")
+                 {"sha", "branch", "pushed", "result_text", "tool_feedback"}, "executor_result")
     _check_card(payload, card, attempt)
     require_text(payload["summary"], "summary")
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
@@ -229,7 +236,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
                         concerns: tuple[str, ...], rejected_shas: list[str]) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                             "critical_security_issues", "resolved_security_issues"},
-                 {"sha", "clarification_question", "unavailable_commits"}, "auditor_result")
+                 {"sha", "clarification_question", "unavailable_commits", "tool_feedback"}, "auditor_result")
     _check_card(payload, card, attempt)
     if card["code_change"]:
         sha = require_sha(payload.get("sha"), "sha")
@@ -277,7 +284,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
 
 
 def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> None:
-    require_keys(payload, _CARD_ENVELOPE | {"answer"}, set(), "clarification_answer")
+    require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback"}, "clarification_answer")
     _check_card(payload, card, attempt)
     require_text(payload["answer"], "answer")
 
@@ -285,7 +292,7 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
                           concerns: tuple[str, ...]) -> dict[str, Any]:
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"},
-                 set(), "final_acceptance")
+                 {"tool_feedback"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",

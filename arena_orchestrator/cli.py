@@ -17,6 +17,7 @@ from typing import Any, BinaryIO, TextIO
 from .answers import BOTH, CODE, TEXT
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
+from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
 from .files import publish
 from .store import Store
 from .validation import MAX_INPUT_BYTES, decode_text, parse_json
@@ -111,6 +112,30 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("issue-explain", help="пояснить критичную проблему агентам; тип это не подтверждает")
     _require_issue(command)
     command.add_argument("--reason", required=True, help=f"пояснение, например «токен отозван»; {_WHO_READS}")
+
+    command = commands.add_parser("feedback-list", help="посмотреть, отфильтровать и сгруппировать feedback об инструментах")
+    _require_project(command)
+    _feedback_filters(command)
+    command.add_argument("--group-by", choices=("tool", "version", "severity", "status", "mission"),
+                         help="сгруппировать записи без изменения базы")
+
+    command = commands.add_parser("feedback-show", help="показать один отзыв и историю его разбора")
+    _require_project(command)
+    _feedback_id(command)
+
+    command = commands.add_parser("feedback-triage", help="вручную разобрать feedback владельцем или Reviewer")
+    _require_project(command)
+    _feedback_id(command)
+    command.add_argument("--decision", required=True, choices=TRIAGE_DECISIONS)
+    command.add_argument("--basis", required=True, help="основание решения; не копируйте секреты")
+    command.add_argument("--impact-check", help="проверка влияния на затронутую миссию; обязательна для critical")
+
+    command = commands.add_parser("feedback-export", help="локальный JSON для публичного issue; ничего не публикует")
+    _require_project(command)
+    _feedback_filters(command)
+    command.add_argument("--out", metavar="ФАЙЛ", help="сохранить локальный файл в новый файл UTF-8")
+    command.add_argument("--confirm-reviewed", "--manual-review", dest="confirm_reviewed", action="store_true",
+                         help="подтвердить ручную проверку всего содержимого перед возможной публикацией")
     return parser
 
 
@@ -125,6 +150,18 @@ def _require_project(command: argparse.ArgumentParser) -> None:
 
 def _allow_project(command: argparse.ArgumentParser) -> None:
     command.add_argument("--project", help="id проекта; без него — выбранный командой project-select")
+
+
+def _feedback_id(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--feedback", "--feedback-id", "--id", dest="feedback", required=True, metavar="ID",
+                         help="id отзыва из feedback-list, например fb-step-2-abcd-1")
+
+
+def _feedback_filters(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--tool", help="точное имя инструмента")
+    command.add_argument("--version", help="точная версия инструмента")
+    command.add_argument("--severity", choices=SEVERITIES, help="wish — пожелание; critical — критичное замечание")
+    command.add_argument("--status", choices=FEEDBACK_STATUSES, help="состояние ручного разбора")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,6 +226,21 @@ def _run(args: argparse.Namespace) -> Any:
         return store.set_issue_type(args.project, args.issue, args.concerns, args.reason, confirm=args.confirm)
     if args.command == "issue-explain":
         return store.explain_issue(args.project, args.issue, args.reason)
+    if args.command == "feedback-list":
+        return store.list_feedback(args.project, tool=args.tool, version=args.version, severity=args.severity,
+                                   status=args.status, group_by=args.group_by)
+    if args.command == "feedback-show":
+        return store.feedback_record(args.project, args.feedback)
+    if args.command == "feedback-triage":
+        return store.triage_feedback(args.project, args.feedback, args.decision, args.basis, args.impact_check)
+    if args.command == "feedback-export":
+        result = store.export_feedback(args.project, tool=args.tool, version=args.version, severity=args.severity,
+                                       status=args.status, confirm_reviewed=args.confirm_reviewed)
+        if args.out is None:
+            return result
+        saved = _save(_as_text(result), args.out, prefix="feedback")
+        warning = result["warning"] + (f" {saved['warning']}" if saved.get("warning") else "")
+        return {**result, **saved, "warning": warning}
 
     project_id = store.get_selected_project_id() if args.project is None else args.project
     if project_id is None:
@@ -232,7 +284,7 @@ def _read_file(name: str) -> str:
     return decode_text(raw, name)
 
 
-def _save(text: str, name: str) -> dict[str, str]:
+def _save(text: str, name: str, *, prefix: str = "prompt") -> dict[str, str]:
     """Создать новый файл целиком: прерванная запись не оставит под этим именем обрывок.
 
     Данные пишутся в черновик рядом. О черновике, который остался, владелец узнаёт при любом исходе —
@@ -241,7 +293,7 @@ def _save(text: str, name: str) -> dict[str, str]:
     # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
     encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
     data = f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding)
-    draft = os.path.join(os.path.dirname(name), f"prompt-{uuid.uuid4().hex}.partial")
+    draft = os.path.join(os.path.dirname(name), f"{prefix}-{uuid.uuid4().hex}.partial")
     try:
         file = open(draft, "xb")
     except OSError as exc:

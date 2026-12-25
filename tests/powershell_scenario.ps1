@@ -33,6 +33,15 @@ $answers = @(
                 criteria = @('greet() возвращает «Привет, ёж»'); code_change = $true
             }
         )
+        tool_feedback = @(
+            @{
+                tool = 'file-bridge'; version = '1.2.3'
+                expected = 'Вымышленный ожидаемый результат'
+                actual = 'Другой вымышленный фактический результат'
+                basis = 'Только вымышленный локальный пример, без секретов'
+                severity = 'wish'
+            }
+        )
     },
     @{ summary = $summary; result_text = "Отчёт:`n$leak" },
     @{
@@ -137,6 +146,22 @@ try {
         $result = Invoke-Orchestrator 'apply', '--file', $answerFile | ConvertFrom-Json
         Confirm-That ($result.duplicate -and -not $result.applied) 'тот же ответ ещё раз — распознанный повтор'
         Confirm-That ($state.Equals((Get-State))) 'повтор не изменил состояние'
+
+        if ($i -eq 0) {
+            $feedback = Invoke-Orchestrator 'feedback-list', '--project', 'proj-ps', '--tool', 'file-bridge' | ConvertFrom-Json
+            Confirm-That (@($feedback.items).Count -eq 1) 'feedback-list находит вымышленное наблюдение'
+            $feedbackId = $feedback.items[0].id
+            $shownFeedback = Invoke-Orchestrator 'feedback-show', '--project', 'proj-ps', '--feedback', $feedbackId | ConvertFrom-Json
+            Confirm-That ($shownFeedback.tool -eq 'file-bridge') 'feedback-show сохраняет имя инструмента'
+            $null = Invoke-Orchestrator 'feedback-triage', '--project', 'proj-ps', '--feedback', $feedbackId `
+                --decision resolved --basis 'fictional owner basis'
+            $exportFile = Join-Path $work 'feedback-public.json'
+            $null = Invoke-Orchestrator 'feedback-export', '--project', 'proj-ps', '--out', $exportFile -Code 2
+            Confirm-That (-not (Test-Path $exportFile)) 'export без ручного подтверждения ничего не создаёт'
+            $null = Invoke-Orchestrator 'feedback-export', '--project', 'proj-ps', '--out', $exportFile --confirm-reviewed
+            Confirm-That (Test-Path $exportFile) 'явный локальный export создаёт JSON'
+            Confirm-That ((Get-Content -Raw $exportFile).Contains('manual_review_required')) 'export напоминает о ручной проверке'
+        }
 
         if ($i -eq 2) {
             $issue = @((Invoke-Orchestrator 'status', '--project', 'proj-ps' | ConvertFrom-Json).security_issues)[0]

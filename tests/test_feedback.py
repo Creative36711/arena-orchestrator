@@ -1,0 +1,360 @@
+"""Локальный feedback об инструментах: формат, разбор, безопасность и сбои.
+
+Все имена и тексты вымышленные. Тесты не читают чужие файлы, не содержат
+реальных секретов и не используют сеть, Supabase или Drive.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import unittest
+from contextlib import closing
+
+from arena_orchestrator import database
+from arena_orchestrator.errors import DatabaseFileError, StateError, ValidationError
+from arena_orchestrator.store import Store
+from support import (BASE, PREVIOUS_SQL, REPO, SAME_SCHEMA_SQL, StoreTestCase, TempDirTestCase, card, dump, fill,
+                     finish, start_cli)
+
+
+def observation(severity="wish", **changes):
+    value = {
+        "tool": "file-bridge",
+        "version": "1.2.3",
+        "expected": "передаёт вымышленный файл",
+        "actual": "отчёт показывает другую версию",
+        "basis": "вымышленный локальный пример, без секретов",
+        "severity": severity,
+    }
+    value.update(changes)
+    return value
+
+
+class FeedbackTestCase(StoreTestCase):
+    def with_feedback(self, answer, *items):
+        answer["tool_feedback"] = list(items)
+        return answer
+
+    def critical_on_proposal(self, project="proj-a", mission="mission-a"):
+        self.store.create_project("Проект", f"{REPO}-{project}", project)
+        self.store.new_mission(project, "Цель", BASE, mission)
+        answer = self.answer(project)
+        self.store.apply_result(self.with_feedback(answer, observation("critical", concerns="code")))
+        return self.list(project)[0]["id"]
+
+    def list(self, project="proj-a", **options):
+        return self.store.list_feedback(project, **options)["items"]
+
+
+class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
+    def test_old_answer_without_feedback_is_still_accepted(self):
+        self.start()
+        answer = self.answer()
+        del answer["tool_feedback"]
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+        self.assertEqual(self.list(), [])
+        self.assertNotIn("tool_feedback", self.store.status("proj-a"))
+
+    def test_null_feedback_is_also_empty(self):
+        self.start()
+        answer = self.answer()
+        answer["tool_feedback"] = None
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+        self.assertEqual(self.list(), [])
+
+    def test_bad_observations_are_refused_without_writing(self):
+        self.start()
+        answer = self.answer()
+        bad = [
+            [observation() | {"severity": "urgent"}],
+            [observation() | {"concerns": "code"}],
+            [observation() | {"concerns": None}],
+            [observation("critical") | {"concerns": "unknown"}],
+            [{"tool": "file-bridge"}],
+            [observation(), observation()],
+        ]
+        for items in bad:
+            with self.subTest(items=items):
+                self.assert_answer_refused(self.with_feedback(self.answer(), *items), "tool_feedback",
+                                           ValidationError)
+        self.assertEqual(self.list(), [])
+
+    def test_existing_schema_needs_no_migration_and_stays_unchanged(self):
+        # Схема остаётся v3: feedback хранится в answers/events.
+        legacy = self.dir / "legacy.db"
+        with closing(sqlite3.connect(legacy)) as conn:
+            conn.executescript(SAME_SCHEMA_SQL)
+        before = dump(legacy)
+        self.assertEqual(database.inspect(legacy), database.CURRENT)
+        self.assertEqual(database.migrate(legacy), {"migrated": False, "database": str(legacy)})
+        self.assertEqual(Store(legacy).list_feedback("named-text")["items"], [])
+        self.assertEqual(dump(legacy), before)
+
+    def test_previous_database_migrates_without_inventing_feedback(self):
+        legacy = self.dir / "previous.db"
+        with closing(sqlite3.connect(legacy)) as conn:
+            conn.executescript(PREVIOUS_SQL)
+        report = database.migrate(legacy)
+        self.assertTrue(report["migrated"])
+        self.assertEqual(Store(legacy).list_feedback("formal")["items"], [])
+        self.assertEqual(Store(legacy).list_feedback("mixed")["items"], [])
+
+    def test_critical_concern_must_match_what_this_step_can_see(self):
+        self.start()
+        answer = self.with_feedback(self.answer(), observation("critical", concerns="text"))
+        self.assert_answer_refused(answer, "tool_feedback[0].concerns", ValidationError)
+        self.assertEqual(self.list(), [])
+
+
+class TestFeedbackReview(FeedbackTestCase):
+    def test_group_filter_show_and_repeat_do_not_duplicate(self):
+        self.start()
+        first = self.with_feedback(self.answer(), observation(), observation(tool="other-tool", version="2"))
+        self.store.apply_result(first)
+        self.assertEqual(len(self.list()), 2)
+        repeated = self.store.apply_result(first)
+        self.assertTrue(repeated["duplicate"])
+        self.assertEqual(len(self.list()), 2)
+
+        grouped = self.store.list_feedback("proj-a", group_by="tool")
+        self.assertEqual({group["key"] for group in grouped["groups"]}, {"file-bridge", "other-tool"})
+        by_mission = self.store.list_feedback("proj-a", group_by="mission")
+        self.assertEqual({group["key"] for group in by_mission["groups"]}, {"mission-a"})
+        self.assertEqual(len(self.store.list_feedback("proj-a", status="open")["items"]), 2)
+        filtered = self.store.list_feedback("proj-a", tool="other-tool", version="2", severity="wish")
+        self.assertEqual(len(filtered["items"]), 1)
+        identifier = filtered["items"][0]["id"]
+        shown = self.store.feedback_record("proj-a", identifier)
+        self.assertEqual(shown["tool"], "other-tool")
+        self.assertEqual(shown["triage_history"], [])
+
+    def test_wish_does_not_block_an_ordinary_mission(self):
+        self.start([card(code_change=False)])
+        answer = self.with_feedback(self.answer(), observation())
+        self.store.apply_result(answer)
+        self.store.apply_result(self.answer())  # auditor pass
+        final = self.answer()
+        self.assertEqual(final["decision"], "accept")
+        self.assertEqual(self.store.apply_result(final)["status"], "completed")
+        self.assertEqual(self.list()[0]["status"], "open")  # желание ещё не разобрано, но миссия не заблокирована
+        updated = self.store.triage_feedback("proj-a", self.list()[0]["id"], "resolved", "вымышленное решение")
+        self.assertEqual(updated["status"], "resolved")
+        self.assertIn("не блокируются", updated["next_action"])
+
+    def test_critical_requires_basis_impact_and_normal_audit(self):
+        identifier = self.critical_on_proposal()
+        record = self.store.feedback_record("proj-a", identifier)
+        self.assertEqual(record["security_issue"], "sec-1")
+        self.assertEqual(record["status"], "open")
+        self.assertIn(identifier, self.store.next_prompt("proj-a"))
+        self.assertIn("file-bridge", self.store.next_prompt("proj-a"))
+
+        self.assert_refused(lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа"),
+                            "impact-check", ValidationError)
+        self.assert_refused(lambda: self.store.triage_feedback("proj-a", identifier, "dismissed", "основа",
+                                                               "влияние"), "critical", StateError)
+        self.assert_refused(lambda: self.store.triage_feedback("proj-a", identifier, "resolved", "основа",
+                                                               "влияние"), "resolved", StateError)
+        reviewed = self.store.triage_feedback("proj-a", identifier, "reviewed", "основа", "проверил миссию")
+        self.assertEqual(reviewed["status"], "reviewed")
+
+        self.store.apply_result(self.answer())  # executor
+        audit = self.answer()
+        self.assertEqual(audit["resolved_security_issues"][0]["id"], "sec-1")
+        self.store.apply_result(audit)
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
+        final = self.answer()
+        self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        resolved = self.store.triage_feedback("proj-a", identifier, "resolved", "аудит проверил", "миссия проверена")
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(self.store.apply_result(final)["status"], "completed")
+
+    def test_critical_on_executor_result_is_linked_and_reconstructed(self):
+        self.start()
+        answer = self.with_feedback(self.answer(), observation("critical"))
+        applied = self.store.apply_result(answer)
+        identifier = applied["tool_feedback"][0]
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["security_issue"], "sec-1")
+        self.assertIn(identifier, self.store.next_prompt("proj-a"))
+        audit = self.answer()
+        audit["resolved_security_issues"] = [{"id": "sec-1", "basis": "вымышленный аудит кода"}]
+        self.store.apply_result(audit)
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["status"], "awaiting_owner")
+        self.store.triage_feedback("proj-a", identifier, "resolved", "вымышленное решение", "миссия проверена")
+        self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
+
+    def test_critical_on_clarification_answer_is_linked_and_reconstructed(self):
+        self.start()
+        self.apply()
+        self.apply(verdict="clarification", remarks=["Уточнить вымышленный результат"],
+                   clarification_question="Вымышленный вопрос")
+        answer = self.with_feedback(self.answer(), observation("critical"))
+        applied = self.store.apply_result(answer)
+        identifier = applied["tool_feedback"][0]
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["security_issue"], "sec-1")
+        audit = self.answer()
+        audit["resolved_security_issues"] = [{"id": "sec-1", "basis": "вымышленный аудит после разъяснения"}]
+        self.store.apply_result(audit)
+        self.store.triage_feedback("proj-a", identifier, "resolved", "вымышленное решение", "миссия проверена")
+        self.assertEqual(self.store.apply_result(self.answer())["status"], "completed")
+
+    def test_old_critical_feedback_cannot_be_ignored_by_next_mission(self):
+        identifier = self.critical_on_proposal()
+        self.store.stop_mission("proj-a", "вымышленная остановка")
+        self.store.new_mission("proj-a", "Следующая цель", BASE, "mission-b")
+        self.apply()  # план следующей миссии с уже открытой sec-1
+        self.apply()  # результат следующей миссии
+        audit = self.answer()
+        audit["resolved_security_issues"] = [{"id": "sec-1", "basis": "вымышленный аудит следующей миссии"}]
+        self.store.apply_result(audit)
+        final = self.answer()
+        self.assert_answer_refused(final, "accept невозможен", ValidationError)
+        self.store.triage_feedback("proj-a", identifier, "resolved", "вымышленное решение", "обе миссии проверены")
+        self.assertEqual(self.store.apply_result(final)["status"], "completed")
+
+    def test_critical_cannot_be_attached_to_pass_or_accept(self):
+        self.start()
+        self.store.apply_result(self.answer())  # executor, без feedback
+        audit = self.with_feedback(self.answer(), observation("critical"))
+        self.assert_answer_refused(audit, "pass", ValidationError)
+        self.assertEqual(self.list(), [])
+        rework = self.with_feedback(self.answer(verdict="rework", remarks=["Нужна доработка"]),
+                                    observation("critical"))
+        self.store.apply_result(rework)
+        self.assertEqual(len(self.list()), 1)
+
+        # Отдельный проект: critical на итоговой accept тоже не сохраняется,
+        # а reject с тем же наблюдением сохраняет его как критичную проблему.
+        self.start([card(code_change=False)], "proj-b", "mission-b")
+        self.store.apply_result(self.answer("proj-b"))
+        self.store.apply_result(self.answer("proj-b"))
+        final = self.with_feedback(self.answer("proj-b"), observation("critical"))
+        before = dump(self.db)
+        with self.assertRaises(ValidationError):
+            self.store.apply_result(final)
+        self.assertEqual(dump(self.db), before)
+        rejected = self.with_feedback(self.answer("proj-b", decision="reject", remarks=["Есть замечание"]),
+                                      observation("critical"))
+        self.store.apply_result(rejected)
+        self.assertEqual(self.store.status("proj-b")["mission"]["status"], "stopped")
+        self.assertEqual(len(self.list("proj-b")), 1)
+
+    def test_other_projects_are_not_blocked(self):
+        self.critical_on_proposal()
+        self.start([card(code_change=False)], "proj-b", "mission-b")
+        self.store.apply_result(self.answer("proj-b"))
+        self.store.apply_result(self.answer("proj-b"))
+        self.assertEqual(self.store.apply_result(self.answer("proj-b"))["status"], "completed")
+        self.assertEqual(self.store.status("proj-b")["security_issues"], [])
+
+
+class TestFeedbackExport(FeedbackTestCase):
+    def test_export_is_explicit_local_and_does_not_resolve_critical(self):
+        identifier = self.critical_on_proposal()
+        before = dump(self.db)
+        with self.assertRaises(ValidationError):
+            self.store.export_feedback("proj-a")
+        self.assertEqual(dump(self.db), before)
+        exported = self.store.export_feedback("proj-a", confirm_reviewed=True)
+        self.assertFalse(exported["publication_performed"])
+        self.assertTrue(exported["manual_review_required"])
+        self.assertIn("manual", exported["secret_scan"])
+        self.assertEqual(exported["items"][0]["id"], identifier)
+        self.assertEqual(exported["items"][0]["status"], "open")
+        self.assertEqual(self.store.feedback_record("proj-a", identifier)["security_issue_status"], "open")
+        self.assertEqual(dump(self.db), before)
+
+
+class TestFeedbackAtomicityAndRaces(FeedbackTestCase):
+    def test_failure_rolls_back_answer_feedback_and_security_issue(self):
+        self.start()
+        answer = self.with_feedback(self.answer(), observation("critical"))
+        for table, moment in (("security_issues", "INSERT"), ("events", "INSERT")):
+            with self.subTest(table=table):
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute(f"CREATE TRIGGER feedback_failure BEFORE {moment} ON {table} "
+                                 "BEGIN SELECT RAISE(ABORT, 'вымышленный сбой feedback'); END")
+                self.assert_refused(lambda: self.store.apply_result(answer), "вымышленный сбой feedback",
+                                    DatabaseFileError)
+                self.assertEqual(self.list(), [])
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute("DROP TRIGGER feedback_failure")
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+        self.assertEqual(len(self.list()), 1)
+        self.assertTrue(self.store.apply_result(answer)["duplicate"])
+        self.assertEqual(len(self.list()), 1)
+
+    def test_competing_answers_leave_only_the_winners_feedback(self):
+        self.start()
+        first = self.with_feedback(self.answer(), observation(actual="первый вымышленный ответ"))
+        second = self.with_feedback(self.answer(), observation(actual="второй вымышленный ответ"))
+        for number, answer in enumerate((first, second)):
+            (self.dir / f"answer-{number}.json").write_text(json.dumps(answer), encoding="utf-8")
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            running = [start_cli(self.db, "apply", "--file", self.dir / f"answer-{number}.json")
+                       for number in range(2)]
+            time.sleep(1.5)
+            holder.execute("COMMIT")
+        results = [finish(process) for process in running]
+        self.assertEqual(sorted(result.returncode for result in results), [0, 2],
+                         [result.stderr for result in results])
+        self.assertEqual(len(self.list()), 1)
+        self.assertEqual(self.stage(), "awaiting_auditor")
+
+    def test_same_feedback_from_competing_processes_makes_one_record(self):
+        self.start()
+        answer = self.with_feedback(self.answer(), observation())
+        answer_file = self.dir / "same-feedback.json"
+        answer_file.write_text(json.dumps(answer), encoding="utf-8")
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            running = [start_cli(self.db, "apply", "--file", answer_file) for _ in range(2)]
+            time.sleep(1.5)
+            holder.execute("COMMIT")
+        results = [finish(process) for process in running]
+        self.assertEqual([result.returncode for result in results], [0, 0],
+                         [result.stderr for result in results])
+        self.assertEqual(sorted(json.loads(result.stdout)["duplicate"] for result in results), [False, True])
+        self.assertEqual(len(self.list()), 1)
+
+
+class TestFeedbackCli(TempDirTestCase):
+    def test_export_requires_confirmation_and_never_overwrites(self):
+        from support import run_cli
+
+        self.assertEqual(run_cli(self.db, "init").returncode, 0)
+        self.assertEqual(run_cli(self.db, "project-create", "--id", "p", "--name", "P", "--repo", REPO).returncode, 0)
+        self.assertEqual(run_cli(self.db, "new-mission", "--project", "p", "--goal", "Цель", "--base-sha", BASE).returncode, 0)
+        prompt = run_cli(self.db, "prompt", "--project", "p")
+        answer = fill(prompt.stdout, cards=[card()])
+        answer["tool_feedback"] = [observation()]
+        answer_file = self.dir / "answer.json"
+        answer_file.write_text(json.dumps(answer), encoding="utf-8")
+        self.assertEqual(run_cli(self.db, "apply", "--file", answer_file).returncode, 0)
+        listed = run_cli(self.db, "feedback-list", "--project", "p", "--tool", "file-bridge")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        identifier = json.loads(listed.stdout)["items"][0]["id"]
+        shown = run_cli(self.db, "feedback-show", "--project", "p", "--feedback", identifier)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual(json.loads(shown.stdout)["tool"], "file-bridge")
+        triaged = run_cli(self.db, "feedback-triage", "--project", "p", "--feedback", identifier,
+                          "--decision", "resolved", "--basis", "вымышленное решение")
+        self.assertEqual(triaged.returncode, 0, triaged.stderr)
+        self.assertEqual(json.loads(triaged.stdout)["status"], "resolved")
+        target = self.dir / "public.json"
+        refused = run_cli(self.db, "feedback-export", "--project", "p", "--out", target)
+        self.assertEqual(refused.returncode, 2)
+        self.assertFalse(target.exists())
+        saved = run_cli(self.db, "feedback-export", "--project", "p", "--out", target, "--confirm-reviewed")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(json.loads(saved.stdout)["manual_review_required"])
+        self.assertTrue(target.exists())
+        self.assertEqual(run_cli(self.db, "feedback-export", "--project", "p", "--out", target,
+                                 "--confirm-reviewed").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

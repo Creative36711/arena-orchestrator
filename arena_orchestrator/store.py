@@ -18,6 +18,7 @@ from . import process
 from .answers import BOTH, CODE, TEXT, UNCLEAR, audit_checks, fingerprint, read_envelope
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
+from .feedback import CRITICAL, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id, read_tool_feedback
 from .process import Transition
 from .prompts import build_prompt
 from .validation import require_choice, require_id, require_line, require_sha, require_text
@@ -145,22 +146,40 @@ class Store:
             return _position(conn, mission["id"])
 
     def status(self, project_id: str) -> dict[str, Any]:
-        """Активная миссия проекта, а если её нет — последняя, и все критичные проблемы проекта."""
+        """Активная миссия, критичные проблемы и сводка feedback проекта."""
         with self._read() as conn:
             project = _project(conn, project_id)
             mission = _active_mission(conn, project_id) or conn.execute(
                 "SELECT * FROM missions WHERE project_id = ? ORDER BY rowid DESC LIMIT 1", (project_id,)).fetchone()
             issues = sorted(_load_issues(conn, project_id), key=lambda issue: issue["status"] != "open")
+            feedback = _feedback_records(conn, project_id)
+            pending = [record for record in feedback
+                       if record["severity"] == CRITICAL and record["status"] != "resolved"]
             if mission is None:
-                return {"project": project, "mission": None, "security_issues": issues,
-                        "next_action": "Миссий ещё не было. Первую начинает владелец командой new-mission."}
-            position = _position(conn, mission["id"])
-            next_action = position.pop("next_action")
-            open_ids = [issue["id"] for issue in issues if issue["status"] == "open"]
-            if open_ids and mission["status"] != "active":
-                next_action = f"{next_action} {process.open_after_end(mission['stage'], open_ids)}"
-            return {"project": project, "mission": {**position, **_progress(conn, mission)},
-                    "security_issues": issues, "next_action": next_action}
+                result = {"project": project, "mission": None, "security_issues": issues,
+                          "next_action": "Миссий ещё не было. Первую начинает владелец командой new-mission."}
+            else:
+                position = _position(conn, mission["id"])
+                next_action = position.pop("next_action")
+                open_ids = [issue["id"] for issue in issues if issue["status"] == "open"]
+                if open_ids and mission["status"] != "active":
+                    next_action = f"{next_action} {process.open_after_end(mission['stage'], open_ids)}"
+                result = {"project": project, "mission": {**position, **_progress(conn, mission)},
+                          "security_issues": issues, "next_action": next_action}
+            if pending:
+                result["next_action"] += (
+                    " Критичные замечания об инструментах этого проекта требуют разбора: "
+                    + ", ".join(record["id"] for record in pending)
+                    + ". Используйте feedback-list и feedback-triage; экспорт не закрывает их")
+            if feedback:
+                result["tool_feedback"] = {
+                    "total": len(feedback),
+                    "critical": [record for record in feedback
+                                 if record["severity"] == CRITICAL and record["status"] != "resolved"],
+                    "wishes": [record for record in feedback
+                               if record["severity"] == WISH and record["status"] in ("open", "reviewed")],
+                }
+            return result
 
     def set_issue_type(self, project_id: str, issue_id: str, concerns: str, reason: str, *,
                        confirm: bool = False) -> dict[str, Any]:
@@ -255,6 +274,124 @@ class Store:
             return {"issue": issue, **words,
                     "steps": [_step_record(conn, _step(conn, step_id), for_auditor) for step_id in steps]}
 
+    # --- feedback об инструментах -----------------------------------------------------------
+
+    def list_feedback(self, project_id: str, *, tool: str | None = None, version: str | None = None,
+                      severity: str | None = None, status: str | None = None,
+                      group_by: str | None = None) -> dict[str, Any]:
+        """Показать отзывы проекта, при желании сгруппировав их вручную.
+
+        Фильтры не меняют состояние и не запускают исполнителя. ``group_by``
+        принимает tool, version, severity, status или mission.
+        """
+        if severity is not None:
+            require_choice(severity, "severity", (WISH, CRITICAL))
+        if status is not None:
+            require_choice(status, "status", FEEDBACK_STATUSES)
+        if group_by is not None:
+            require_choice(group_by, "group-by", ("tool", "version", "severity", "status", "mission"))
+        with self._read() as conn:
+            _project(conn, project_id)
+            records = _feedback_records(conn, project_id)
+        records = [record for record in records
+                   if (tool is None or record["tool"] == tool)
+                   and (version is None or record["version"] == version)
+                   and (severity is None or record["severity"] == severity)
+                   and (status is None or record["status"] == status)]
+        if group_by is None:
+            return {"project_id": project_id, "items": records}
+        key = "mission_id" if group_by == "mission" else group_by
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            groups.setdefault(record[key], []).append(record)
+        return {"project_id": project_id, "group_by": group_by,
+                "groups": [{"key": name, "items": items} for name, items in groups.items()]}
+
+    def feedback_record(self, project_id: str, identifier: str) -> dict[str, Any]:
+        """Один отзыв со всей историей ручных решений и связанной проблемой."""
+        identifier = require_text(identifier, "feedback")
+        with self._read() as conn:
+            _project(conn, project_id)
+            return _find_feedback(conn, project_id, identifier)
+
+    def triage_feedback(self, project_id: str, identifier: str, decision: str, basis: str,
+                        impact_check: str | None = None) -> dict[str, Any]:
+        """Записать решение владельца/Reviewer, не меняя исходное наблюдение.
+
+        Для critical обязательны basis и impact-check. ``resolved`` доступно
+        только после закрытия связанной критичной проблемы обычным аудитом;
+        ``dismissed`` для critical запрещено. Для wish решение не блокирует
+        обычные задачи и не создаёт критичную проблему.
+        """
+        identifier = require_text(identifier, "feedback")
+        decision = require_choice(decision, "decision", TRIAGE_DECISIONS)
+        basis = require_text(basis, "basis")
+        if impact_check is not None:
+            impact_check = require_text(impact_check, "impact-check")
+        with self._write() as conn:
+            _project(conn, project_id)
+            record = _find_feedback(conn, project_id, identifier)
+            if record["severity"] == CRITICAL:
+                if decision == "dismissed":
+                    raise StateError(
+                        f"{identifier}: critical нельзя закрыть как dismissed или свести к wish. "
+                        "Закройте связанную критичную проблему аудитом, затем decision=resolved с basis и impact-check"
+                    )
+                if impact_check is None:
+                    raise ValidationError("impact-check: для критичного feedback обязательна проверка влияния "
+                                          "на затронутую миссию")
+                if decision == "resolved":
+                    issue = record.get("security_issue_record")
+                    if issue is None or issue["status"] != "closed":
+                        raise StateError(
+                            f"{identifier}: decision=resolved недоступно, пока связанная критичная проблема "
+                            "не закрыта обычным аудитом. Можно записать decision=reviewed, но миссию это не разблокирует"
+                        )
+            details = {"feedback_id": identifier, "decision": decision, "basis": basis}
+            if record["security_issue"]:
+                details["security_issue"] = record["security_issue"]
+            if impact_check is not None:
+                details["impact_check"] = impact_check
+            _add_event(conn, project_id, record["mission_id"], "tool_feedback_triaged", details=details)
+            updated = _find_feedback(conn, project_id, identifier)
+        if record["severity"] == CRITICAL:
+            if decision == "resolved":
+                next_action = "Решение записано; связанная критичная проблема закрыта, feedback resolved."
+            elif updated["security_issue_status"] == "closed":
+                next_action = ("Проверка записана, но для завершения нужен decision=resolved с basis и impact-check; "
+                               "итоговая приёмка затронутой миссии пока заблокирована")
+            else:
+                next_action = ("Проверка записана, но критичная проблема ещё требует обычного закрытия аудита; "
+                               "итоговая приёмка затронутой миссии останется заблокированной")
+        else:
+            next_action = "Решение о необязательном пожелании записано; обычные задачи от него не блокируются"
+        return {**updated, "next_action": next_action}
+
+    def export_feedback(self, project_id: str, *, tool: str | None = None, version: str | None = None,
+                        severity: str | None = None, status: str | None = None,
+                        confirm_reviewed: bool = False) -> dict[str, Any]:
+        """Сформировать локальный JSON для ручной публикации, ничего не отправляя.
+
+        Подтверждение ручной проверки — явный аргумент владельца. Программа
+        не ищет секреты и не заявляет, что нашла все; экспорт не меняет статус
+        критичного наблюдения и не закрывает связанную проблему.
+        """
+        if confirm_reviewed is not True:
+            raise ValidationError("confirm-reviewed: перед экспортом вручную проверьте всё содержимое; "
+                                  "автоматический фильтр не гарантирует отсутствие секрета")
+        selected = self.list_feedback(project_id, tool=tool, version=version, severity=severity, status=status)
+        return {
+            "format": "arena-tool-feedback-v1",
+            "project_id": project_id,
+            "manual_review_required": True,
+            "secret_scan": "not performed; manual review is mandatory",
+            "publication_performed": False,
+            "items": selected["items"],
+            "warning": ("Перед публикацией вручную проверьте каждый текст, включая basis и impact-check. "
+                        "Фильтра секретов нет. Экспорт не закрывает критичное замечание и не заменяет решение "
+                        "владельца/Reviewer или обычный аудит критичной проблемы"),
+        }
+
     # --- промпт и ответ ---------------------------------------------------------------------
 
     def next_prompt(self, project_id: str) -> str:
@@ -301,7 +438,10 @@ class Store:
             if envelope["type"] != expected:
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
-            return _advance(conn, view, process.decide(view, payload), payload)
+            feedback = read_tool_feedback(payload)
+            transition = process.decide(view, payload)
+            _check_feedback_transition(conn, view, transition, feedback)
+            return _advance(conn, view, transition, payload, feedback)
 
 
 # --- переходы ---------------------------------------------------------------------------------
@@ -324,14 +464,17 @@ def _repeat_of_closed_step(conn: sqlite3.Connection, step: sqlite3.Row, payload:
 
 
 def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
-             payload: dict[str, Any]) -> dict[str, Any]:
-    """Записать принятый ответ и всё, что из него следует."""
+             payload: dict[str, Any], feedback: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    """Записать ответ, его feedback и все переходы в одну транзакцию."""
+    feedback = feedback or []
     project_id, mission_id, step = view["project"]["id"], view["mission"]["id"], view["step"]
     conn.execute("INSERT INTO answers (step_id, fingerprint, payload_json, created_at) VALUES (?, ?, ?, ?)",
                  (step["id"], fingerprint(payload), json.dumps(payload, ensure_ascii=False), now()))
     conn.execute("UPDATE steps SET status = 'answered', closed_at = ? WHERE id = ?", (now(), step["id"]))
 
     opened = [_open_issue(conn, view, issue) for issue in transition.opened_issues]
+    feedback_links, feedback_opened = _record_tool_feedback(conn, view, feedback)
+    opened.extend(feedback_opened)
     for issue_id, basis in transition.closed_issues.items():
         conn.execute(
             "UPDATE security_issues SET status = 'closed', closed_step_id = ?, closed_sha = ?, closed_basis = ?,"
@@ -364,6 +507,9 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
 
     details = {**transition.details, "opened_security_issues": opened,
                "closed_security_issues": list(transition.closed_issues), "next_step_id": next_step_id}
+    if feedback:
+        details["tool_feedback"] = [link["id"] for link in feedback_links]
+        details["tool_feedback_links"] = feedback_links
     if transition.stop_kind:
         details.update(stop_kind=transition.stop_kind, stop_reason=transition.stop_reason)
     _add_event(conn, project_id, mission_id, transition.event, step["stage"], transition.stage, details,
@@ -371,7 +517,8 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     unchanged = [] if not transition.closed_issues else [
         f"{issue['id']}: {issue['note']}." for issue in _load_issues(conn, project_id)
         if issue["id"] in transition.closed_issues and issue["note"]]
-    warning = " ".join([*([transition.warning] if transition.warning else []), *unchanged])
+    warning = " ".join([*([transition.warning] if transition.warning else []), *unchanged,
+                        _feedback_warning(feedback_links)])
     return {
         "applied": True,
         "duplicate": False,
@@ -379,8 +526,83 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         **({"warning": warning} if warning else {}),
         "opened_security_issues": opened,
         "closed_security_issues": list(transition.closed_issues),
+        **({"tool_feedback": [link["id"] for link in feedback_links],
+            "tool_feedback_links": feedback_links} if feedback else {}),
         **_position(conn, mission_id),
     }
+
+
+def _check_feedback_transition(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
+                               feedback: list[dict[str, str]]) -> None:
+    """Не дать pass/accept обойти критичное замечание об инструменте.
+
+    Обычное пожелание не участвует в переходе. Критичное наблюдение при
+    pass/accept не сохраняется: агент должен вернуть допустимый rework,
+    clarification или reject с тем же наблюдением. При итоговой приёмке также
+    проверяется, что прежние критичные наблюдения этой миссии вручную
+    разобраны владельцем/Reviewer после закрытия связанной проблемы. На другие
+    проекты это ограничение не распространяется.
+    """
+    allowed_concerns = process.possible_concerns(view)
+    for index, item in enumerate(feedback):
+        if item["severity"] == CRITICAL and item["concerns"] not in allowed_concerns:
+            raise ValidationError(
+                f"tool_feedback[{index}].concerns: «{item['concerns']}» не может быть установлено по данным "
+                f"этого шага; допустимы: {', '.join(allowed_concerns)}. Не угадывайте область проблемы"
+            )
+    critical = [item for item in feedback if item["severity"] == CRITICAL]
+    if critical and (transition.event == "auditor_pass" or transition.stage == process.COMPLETED):
+        raise ValidationError(
+            "critical tool_feedback нельзя объединять с pass или accept: ответ не применён и ничего не сохранено. "
+            "Верните rework/clarification для аудитора или reject для Reviewer с тем же tool_feedback; "
+            "критичное замечание нельзя понизить до wish или закрыть экспортом"
+        )
+    if transition.stage != process.COMPLETED:
+        return
+    pending = [
+        record for record in _feedback_records(conn, view["project"]["id"])
+        if record["severity"] == CRITICAL and record["status"] != "resolved"
+    ]
+    if pending:
+        names = ", ".join(record["id"] for record in pending)
+        raise ValidationError(
+            f"accept невозможен: критичные замечания об инструментах {names} этого проекта ещё не разобраны. "
+            "Сначала закройте связанные критичные проблемы обычным аудитом, затем выполните feedback-triage "
+            "с decision=resolved, основанием и impact-check. Экспорт и публикация этого не заменяют"
+        )
+
+
+def _record_tool_feedback(conn: sqlite3.Connection, view: dict[str, Any],
+                          feedback: list[dict[str, str]]) -> tuple[list[dict[str, str | None]], list[str]]:
+    """Создать ссылки и, для critical, обычную критичную проблему проекта.
+
+    Все операции вызываются из ``_advance`` между INSERT answer и INSERT event,
+    поэтому SQLite откатит ответ, проблему и feedback вместе при любом сбое.
+    """
+    links: list[dict[str, str | None]] = []
+    opened: list[str] = []
+    for index, item in enumerate(feedback):
+        identifier = feedback_id(view["step"]["id"], index)
+        security_issue = None
+        if item["severity"] == CRITICAL:
+            description = (f"{identifier}: критичное замечание об инструменте {item['tool']} ({item['version']}): "
+                           f"{item['actual']}")
+            security_issue = _open_issue(conn, view, {
+                "description": description, "concerns": item.get("concerns", UNCLEAR),
+            })
+            opened.append(security_issue)
+        links.append({"id": identifier, "security_issue": security_issue})
+    return links, opened
+
+
+def _feedback_warning(links: list[dict[str, str | None]]) -> str:
+    critical = [link for link in links if link["security_issue"]]
+    if not critical:
+        return ""
+    names = ", ".join(f"{link['id']} → {link['security_issue']}" for link in critical)
+    return (f"Критичное feedback сохранено как критичные проблемы: {names}. Владелец и Reviewer видят его в "
+            "status, промптах и feedback-list. Закрыть проблему может только существующий аудит с основанием; "
+            "после этого нужен feedback-triage с impact-check. Публичный экспорт не закрывает замечание")
 
 
 def _open_step(conn: sqlite3.Connection, project_id: str, mission_id: str, stage: str, *,
@@ -401,7 +623,8 @@ def _open_issue(conn: sqlite3.Connection, view: dict[str, Any], issue: dict[str,
                           (project_id,)).fetchone()[0] + 1
     card_id = view["current"]["card"]["id"] if view["current"] else None
     # Аудитор смотрит один результат, итоговая приёмка — принятые результаты всех карточек.
-    checked = [view["result"]] if view["result"] else [record["accepted"] for record in view["cards"]]
+    checked = ([view["result"]] if view["result"] else [record["accepted"] for record in view["cards"]])
+    checked = [result for result in checked if result is not None]
     conn.execute(
         "INSERT INTO security_issues (project_id, number, mission_id, card_id, description, concerns,"
         " opened_step_id, opened_sha, opened_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -479,6 +702,74 @@ def _add_event(conn: sqlite3.Connection, project_id: str, mission_id: str | None
 
 
 # --- чтение состояния ----------------------------------------------------------------------------
+
+def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
+    """Восстановить feedback из принятых ответов и append-only событий.
+
+    Отдельной таблицы не нужно: payload answer и детали перехода записаны в
+    одной транзакции, а id стабильно выводятся из step_id и номера пункта.
+    поэтому старые базы без tool_feedback читаются как пустой список.
+    """
+    answers = conn.execute(
+        "SELECT steps.id AS step_id, steps.mission_id, steps.number AS step_number, answers.payload_json"
+        " FROM answers JOIN steps ON steps.id = answers.step_id"
+        " WHERE steps.project_id = ? ORDER BY steps.number, steps.rowid", (project_id,)).fetchall()
+    events = conn.execute(
+        "SELECT id, mission_id, event_type, answer_step_id, details_json, created_at FROM events"
+        " WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+    links_by_step: dict[str, dict[str, dict[str, Any]]] = {}
+    triages: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        details = json.loads(event["details_json"])
+        if event["answer_step_id"] and "tool_feedback_links" in details:
+            links_by_step[event["answer_step_id"]] = {
+                link["id"]: link for link in details["tool_feedback_links"]
+            }
+        if event["event_type"] == "tool_feedback_triaged" and details.get("feedback_id"):
+            triages.setdefault(details["feedback_id"], []).append({
+                "event_id": event["id"], "created_at": event["created_at"], "mission_id": event["mission_id"],
+                "decision": details["decision"], "basis": details["basis"],
+                "impact_check": details.get("impact_check"),
+            })
+    issues: dict[str, dict[str, Any]] | None = None
+    records: list[dict[str, Any]] = []
+    for answer in answers:
+        payload = json.loads(answer["payload_json"])
+        for index, item in enumerate(read_tool_feedback(payload)):
+            identifier = feedback_id(answer["step_id"], index)
+            link = links_by_step.get(answer["step_id"], {}).get(identifier, {})
+            security_issue_id = link.get("security_issue")
+            if item["severity"] == CRITICAL and issues is None:
+                issues = {issue["id"]: issue for issue in _load_issues(conn, project_id)}
+            issue = issues.get(security_issue_id) if issues is not None and security_issue_id else None
+            history = triages.get(identifier, [])
+            latest = history[-1] if history else None
+            if item["severity"] == WISH:
+                status = latest["decision"] if latest else "open"
+            elif issue is None or issue["status"] != "closed":
+                status = "reviewed" if latest and latest["decision"] == "reviewed" else "open"
+            elif latest and latest["decision"] == "resolved":
+                status = "resolved"
+            else:
+                # Сама проблема закрыта, но владельцу/Reviewer ещё нужно
+                # записать решение и проверку влияния на миссию.
+                status = "awaiting_owner"
+            records.append({
+                **item, "id": identifier, "project_id": project_id, "mission_id": answer["mission_id"],
+                "step_id": answer["step_id"], "answer_step_id": answer["step_id"], "index": index + 1,
+                "security_issue": security_issue_id, "security_issue_record": issue,
+                "security_issue_status": issue["status"] if issue else None,
+                "status": status, "triage": latest, "triage_history": history,
+            })
+    return records
+
+
+def _find_feedback(conn: sqlite3.Connection, project_id: str, identifier: str) -> dict[str, Any]:
+    for record in _feedback_records(conn, project_id):
+        if record["id"] == identifier:
+            return record
+    raise ValidationError(f"feedback: такого отзыва {identifier} в проекте нет. Список — команда feedback-list.")
+
 
 def _project(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
@@ -560,6 +851,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> 
         "result": results.get(step["audited_step_id"]),
         "open_issues": [issue for issue in issues if issue["status"] == "open"],
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
+        "tool_feedback": _feedback_records(conn, mission["project_id"]),
     }
 
 
@@ -668,7 +960,17 @@ def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
     passed = [json.loads(row["details_json"]) for row in conn.execute(
         "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'auditor_pass' AND id < ?"
         " ORDER BY id", (event["mission_id"], event["id"]))]
-    if event["stage_from"] == process.FINAL:
+    if event["stage_from"] == process.PROPOSAL:
+        # Feedback на планировании не проверял код или текст карточки. Не
+        # пытаться читать audited_step_id/сha, которых в этом событии нет.
+        mission = conn.execute("SELECT base_sha FROM missions WHERE id = ?", (event["mission_id"],)).fetchone()
+        role, repo_sha, results, passed = "планирование миссии", mission["base_sha"], [], []
+    elif event["stage_from"] == process.EXECUTOR:
+        # Исполнитель описывает собственный результат; audited_step_id есть
+        # только у следующего (аудиторского) шага.
+        role, results = "результат исполнителя", [details]
+        repo_sha = details.get("sha") or details.get("base_sha")
+    elif event["stage_from"] == process.FINAL:
         role, repo_sha, results, passed = "итоговая приёмка", details["sha"], passed, []
     else:
         role, results = "проверка", [details]
@@ -678,14 +980,15 @@ def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
     sha = _code_sha(results)
     described = [
         f"карточка {result['card_id']}, попытка {result['attempt']} — "
-        f"{'SHA ' + result['sha'] if result['sha'] else 'текст'} из шага {result['audited_step_id']}"
+        f"{'SHA ' + result['sha'] if result['sha'] else 'текст'} из шага "
+        f"{result.get('audited_step_id', step_id)}"
         for result in results]
     if sha is None and repo_sha:
         described.append(f"состояние репозитория для сверки — {repo_sha}")
-    texts, accepted_texts = ([item["audited_step_id"] for item in items if not item["sha"]]
+    texts, accepted_texts = ([item.get("audited_step_id", step_id) for item in items if not item["sha"]]
                              for items in (results, passed))
     return {"event_id": event["id"], "sha": sha, "repo_sha": repo_sha, "texts": texts, "accepted_texts": accepted_texts,
-            "step_ids": [*(item["audited_step_id"] for item in results), step_id],
+            "step_ids": [*(item.get("audited_step_id", step_id) for item in results), step_id],
             "context": f"миссия {event['mission_id']}, {role} на шаге {step_id}: {'; '.join(described)}"}
 
 
@@ -707,7 +1010,7 @@ def _payload(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
 
 def _code_sha(results: list[dict[str, Any]]) -> str | None:
     """SHA проверенного кода. Если проверяли и текст, SHA не указал бы, где искать проблему: ``None``."""
-    return results[-1]["sha"] if all(result["sha"] for result in results) else None
+    return results[-1]["sha"] if results and all(result["sha"] for result in results) else None
 
 
 def _events(conn: sqlite3.Connection, condition: str, values: tuple[Any, ...],

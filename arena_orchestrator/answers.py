@@ -35,7 +35,7 @@ KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification
          "final_acceptance")
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
 _CARD_ENVELOPE = _ENVELOPE | {"card_id", "attempt"}
-_IF_NOT_PASS = "при pass — чем подтверждено; при rework и clarification замени весь список на []"
+_IF_NOT_PASS = "on pass — how it was confirmed; on rework and clarification replace the whole list with []"
 _IF_OLD_PROMPT = ("Если ответ дан на промпт прежней версии программы, получите промпт этого шага заново: "
                   "step_id не изменится")
 
@@ -65,19 +65,19 @@ def fingerprint(payload: dict[str, Any]) -> str:
 def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> dict[str, Any]:
     card = {
         "id": "card-1",
-        "title": placeholder("короткий заголовок в одну строку"),
-        "description": placeholder("что сделать"),
-        "criteria": [placeholder("проверяемый критерий")],
-        "code_change": placeholder("true или false"),
+        "title": placeholder("short one-line title"),
+        "description": placeholder("what to do"),
+        "criteria": [placeholder("a checkable criterion")],
+        "code_change": placeholder("true or false"),
     }
     if parallel:
         # Заглушка одним элементом заставляет Reviewer решить явно: список id
         # зависимостей или пустой список для независимой карточки.
-        card["depends_on"] = [placeholder("id карточек, которые должны быть приняты раньше, или [] для независимой")]
+        card["depends_on"] = [placeholder("ids of cards that must be accepted earlier, or [] for an independent one")]
     return {
         "type": "mission_proposal",
         **envelope,
-        "goal": placeholder("цель миссии по запросу владельца, без расширения"),
+        "goal": placeholder("mission goal from the owner's request, without widening it"),
         "cards": [card],
         "tool_feedback": [],
     }
@@ -87,30 +87,30 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
     template = {
         "type": "executor_result",
         **envelope,
-        "summary": placeholder("что фактически сделано"),
+        "summary": placeholder("what was actually done"),
         "tool_feedback": [],
     }
     if card["code_change"]:
         return {
             **template,
-            "files_changed": [placeholder("путь к изменённому файлу")],
-            "sha": placeholder("полный SHA коммита: git rev-parse HEAD"),
-            "branch": placeholder("имя рабочей ветки"),
-            "pushed": placeholder("true или false — отправлена ли ветка"),
+            "files_changed": [placeholder("path of a changed file")],
+            "sha": placeholder("full commit SHA: git rev-parse HEAD"),
+            "branch": placeholder("working branch name"),
+            "pushed": placeholder("true or false — whether the branch was pushed"),
         }
     return {
         **template,
         "files_changed": [],
-        "result_text": placeholder("полный текст результата"),
+        "result_text": placeholder("the full result text"),
     }
 
 
 def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids: list[str],
                      issue_ids: list[str], *, concerns: tuple[str, ...], compare: bool,
                      compared_shas: Iterable[str] = (), include_compared: bool = False) -> dict[str, Any]:
-    sha = {"sha": placeholder("SHA, который ты проверил: git rev-parse HEAD")} if card["code_change"] else {}
+    sha = {"sha": placeholder("the SHA you checked: git rev-parse HEAD")} if card["code_change"] else {}
     unavailable = {"unavailable_commits": [
-        placeholder("отклонённый SHA, который не удалось получить; если сравнил все — пустой список []")
+        placeholder("a rejected SHA you could not get; if you compared all of them — an empty list []")
     ]} if compare else {}
     # Параллельный снимок: отклонённые SHA на момент открытия аудиторского шага
     # (приближённо: программа не ведёт журнал выдачи промпта). Аудитор оставляет
@@ -123,18 +123,18 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
         **sha,
         **unavailable,
         **compared,
-        "verdict": placeholder("pass, rework или clarification"),
+        "verdict": placeholder("pass, rework or clarification"),
         "criteria_results": [
             {
                 "criterion": number,
-                "result": placeholder("met, not_met или not_checked"),
-                "basis": placeholder("какая проверка выполнена и что она показала"),
+                "result": placeholder("met, not_met or not_checked"),
+                "basis": placeholder("which check was run and what it showed"),
             }
             for number in range(1, len(card["criteria"]) + 1)
         ],
-        "remarks": [placeholder("замечание; если замечаний нет — пустой список []")],
+        "remarks": [placeholder("a remark; if there are none — an empty list []")],
         "resolved_remarks": [{"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in remark_ids],
-        "clarification_question": placeholder("вопрос Reviewer при clarification, иначе null"),
+        "clarification_question": placeholder("the Reviewer question for clarification, otherwise null"),
         "critical_security_issues": _new_issues_template(concerns),
         "resolved_security_issues": [
             {"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in issue_ids
@@ -145,8 +145,8 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
 
 def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
     return [{
-        "description": placeholder("новая критичная проблема и её место; если новых нет — замени весь список на []"),
-        "concerns": placeholder(f"чего она касается: {', '.join(concerns[:-1])} или {concerns[-1]}"),
+        "description": placeholder("a new critical issue and where it is; if there are none, replace the whole list with []"),
+        "concerns": placeholder(f"what it affects: {', '.join(concerns[:-1])} or {concerns[-1]}"),
     }]
 
 
@@ -154,7 +154,7 @@ def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "clarification_answer",
         **envelope,
-        "answer": placeholder("ответ на вопрос аудитора"),
+        "answer": placeholder("the answer to the auditor's question"),
         "tool_feedback": [],
     }
 
@@ -164,16 +164,16 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
     template = {
         "type": "final_acceptance",
         **envelope,
-        "decision": placeholder("accept или reject"),
+        "decision": placeholder("accept or reject"),
         "card_reviews": [
             {
                 "card_id": card_id,
-                "result": placeholder("confirmed или not_confirmed"),
-                "basis": placeholder("что проверено и чем подтверждено"),
+                "result": placeholder("confirmed or not_confirmed"),
+                "basis": placeholder("what was checked and how it was confirmed"),
             }
             for card_id in card_ids
         ],
-        "remarks": [placeholder("замечание; если замечаний нет — пустой список []")],
+        "remarks": [placeholder("a remark; if there are none — an empty list []")],
         "critical_security_issues": _new_issues_template(concerns),
         "tool_feedback": [],
     }
@@ -181,10 +181,10 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         # Явная интеграция: программа отдельные принятые SHA не собирает и не
         # проверяет отсутствие конфликтов по словам агентов.
         template["integrated_sha"] = placeholder(
-            "полный SHA интегрированного коммита: null при reject или если код не менялся")
+            "full SHA of the integrated commit: null on reject or if code did not change")
         template["integration_basis"] = placeholder(
-            "как результаты карточек интегрированы вручную, как проверены конфликты "
-            "и какие проверки запущены на интегрированном результате")
+            "how the card results were integrated manually, how conflicts were checked "
+            "and which checks were run on the integrated result")
     return template
 
 

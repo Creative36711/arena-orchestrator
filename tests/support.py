@@ -59,7 +59,7 @@ def _fill_executor(answer, prompt, verdict):
 def _fill_auditor(answer, prompt, verdict):
     def confirmed(items):
         return [{**item, "basis": "Проверено запуском"} for item in items] if verdict == "pass" else []
-    checked = {"sha": re.search(r"Проверяемый SHA: (\w+)", prompt).group(1)} if "sha" in answer else {}
+    checked = {"sha": re.search(r"Checked SHA: (\w+)", prompt).group(1)} if "sha" in answer else {}
     compared = {"unavailable_commits": []} if "unavailable_commits" in answer else {}
     return {
         **checked,

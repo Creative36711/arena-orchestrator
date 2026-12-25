@@ -644,7 +644,7 @@ class TestFeedbackCli(TempDirTestCase):
         labelled = run_cli(self.db, "label-set", "--project", "p", "--role", "reviewer", "--label", "ORC-REV-01")
         self.assertEqual(labelled.returncode, 0, labelled.stderr)
         prompt = run_cli(self.db, "prompt", "--project", "p")
-        self.assertIn("Метка сессии: ORC-REV-01", prompt.stdout)
+        self.assertIn("Session label: ORC-REV-01", prompt.stdout)
         answer = fill(prompt.stdout, cards=[card()])
         answer["tool_feedback"] = [observation()]
         answer_file = self.dir / "joint-answer.json"

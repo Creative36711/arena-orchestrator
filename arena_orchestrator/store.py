@@ -24,6 +24,10 @@ from .process import Transition
 from .prompts import build_prompt
 from .validation import require_choice, require_id, require_line, require_session_label, require_sha, require_text
 
+# Язык сгенерированных инструкций в промптах. Тексты владельцу (status, ошибки, справка)
+# остаются русскими: язык промпта — не язык программы. Данные процесса не переводятся.
+PROMPT_LANG = "en"
+
 MAX_HISTORY_LIMIT = 100_000
 _CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION)
 # Поля, в которых исполнитель объясняет свою работу. Аудитору их не показывает ни промпт, ни history.
@@ -582,7 +586,7 @@ class Store:
                         f"Шаг {step_id} уже закрыт ({step['status']}): промпт для закрытого шага не выдаётся. "
                         "Его ответ и событие покажет history --step."
                     )
-                return build_prompt(_view(conn, mission, step))
+                return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
             open_steps = conn.execute(
                 "SELECT * FROM steps WHERE mission_id = ? AND status = 'open' ORDER BY number",
                 (mission["id"],)).fetchall()
@@ -591,7 +595,7 @@ class Store:
                 step = next((row for row in open_steps if row["card_index"] == index), None)
                 if step is None:
                     raise StateError(_card_not_ready_reason(conn, mission, index, card_id))
-                return build_prompt(_view(conn, mission, step))
+                return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
             if not open_steps:
                 raise StateError(
                     f"У миссии {mission['id']} нет открытого шага: вероятно, после migrate базу изменяла "
@@ -603,7 +607,7 @@ class Store:
                     f"В параллельной миссии открыто шагов: {listed}. Промпт каждого выдаёт prompt "
                     "с --step <id> или --card <id>; без выбора программа его не угадывает."
                 )
-            return build_prompt(_view(conn, mission, open_steps[0]))
+            return build_prompt(_view(conn, mission, open_steps[0], lang=PROMPT_LANG))
 
     def apply_result(self, payload: Any) -> dict[str, Any]:
         """Принять ответ агента на открытый шаг.
@@ -1071,7 +1075,8 @@ def _feedback_card_capabilities(conn: sqlite3.Connection, project_id: str) -> tu
     return by_mission, project_has_code
 
 
-def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
+def _feedback_records(conn: sqlite3.Connection, project_id: str,
+                      lang: str = "ru") -> list[dict[str, Any]]:
     """Восстановить feedback из принятых ответов и append-only событий.
 
     Отдельной таблицы не нужно: payload answer и детали перехода записаны в
@@ -1164,7 +1169,7 @@ def _feedback_records(conn: sqlite3.Connection, project_id: str) -> list[dict[st
                 "scope_classified": scope_classified, "scope_decision_event_id": scope_event_id or None,
                 "status": status, "triage": latest, "triage_history": history,
             }
-            record["next_action"] = feedback_owner_action(record)
+            record["next_action"] = feedback_owner_action(record, lang)
             records.append(record)
     return records
 
@@ -1527,10 +1532,16 @@ def _prompt_rejected_shas(conn: sqlite3.Connection, mission_id: str, step: sqlit
     return shas
 
 
-def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> dict[str, Any]:
-    """Всё, что нужно для промпта и проверки ответа на шаг."""
+def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
+          lang: str = "ru") -> dict[str, Any]:
+    """Всё, что нужно для промпта и проверки ответа на шаг.
+
+    ``lang`` выбирает язык только у сгенерированных программой подсказок внутри
+    view: промпт английский, а проверка ответа и сообщения владельцу остаются
+    русскими. Данные процесса (запросы, ответы, история) не переводятся никогда.
+    """
     records, results, result_sha = _replay(conn, mission)
-    issues = _load_issues(conn, mission["project_id"])
+    issues = _load_issues(conn, mission["project_id"], lang=lang)
     label = _label_for_step(conn, mission["project_id"], step["id"])
     executor_results = []
     for row in conn.execute(
@@ -1561,11 +1572,12 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> 
         "result": results.get(step["audited_step_id"]),
         "open_issues": [issue for issue in issues if issue["status"] == "open"],
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
-        "tool_feedback": _feedback_records(conn, mission["project_id"]),
+        "tool_feedback": _feedback_records(conn, mission["project_id"], lang=lang),
     }
 
 
-def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
+def _load_issues(conn: sqlite3.Connection, project_id: str,
+                 lang: str = "ru") -> list[dict[str, Any]]:
     """Критичные проблемы проекта.
 
     Закрытой считается только та, чьё закрытие проверяло то, чего она касается. Одной записи о закрытии
@@ -1577,14 +1589,15 @@ def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, An
     for row in conn.execute("SELECT * FROM security_issues WHERE project_id = ? ORDER BY number", (project_id,)):
         issue = {"id": f"sec-{row['number']}", **{name: row[name] for name in row.keys()
                                                   if name not in ("project_id", "number")}}
-        opened = _checked_at(conn, row["opened_step_id"])
-        closed = _checked_at(conn, row["closed_step_id"]) if row["closed_step_id"] else {}
+        opened = _checked_at(conn, row["opened_step_id"], lang=lang)
+        closed = _checked_at(conn, row["closed_step_id"], lang=lang) if row["closed_step_id"] else {}
         for moment, checked in (("opened", opened), ("closed", closed)):
             issue.update({f"{moment}_{name}": checked.get(name) for name in ("sha", "repo_sha", "context")})
         issue["opened_text_steps"] = [*opened["accepted_texts"], *opened["texts"]]
         if opened["accepted_texts"]:
-            issue["opened_context"] += "; видел и тексты, принятые раньше, — из шага " + ", из шага ".join(
-                opened["accepted_texts"])
+            issue["opened_context"] += ("; also saw texts accepted earlier — from step " if lang == "en" else
+                                        "; видел и тексты, принятые раньше, — из шага ") + (
+                ", from step " if lang == "en" else ", из шага ").join(opened["accepted_texts"])
         decided = decisions.get(issue["id"], [])
         issue["concerns_reason"] = decided[-1]["reason"] if decided else None
         issue["scope_decision_event_id"] = decided[-1]["event_id"] if decided else None
@@ -1598,17 +1611,26 @@ def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, An
             if audit_checks(by_code, issue["concerns"]):
                 restored = any(said["event_id"] > closed["event_id"] and not audit_checks(by_code, said["previous"])
                                for said in decided)
-                place = _seen_before(conn, opened, closed)
+                place = _seen_before(conn, opened, closed, lang=lang)
+                restored_note = ("The previous closure counts after the owner's decision on the type; "
+                                 "no new check was made" if lang == "en" else
+                                 "Прежнее закрытие засчитано после решения владельца о типе, новой проверки не было")
+                place_note = (f"Closed on the {place}: possibly a false alarm, but the fix is not proven"
+                              if lang == "en" else
+                              f"Закрыта на {place}: возможно, это ложная тревога, но исправление не доказано")
                 issue["note"] = ". ".join([
-                    *(["Прежнее закрытие засчитано после решения владельца о типе, новой проверки не было"]
-                      if restored else []),
-                    *([f"Закрыта на {place}: возможно, это ложная тревога, но исправление не доказано"]
-                      if place else [])]) or None
+                    *([restored_note] if restored else []),
+                    *([place_note] if place else [])]) or None
             else:
                 issue["status"] = "open"
-                issue["note"] = "Прежнее закрытие не засчитано: " + (
-                    "проверяли только код, а проблема в тексте" if by_code else
-                    "проверяли только текст, а проблема есть или может быть в коде")
+                if lang == "en":
+                    issue["note"] = "The previous closure does not count: " + (
+                        "only code was checked, while the problem is in the text" if by_code else
+                        "only text was checked, while the problem is, or may be, in code")
+                else:
+                    issue["note"] = "Прежнее закрытие не засчитано: " + (
+                        "проверяли только код, а проблема в тексте" if by_code else
+                        "проверяли только текст, а проблема есть или может быть в коде")
         issues.append(issue)
         same.setdefault((issue["opened_step_id"], issue["description"]), []).append(issue["id"])
     for issue in issues:
@@ -1617,11 +1639,19 @@ def _load_issues(conn: sqlite3.Connection, project_id: str) -> list[dict[str, An
         # Версия 0.3.1 позволяла исправить тип одной из двух записей так, что другая область оставалась без проверки.
         if (any(said["concerns"] == BOTH for said in decisions.get(issue["id"], ()))
                 and len({process.area(other["concerns"]) for other in issues if other["id"] in records}) == 1):
-            place = "тексте" if process.area(issue["concerns"]) == CODE else "коде"
-            closing = issue["note"] or ("Закрыта" if issue["status"] == "closed" else "")
-            issue["note"] = (f"{closing}{'. ' if closing else ''}Владелец указал, что она есть и в {place}, но записи "
-                             "об этом нет, и проверки никто не потребует. Вернёт запись команда issue-type с "
-                             "--concerns both")
+            closing = issue["note"] or (("Closed" if lang == "en" else "Закрыта")
+                                       if issue["status"] == "closed" else "")
+            # «both» — решение владельца: записи второй области нет, и проверки никто не потребует.
+            if lang == "en":
+                place = "text" if process.area(issue["concerns"]) == CODE else "code"
+                message = (f"The owner said it is also in the {place}, but there is no record of that, and "
+                           "no check will be required. The issue-type command with --concerns both "
+                           "restores the record")
+            else:
+                place = "тексте" if process.area(issue["concerns"]) == CODE else "коде"
+                message = (f"Владелец указал, что она есть и в {place}, но записи об этом нет, и проверки "
+                           "никто не потребует. Вернёт запись команда issue-type с --concerns both")
+            issue["note"] = f"{closing}{'. ' if closing else ''}{message}"
     return issues
 
 
@@ -1659,12 +1689,15 @@ def _issue(conn: sqlite3.Connection, project_id: str, issue_id: str) -> dict[str
     raise ValidationError(f"issue: проблемы {issue_id} в этом проекте нет. Список — в выводе status.")
 
 
-def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
+def _checked_at(conn: sqlite3.Connection, step_id: str, lang: str = "ru") -> dict[str, Any]:
     """Что проверяли на шаге: где именно, результаты каких шагов, SHA кода и состояние репозитория.
 
     У текста своего SHA нет. ``repo_sha`` — коммит, с которым его сверяли, а не SHA самого текста.
     ``texts`` — шаги с проверенными текстами, ``accepted_texts`` — с принятыми раньше: их только показали.
+    ``lang`` меняет только язык сгенерированного описания: им пользуется промпт, а данные
+    шагов и ответов остаются как есть.
     """
+    en = lang == "en"
     event = conn.execute("SELECT id, mission_id, stage_from, details_json FROM events WHERE answer_step_id = ?",
                          (step_id,)).fetchone()
     details = json.loads(event["details_json"])
@@ -1675,43 +1708,57 @@ def _checked_at(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:
         # Feedback на планировании не проверял код или текст карточки. Не
         # пытаться читать audited_step_id/сha, которых в этом событии нет.
         mission = conn.execute("SELECT base_sha FROM missions WHERE id = ?", (event["mission_id"],)).fetchone()
-        role, repo_sha, results, passed = "планирование миссии", mission["base_sha"], [], []
+        role, repo_sha, results, passed = ("mission planning" if en else "планирование миссии"), \
+            mission["base_sha"], [], []
     elif event["stage_from"] == process.EXECUTOR:
         # Исполнитель описывает собственный результат; audited_step_id есть
         # только у следующего (аудиторского) шага.
-        role, results = "результат исполнителя", [details]
+        role, results = ("executor result" if en else "результат исполнителя"), [details]
         repo_sha = details.get("sha") or details.get("base_sha")
     elif event["stage_from"] == process.FINAL:
-        role, repo_sha, results, passed = "итоговая приёмка", details["sha"], passed, []
+        role, repo_sha, results, passed = ("final acceptance" if en else "итоговая приёмка"), \
+            details["sha"], passed, []
     else:
-        role, results = "проверка", [details]
+        role, results = ("check" if en else "проверка"), [details]
         repo_sha = details["sha"] or json.loads(conn.execute(
             "SELECT details_json FROM events WHERE answer_step_id = ?",
             (details["audited_step_id"],)).fetchone()["details_json"]).get("base_sha")
     sha = _code_sha(results)
     described = [
-        f"карточка {result['card_id']}, попытка {result['attempt']} — "
-        f"{'SHA ' + result['sha'] if result['sha'] else 'текст'} из шага "
-        f"{result.get('audited_step_id', step_id)}"
+        (f"card {result['card_id']}, attempt {result['attempt']} — "
+         f"{'SHA ' + result['sha'] if result['sha'] else 'text'} from step "
+         f"{result.get('audited_step_id', step_id)}") if en else
+        (f"карточка {result['card_id']}, попытка {result['attempt']} — "
+         f"{'SHA ' + result['sha'] if result['sha'] else 'текст'} из шага "
+         f"{result.get('audited_step_id', step_id)}")
         for result in results]
     if sha is None and repo_sha:
-        described.append(f"состояние репозитория для сверки — {repo_sha}")
+        described.append(f"repository state for comparison — {repo_sha}" if en else
+                         f"состояние репозитория для сверки — {repo_sha}")
     texts, accepted_texts = ([item.get("audited_step_id", step_id) for item in items if not item["sha"]]
                              for items in (results, passed))
     return {"event_id": event["id"], "sha": sha, "repo_sha": repo_sha, "texts": texts, "accepted_texts": accepted_texts,
             "step_ids": [*(item.get("audited_step_id", step_id) for item in results), step_id],
-            "context": f"миссия {event['mission_id']}, {role} на шаге {step_id}: {'; '.join(described)}"}
+            "context": (f"mission {event['mission_id']}, {role} at step {step_id}: {'; '.join(described)}"
+                        if en else
+                        f"миссия {event['mission_id']}, {role} на шаге {step_id}: {'; '.join(described)}")}
 
 
-def _seen_before(conn: sqlite3.Connection, opened: dict[str, Any], closed: dict[str, Any]) -> str | None:
+def _seen_before(conn: sqlite3.Connection, opened: dict[str, Any], closed: dict[str, Any],
+                 lang: str = "ru") -> str | None:
     """Где закрыли проблему, если то же самое видел уже нашедший её: на том же коммите или таком же тексте."""
+    en = lang == "en"
     if closed["sha"]:
-        return "том же коммите, где её нашли" if closed["sha"] == opened["repo_sha"] else None
+        return ("same commit where it was found" if en else "том же коммите, где её нашли") \
+            if closed["sha"] == opened["repo_sha"] else None
     checked, shown, now = ({_payload(conn, step_id)["result_text"] for step_id in step_ids}
                            for step_ids in (opened["texts"], opened["accepted_texts"], closed["texts"]))
     if now <= checked:
-        return "том же тексте, где её нашли"
-    return "тексте, который приняли ещё до того, как её нашли" if now <= shown else None
+        return "same text where it was found" if en else "том же тексте, где её нашли"
+    if now <= shown:
+        return "text accepted before it was found" if en else \
+            "тексте, который приняли ещё до того, как её нашли"
+    return None
 
 
 def _payload(conn: sqlite3.Connection, step_id: str) -> dict[str, Any]:

@@ -1,10 +1,10 @@
 {
   "type": "clarification_answer",
-  "project_id": "<<ЗАПОЛНИ: id проекта из промпта>>",
-  "mission_id": "<<ЗАПОЛНИ: id миссии из промпта>>",
-  "step_id": "<<ЗАПОЛНИ: step_id из промпта>>",
+  "project_id": "<<ЗАПОЛНИ: id of the project from the prompt>>",
+  "mission_id": "<<ЗАПОЛНИ: id of the mission from the prompt>>",
+  "step_id": "<<ЗАПОЛНИ: step_id from the prompt>>",
   "card_id": "card-1",
   "attempt": 1,
-  "answer": "<<ЗАПОЛНИ: ответ на вопрос аудитора>>",
+  "answer": "<<ЗАПОЛНИ: the answer to the auditor's question>>",
   "tool_feedback": []
 }

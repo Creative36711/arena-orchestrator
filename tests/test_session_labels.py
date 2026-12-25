@@ -26,13 +26,13 @@ class TestLabelLifecycle(StoreTestCase):
         created = self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a")
         self.assertEqual((created["role"], created["session_label"]), ("reviewer", None))
         prompt = self.store.next_prompt("proj-a")
-        self.assertNotIn("Метка сессии", prompt)
-        self.assertNotIn("Чаты Arena", prompt)
+        self.assertNotIn("Session label", prompt)
+        self.assertNotIn("Arena chats", prompt)
         status = self.store.status("proj-a")
         self.assertEqual((status["mission"]["session_label"], status["session_labels"]), (None, []))
         self.assertEqual(status["next_action"], "Передайте Reviewer промпт из команды prompt.")
         while self.store.status("proj-a")["mission"]["status"] == "active":
-            self.assertNotIn("Метка сессии", self.store.next_prompt("proj-a"))
+            self.assertNotIn("Session label", self.store.next_prompt("proj-a"))
             applied = self.apply()
             if applied["status"] != "completed":
                 self.assertIsNone(applied["session_label"])
@@ -55,7 +55,7 @@ class TestLabelLifecycle(StoreTestCase):
         self.assertIn("не заменяет step_id", rev["note"])
         self.assertIn("не создаёт и не переименовывает чаты Arena", rev["next_action"])
         plan_prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Метка сессии: ORC-REV-01 (справочная: проект proj-a, роль reviewer, шаг 1)\n", plan_prompt)
+        self.assertIn("Session label: ORC-REV-01 (reference only: project proj-a, role reviewer, step 1)\n", plan_prompt)
 
         # 2. Executor, карточка card-1, попытка 1.
         exe1_pos = self.apply(cards=[card("card-1"), card("card-2", code_change=False)])
@@ -66,10 +66,10 @@ class TestLabelLifecycle(StoreTestCase):
                           exe1["card_id"], exe1["attempt"]),
                          ("ORC-EXE-01", "executor", exe1_id, 2, "card-1", 1))
         exe1_prompt = self.store.next_prompt("proj-a")
-        self.assertIn(f"Метка сессии: ORC-EXE-01 (справочная: проект proj-a, роль executor, шаг 2, карточка card-1, попытка 1)\n",
+        self.assertIn(f"Session label: ORC-EXE-01 (reference only: project proj-a, role executor, step 2, card card-1, attempt 1)\n",
                       exe1_prompt)
-        self.assertIn(f"Шаг (step_id): {exe1_id}\n", exe1_prompt)
-        self.assertIn("Чаты Arena владелец создаёт и подписывает сам.", exe1_prompt)
+        self.assertIn(f"Step (step_id): {exe1_id}\n", exe1_prompt)
+        self.assertIn("Arena chats are created and named by the owner.", exe1_prompt)
 
         # 3. Auditor, карточка card-1, попытка 1.
         aud1_pos = self.apply(summary="ОПРАВДАНИЕ")
@@ -79,10 +79,11 @@ class TestLabelLifecycle(StoreTestCase):
         self.assertEqual((aud1["label"], aud1["role"], aud1["step_id"], aud1["card_id"], aud1["attempt"]),
                          ("ORC-AUD-01", "auditor", aud1_id, "card-1", 1))
         aud1_prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Метка сессии: ORC-AUD-01 (справочная: проект proj-a, роль auditor, шаг 3, карточка card-1, попытка 1)\n",
+        self.assertIn("Session label: ORC-AUD-01 (reference only: project proj-a, role auditor, step 3, card card-1, attempt 1)\n",
                       aud1_prompt)
-        self.assertIn("не подтверждает личность, независимость аудитора или выполнение работы и не заменяет step_id",
-                      aud1_prompt)
+        self.assertIn("it does not confirm identity, auditor independence or that the work was done, "
+                      "and it never replaces step_id",
+                      " ".join(aud1_prompt.split()))
         self.assertNotIn("ОПРАВДАНИЕ", aud1_prompt)
 
         # 4. Rework -> Executor, карточка card-1, попытка 2.
@@ -91,13 +92,13 @@ class TestLabelLifecycle(StoreTestCase):
         exe2 = self.store.set_session_label("proj-a", "executor", label="ORC-EXE-02", attempt=2)
         self.assertEqual((exe2["label"], exe2["step_id"], exe2["attempt"], exe2["card_id"]),
                          ("ORC-EXE-02", exe2_id, 2, "card-1"))
-        self.assertIn("попытка 2)\n", self.store.next_prompt("proj-a"))
+        self.assertIn("attempt 2)\n", self.store.next_prompt("proj-a"))
 
         # 5. Clarification -> Reviewer, карточка card-1, попытка 2 -> снова Auditor, карточка card-1, попытка 2.
         aud2_pos = self.apply()
         clar_pos = self.apply(**QUESTION)
         self.store.set_session_label("proj-a", "reviewer", label="ORC-REV-Q1", attempt=2)
-        self.assertIn("роль reviewer, шаг 6, карточка card-1, попытка 2)",
+        self.assertIn("role reviewer, step 6, card card-1, attempt 2)",
                       self.store.next_prompt("proj-a"))
         reaud_pos = self.apply()
         self.assertNotEqual(reaud_pos["step_id"], aud2_pos["step_id"])
@@ -111,7 +112,7 @@ class TestLabelLifecycle(StoreTestCase):
         fin_pos = self.apply()
         fin = self.store.set_session_label("proj-a", "reviewer", label="ORC-REV-FIN")
         self.assertEqual((fin["role"], fin["card_id"], fin["attempt"]), ("reviewer", None, None))
-        self.assertIn("роль reviewer, шаг 10)", self.store.next_prompt("proj-a"))
+        self.assertIn("role reviewer, step 10)", self.store.next_prompt("proj-a"))
 
         # 7. Завершение миссии: метки сохраняются в состоянии, истории и label-show.
         done = self.apply()
@@ -138,7 +139,7 @@ class TestLabelLifecycle(StoreTestCase):
         assigned = self.store.set_session_label("proj-a", "executor", label="ORC-EXE-02")
         self.assertEqual(assigned["step_id"], step_id)
 
-        # status показывает метку, роль и справочный характер.
+        # status показывает метку, role и справочный характер.
         status = self.store.status("proj-a")
         self.assertEqual(status["mission"]["role"], "executor")
         self.assertEqual(status["mission"]["session_label"]["label"], "ORC-EXE-02")
@@ -148,7 +149,7 @@ class TestLabelLifecycle(StoreTestCase):
         # Повторный prompt стабилен и содержит метку.
         p1, p2 = self.store.next_prompt("proj-a"), self.store.next_prompt("proj-a")
         self.assertEqual(p1, p2)
-        self.assertIn("Метка сессии: ORC-EXE-02", p1)
+        self.assertIn("Session label: ORC-EXE-02", p1)
 
         # Применённый ответ переходит к новому шагу без наследования метки; старый шаг хранит метку в history.
         applied = self.apply(summary="Секрет объяснения")
@@ -169,7 +170,7 @@ class TestLabelLifecycle(StoreTestCase):
         self.store.explain_issue("proj-a", "sec-1", "Отозван")
         self.assertEqual(self.store.status("proj-a")["mission"]["session_label"]["label"], "ORC-EXE-02b")
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Метка сессии: ORC-EXE-02b", prompt)
+        self.assertIn("Session label: ORC-EXE-02b", prompt)
         self.assertIn("Токен в логе", prompt)
         self.assertIn("Отозван", prompt)
         self.assertEqual(self.store.status("proj-a")["mission"]["step_id"], exec2["step_id"])
@@ -220,13 +221,13 @@ class TestLabelLifecycle(StoreTestCase):
         self.assertEqual((renamed["label"], renamed["previous_label"]), ("ORC-EXE-02", "ORC-EXE-01"))
         self.assertIn("изменена с ORC-EXE-01 на ORC-EXE-02", renamed["next_action"])
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Метка сессии: ORC-EXE-02", prompt)
+        self.assertIn("Session label: ORC-EXE-02", prompt)
         self.assertNotIn("ORC-EXE-01", prompt)
 
         cleared = self.store.set_session_label("proj-a", "executor", clear=True)
         self.assertEqual((cleared["label"], cleared["previous_label"]), (None, "ORC-EXE-02"))
         self.assertIn("ORC-EXE-02 снята", cleared["next_action"])
-        self.assertNotIn("Метка сессии", self.store.next_prompt("proj-a"))
+        self.assertNotIn("Session label", self.store.next_prompt("proj-a"))
         self.assertIsNone(self.store.status("proj-a")["mission"]["session_label"])
         self.assertEqual(self.store.status("proj-a")["session_labels"], [])
         self.assertIsNone(self.store.step_history("proj-a", step_id)["session_label"])
@@ -486,14 +487,14 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                 before_prompt = store.next_prompt(project)
                 self.assertIsNone(before_status["mission"]["session_label"])
                 self.assertEqual(before_status["session_labels"], [])
-                self.assertNotIn("Метка сессии", before_prompt)
+                self.assertNotIn("Session label", before_prompt)
 
                 # Назначение метки добавляет только событие в events и сохраняет все прежние строки.
                 old_step_id = before_status["mission"]["step_id"]
                 stale_answer = fill(before_prompt)
                 assigned = store.set_session_label(project, role, label=label)
                 self.assertEqual((assigned["label"], assigned["step_id"]), (label, old_step_id))
-                self.assertIn(f"Метка сессии: {label}", store.next_prompt(project))
+                self.assertIn(f"Session label: {label}", store.next_prompt(project))
                 for table, old_rows in before_tables.items():
                     if table == "events":
                         self.assertEqual(self.table_rows(db, "events")[len(old_rows):][0]["event_type"],
@@ -544,7 +545,7 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                 self.assertEqual((assigned["label"], assigned["role"]), (label, role))
                 self.assertEqual(store.session_labels(project, label=label)["session_label"]["label"], label)
                 prompt = store.next_prompt(project)
-                self.assertIn(f"Метка сессии: {label}", prompt)
+                self.assertIn(f"Session label: {label}", prompt)
                 if name == "v021":
                     # Метка на шаге аудитора не обходит незакрытую проблему sec-1 типа unclear из 0.2.1.
                     blocked = {**fill(prompt),
@@ -617,7 +618,7 @@ class TestSessionLabelsCliAndConcurrency(TempDirTestCase):
         saved = self.dir / "промпт.txt"
         self.assertEqual(self.ok_json(db, "prompt", "--out", saved), {"saved": str(saved)})
         text = saved.read_text(encoding="utf-8-sig")
-        self.assertIn("Метка сессии: ORC-REV-01 (справочная: проект proj-a, роль reviewer, шаг 1)", text)
+        self.assertIn("Session label: ORC-REV-01 (reference only: project proj-a, role reviewer, step 1)", text)
         self.assertIn("Żółw и ёж", text)
 
         # Пустые аргументы и неверный ввод не означают значений по умолчанию.

@@ -51,6 +51,11 @@ SESSION_LABEL_NOTE = (
     "Метка — только справочная пометка владельца для поиска сессии: "
     "она не подтверждает личность, независимость аудитора или выполнение работы и не заменяет step_id."
 )
+# Тот же смысл для английского промпта: смысл метки не зависит от языка инструкций.
+SESSION_LABEL_NOTE_EN = (
+    "The label is only the owner's reference mark for finding a session: "
+    "it does not confirm identity, auditor independence or that the work was done, and it never replaces step_id."
+)
 SESSION_LABEL_SCOPE_NOTE = (
     "Метки сессий — только справочные пометки владельца для поиска чатов Arena; "
     "оркестратор не создаёт и не переименовывает чаты, а метки не подтверждают "

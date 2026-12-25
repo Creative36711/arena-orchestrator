@@ -62,18 +62,23 @@ def fingerprint(payload: dict[str, Any]) -> str:
 
 # --- шаблоны -----------------------------------------------------------------------
 
-def proposal_template(envelope: dict[str, Any]) -> dict[str, Any]:
+def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> dict[str, Any]:
+    card = {
+        "id": "card-1",
+        "title": placeholder("короткий заголовок в одну строку"),
+        "description": placeholder("что сделать"),
+        "criteria": [placeholder("проверяемый критерий")],
+        "code_change": placeholder("true или false"),
+    }
+    if parallel:
+        # Заглушка одним элементом заставляет Reviewer решить явно: список id
+        # зависимостей или пустой список для независимой карточки.
+        card["depends_on"] = [placeholder("id карточек, которые должны быть приняты раньше, или [] для независимой")]
     return {
         "type": "mission_proposal",
         **envelope,
         "goal": placeholder("цель миссии по запросу владельца, без расширения"),
-        "cards": [{
-            "id": "card-1",
-            "title": placeholder("короткий заголовок в одну строку"),
-            "description": placeholder("что сделать"),
-            "criteria": [placeholder("проверяемый критерий")],
-            "code_change": placeholder("true или false"),
-        }],
+        "cards": [card],
         "tool_feedback": [],
     }
 
@@ -147,8 +152,9 @@ def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tuple[str, ...]) -> dict[str, Any]:
-    return {
+def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tuple[str, ...], *,
+                   parallel: bool = False) -> dict[str, Any]:
+    template = {
         "type": "final_acceptance",
         **envelope,
         "decision": placeholder("accept или reject"),
@@ -164,6 +170,15 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         "critical_security_issues": _new_issues_template(concerns),
         "tool_feedback": [],
     }
+    if parallel:
+        # Явная интеграция: программа отдельные принятые SHA не собирает и не
+        # проверяет отсутствие конфликтов по словам агентов.
+        template["integrated_sha"] = placeholder(
+            "полный SHA интегрированного коммита: null при reject или если код не менялся")
+        template["integration_basis"] = placeholder(
+            "как результаты карточек интегрированы вручную, как проверены конфликты "
+            "и какие проверки запущены на интегрированном результате")
+    return template
 
 
 # --- проверка ------------------------------------------------------------------------
@@ -189,22 +204,69 @@ def read_envelope(payload: Any) -> dict[str, str]:
 def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
     require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback"}, "mission_proposal")
     goal = require_text(payload["goal"], "goal")
-    raw_cards = require_objects(payload["cards"], "cards",
-                                {"id", "title", "description", "criteria", "code_change"})
+    if not isinstance(payload["cards"], list):
+        raise ValidationError("cards: ожидается список объектов")
+    raw_cards = payload["cards"]
     if not raw_cards:
         raise ValidationError("cards: ожидается хотя бы одна карточка")
-    cards = [
-        {
-            "id": require_id(card["id"], f"cards[{index}].id"),
-            "title": require_line(card["title"], f"cards[{index}].title"),
-            "description": require_text(card["description"], f"cards[{index}].description"),
-            "criteria": require_texts(card["criteria"], f"cards[{index}].criteria", allow_empty=False),
-            "code_change": require_bool(card["code_change"], f"cards[{index}].code_change"),
+    cards = []
+    for index, card in enumerate(raw_cards):
+        where = f"cards[{index}]"
+        # depends_on необязателен для совместимости: старые ответы его не содержат
+        # и означают отсутствие зависимостей. Режим миссии проверяет process.
+        require_keys(card, {"id", "title", "description", "criteria", "code_change"},
+                     {"depends_on"}, where)
+        parsed = {
+            "id": require_id(card["id"], f"{where}.id"),
+            "title": require_line(card["title"], f"{where}.title"),
+            "description": require_text(card["description"], f"{where}.description"),
+            "criteria": require_texts(card["criteria"], f"{where}.criteria", allow_empty=False),
+            "code_change": require_bool(card["code_change"], f"{where}.code_change"),
         }
-        for index, card in enumerate(raw_cards)
-    ]
+        if "depends_on" in card:
+            parsed["depends_on"] = _read_depends_on(card["depends_on"], where, parsed["id"])
+        cards.append(parsed)
     _require_unique([card["id"] for card in cards], "cards: id карточек")
+    _require_valid_dependencies(cards)
     return {"goal": goal, "cards": cards}
+
+
+def _read_depends_on(value: Any, where: str, own_id: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValidationError(f"{where}.depends_on: ожидается список id карточек")
+    deps = [require_id(item, f"{where}.depends_on[{index}]") for index, item in enumerate(value)]
+    _require_unique(deps, f"{where}.depends_on")
+    if own_id in deps:
+        raise ValidationError(f"{where}.depends_on: карточка не может зависеть от самой себя")
+    return deps
+
+
+def _require_valid_dependencies(cards: list[dict[str, Any]]) -> None:
+    """Зависимости должны ссылаться на карточки плана и не образовывать цикл."""
+    ids = {card["id"] for card in cards}
+    graph = {card["id"]: list(card.get("depends_on") or []) for card in cards}
+    for card in cards:
+        unknown = [dep for dep in graph[card["id"]] if dep not in ids]
+        if unknown:
+            raise ValidationError(
+                f"cards: карточка {card['id']} зависит от отсутствующих в плане: {', '.join(unknown)}")
+    visiting: set[str] = set()
+    done: set[str] = set()
+
+    def visit(card_id: str) -> None:
+        if card_id in done:
+            return
+        if card_id in visiting:
+            raise ValidationError(
+                f"cards: зависимости образуют цикл вокруг карточки {card_id}; параллельный план должен быть DAG")
+        visiting.add(card_id)
+        for dep in graph[card_id]:
+            visit(dep)
+        visiting.discard(card_id)
+        done.add(card_id)
+
+    for card_id in graph:
+        visit(card_id)
 
 
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
@@ -233,7 +295,8 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
 
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
                         audited_sha: str | None, remark_ids: list[str], open_issues: list[dict[str, Any]],
-                        concerns: tuple[str, ...], rejected_shas: list[str]) -> dict[str, Any]:
+                        concerns: tuple[str, ...], rejected_shas: list[str],
+                        already_closed_issues: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                             "critical_security_issues", "resolved_security_issues"},
                  {"sha", "clarification_question", "unavailable_commits", "tool_feedback"}, "auditor_result")
@@ -290,9 +353,12 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
 
 
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
-                          concerns: tuple[str, ...]) -> dict[str, Any]:
-    require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"},
-                 {"tool_feedback"}, "final_acceptance")
+                          concerns: tuple[str, ...], parallel: bool = False, has_code: bool = False,
+                          base_sha: str | None = None,
+                          accepted_code_shas: Iterable[str] = ()) -> dict[str, Any]:
+    extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
+    require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
+                 | extra_required, {"tool_feedback"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",
@@ -305,6 +371,8 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
         require_text(item["basis"], f"{where}.basis")
     remarks = require_texts(payload["remarks"], "remarks", allow_empty=True)
     critical = _read_new_issues(payload["critical_security_issues"], concerns)
+    integration = _read_integration(payload, decision, parallel=parallel, has_code=has_code,
+                                    base_sha=base_sha, accepted_code_shas=accepted_code_shas)
 
     if decision == "accept":
         if critical or open_issue_ids:
@@ -324,6 +392,39 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
 
 
 # --- общие части проверок ---------------------------------------------------------------
+
+def _read_integration(payload: dict[str, Any], decision: str, *, parallel: bool, has_code: bool,
+                      base_sha: str | None, accepted_code_shas: Iterable[str]) -> dict[str, Any]:
+    """Явная интеграция параллельных результатов — отдельное утверждение Reviewer.
+
+    Программа SHA не проверяет по репозиторию, но не принимает под видом
+    интегрированного коммита базу миссии или (при нескольких кодовых карточках)
+    SHA отдельной карточки: объединение нужно собрать и проверить вручную.
+    """
+    if not parallel:
+        return {}
+    basis = require_text(payload["integration_basis"], "integration_basis")
+    raw_sha = payload.get("integrated_sha")
+    accepted = [sha.lower() for sha in accepted_code_shas if sha]
+    if decision == "accept" and has_code:
+        sha = require_sha(raw_sha, "integrated_sha")
+        if base_sha is not None and sha == base_sha.lower():
+            raise ValidationError(
+                "integrated_sha: это базовый SHA миссии, изменений карточек в нём нет. "
+                "Соберите интегрированный коммит вручную и укажите его полный SHA")
+        if len(accepted) > 1 and sha in accepted:
+            raise ValidationError(
+                "integrated_sha: это принятый результат отдельной карточки, а не интеграция всех "
+                "результатов. В параллельной миссии интегрированный коммит Reviewer собирает вручную "
+                "(слияние/cherry-pick принятых веток, проверка конфликтов) и проверяет целиком")
+    elif decision == "accept" and not has_code and raw_sha is not None:
+        raise ValidationError(
+            "integrated_sha: карточки с изменением кода в миссии нет, укажите null; "
+            "как тексты объединены в итоговый результат, опишите в integration_basis")
+    else:
+        sha = require_sha(raw_sha, "integrated_sha") if raw_sha is not None else None
+    return {"integrated_sha": sha, "integration_basis": basis}
+
 
 def _check_card(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> None:
     if payload["card_id"] != card["id"]:

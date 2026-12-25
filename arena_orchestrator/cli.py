@@ -70,10 +70,18 @@ def build_parser() -> argparse.ArgumentParser:
     goal.add_argument("--goal", help="цель миссии — запрос владельца")
     goal.add_argument("--goal-file", metavar="ФАЙЛ", help="файл с целью миссии")
     command.add_argument("--base-sha", required=True, help="полный SHA коммита, от которого начинается работа")
+    command.add_argument("--parallel", action="store_true",
+                         help="явно включить параллельный режим: независимые карточки выполняются "
+                              "одновременно, зависимые открываются после pass своих зависимостей")
     command.add_argument("--id", help="id миссии; без него создаётся случайный")
 
-    command = commands.add_parser("prompt", help="показать промпт текущего шага")
+    command = commands.add_parser("prompt", help="показать промпт текущего или выбранного шага")
     _allow_project(command)
+    which = command.add_mutually_exclusive_group()
+    which.add_argument("--step", metavar="ID",
+                       help="id открытого шага; в параллельной миссии выбирает, чей промпт показать")
+    which.add_argument("--card", metavar="ID",
+                       help="id карточки; в параллельной миссии выбирает её открытый шаг")
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить промпт в новый файл UTF-8")
 
     command = commands.add_parser("apply", help="применить JSON-ответ агента; проект и шаг указаны в самом ответе")
@@ -234,7 +242,7 @@ def _run(args: argparse.Namespace) -> Any:
         return store.select_project(args.project_id)
     if args.command == "new-mission":
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
-        return store.new_mission(args.project, goal, args.base_sha, args.id)
+        return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel)
     if args.command == "apply":
         return store.apply_result(parse_json(_read_answer(args)))
     if args.command == "pause":
@@ -275,7 +283,10 @@ def _run(args: argparse.Namespace) -> Any:
         return store.status(project_id)
     if args.command == "label-show":
         return store.session_labels(project_id, step_id=args.step, label=args.label)
-    result = _history(store, project_id, args) if args.command == "history" else store.next_prompt(project_id)
+    if args.command == "history":
+        result = _history(store, project_id, args)
+    else:
+        result = store.next_prompt(project_id, step_id=args.step, card_id=args.card)
     return result if args.out is None else _save(_as_text(result), args.out)
 
 

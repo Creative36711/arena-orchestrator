@@ -441,7 +441,7 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
 
     def test_existing_databases_support_joint_labels_and_feedback(self):
         for name, sql, project, role, migrate in (
-                ("v030", SAME_SCHEMA_SQL, "named-code", "auditor", False),
+                ("v030", SAME_SCHEMA_SQL, "named-code", "auditor", True),
                 ("v021", PREVIOUS_SQL, "open", "auditor", True)):
             with self.subTest(database=name):
                 db = self.load_sql(sql, f"joint-{name}")
@@ -463,7 +463,7 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                 self.assertEqual(len(store.list_feedback(project)["items"]), 1)
                 self.assertEqual(store.session_labels(project, label=label)["session_label"]["label"], label)
 
-    def test_existing_0_3_0_and_0_3_1_databases_keep_all_data_and_support_labels_without_migration(self):
+    def test_existing_0_3_0_and_0_3_1_databases_keep_all_data_and_support_labels_after_migration(self):
         for name, sql, project, role, label in (
                 ("v030", SAME_SCHEMA_SQL, "named-code", "auditor", "NC-AUD-01"),
                 ("v031", EXPLAINED_SQL, "lost", "auditor", "LOST-AUD-01")):
@@ -473,9 +473,13 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                 before_tables = {table: self.table_rows(db, table)
                                  for table in ("projects", "missions", "steps", "answers", "events", "security_issues")}
 
-                # Миграция не требуется и ничего не меняет.
-                self.assertEqual(database.migrate(db), {"migrated": False, "database": str(db)})
-                self.assertEqual(dump(db), before_dump)
+                # Штатная миграция с копией: данные прежних строк не меняются,
+                # у миссий появляется только execution_mode='sequential'.
+                report = database.migrate(db)
+                self.assertTrue(report["migrated"])
+                self.assertEqual(dump(report["backup"]), before_dump)
+                before_tables["missions"] = [{**row, "execution_mode": "sequential"}
+                                             for row in before_tables["missions"]]
 
                 store = Store(db)
                 before_status = store.status(project)
@@ -556,6 +560,9 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                                           for row in current], old_rows)
                     elif table == "security_issues" and name == "v021":
                         self.assertEqual([{k: v for k, v in row.items() if k not in ("concerns", "concerns_reason")}
+                                          for row in current], old_rows)
+                    elif table == "missions":
+                        self.assertEqual([{k: v for k, v in row.items() if k != "execution_mode"}
                                           for row in current], old_rows)
                     else:
                         self.assertEqual(current, old_rows)

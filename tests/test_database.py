@@ -415,6 +415,7 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
         self.assertEqual(sorted(files_in(self.dir)), sorted([self.db.name, os.path.basename(self.report["backup"])]))
         old["security_issues"] = [{**row, "concerns": "unclear", "concerns_reason": None}
                                   for row in old["security_issues"]]
+        old["missions"] = [{**row, "execution_mode": "sequential"} for row in old["missions"]]
         self.assertEqual({table: self.rows(self.db, table) for table in tables}, old)
         # Открыты и те, что 0.2.1 закрыла проверкой текста: кода она не видела. migrate называет ровно их.
         self.assertEqual(self.issues(store), {
@@ -480,7 +481,8 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
 
 
 class TestDatabaseOf030(TempDirTestCase):
-    """База настоящей версии 0.3.0. Схема та же: обновлять её не нужно, начатые миссии продолжаются.
+    """База настоящей версии 0.3.0 (схема 3). Сначала штатная migrate с резервной копией;
+    начатые миссии продолжаются как последовательные (режим им задаёт DEFAULT 'sequential').
 
     named-text — проблему в коде аудитор назвал «text», её закрыла проверка текста, миссия ждёт приёмки;
     named-code — утечку в тексте аудитор назвал «code», в следующей миссии её проверяет аудит кода;
@@ -491,6 +493,7 @@ class TestDatabaseOf030(TempDirTestCase):
         super().setUp()
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript(SAME_SCHEMA_SQL)
+        self.assertTrue(database.migrate(self.db)["migrated"])
         self.store = Store(self.db)
 
     def go(self, project, **changes):
@@ -551,6 +554,7 @@ class TestDatabaseOf031(TempDirTestCase):
         super().setUp()
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript(EXPLAINED_SQL)
+        self.assertTrue(database.migrate(self.db)["migrated"])
         self.store = Store(self.db)
 
     def issue(self, project, number):

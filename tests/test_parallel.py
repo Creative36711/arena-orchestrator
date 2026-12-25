@@ -119,7 +119,7 @@ class TestParallelPlanning(ParallelCase):
         with self.assertRaisesRegex(StateError, "не приняты зависимости b"):
             self.prompt_for("c")
         prompt_b = self.prompt_for("b")
-        self.assertIn("Зависимости этой карточки: a", prompt_b)
+        self.assertIn("Dependencies of this card: a", prompt_b)
 
         self.accept_card("b")
         self.assertIn("c", {step["card_id"] for step in self.open_steps()})
@@ -408,7 +408,7 @@ class TestParallelFinalIntegration(ParallelCase):
     def test_final_requires_a_distinct_integrated_commit(self):
         sha_a = self.finish_two_code_cards()
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("программа принятые SHA не собирала", prompt)
+        self.assertIn("the program did not assemble the accepted SHAs", prompt)
         self.assert_answer_refused(
             fill(prompt, integrated_sha=sha_a, integration_basis="слияние выполнено"), "отдельной карточки")
         self.assert_answer_refused(
@@ -458,9 +458,9 @@ class TestParallelLabelsAndStatus(ParallelCase):
             self.store.set_session_label("proj-a", "executor", label="ORC-EXE-01")
         self.store.set_session_label("proj-a", "executor", label="ORC-A-01", step_id=steps["a"])
         self.store.set_session_label("proj-a", "executor", label="ORC-B-01", step_id=steps["b"])
-        self.assertIn("Метка сессии: ORC-A-01", self.prompt_for("a"))
+        self.assertIn("Session label: ORC-A-01", self.prompt_for("a"))
         self.assertNotIn("ORC-B-01", self.prompt_for("a"))
-        self.assertIn("Метка сессии: ORC-B-01", self.prompt_for("b"))
+        self.assertIn("Session label: ORC-B-01", self.prompt_for("b"))
         labels = self.store.session_labels("proj-a")["session_labels"]
         self.assertEqual({item["card_id"]: item["label"] for item in labels},
                          {"a": "ORC-A-01", "b": "ORC-B-01"})
@@ -498,10 +498,10 @@ class TestParallelCli(ParallelCase):
         self.assertIn("--card", refused.stderr)
         by_card = run_cli(db, "prompt", "--project", "proj-a", "--card", "b")
         self.assertEqual((by_card.returncode, by_card.stderr), (0, ""))
-        self.assertIn("Карточка: b", by_card.stdout)
+        self.assertIn("Card: b", by_card.stdout)
         step_a = next(s["step_id"] for s in status["mission"]["open_steps"] if s["card_id"] == "a")
         by_step = run_cli(db, "prompt", "--project", "proj-a", "--step", step_a)
-        self.assertIn(f"Шаг (step_id): {step_a}", by_step.stdout)
+        self.assertIn(f"Step (step_id): {step_a}", by_step.stdout)
 
 
 class TestParallelMigration(TempDirTestCase):

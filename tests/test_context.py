@@ -134,8 +134,8 @@ class TestClosedIssues(ContextTestCase):
         self.apply()
         prompts.append(self.store.next_prompt("proj-a"))
         for prompt in prompts:  # итоговой приёмке и аудитору следующей миссии
-            self.assertIn(f"(всего {total}):\n| sec-1 (касается кода — со слов агента): 1-я проблема", prompt)
-            self.assertIn(f"последние {FULL_CLOSED}, остальные 15 — одной строкой", prompt)
+            self.assertIn(f"(total {total}):\n| sec-1 (affects code — by the agent's word): 1-я проблема", prompt)
+            self.assertIn(f"The last {FULL_CLOSED} are shown in full, the other 15 — one line each", prompt)
             self.assertIn("history --issue <id> --for-auditor", prompt)
             lines = {number: next(line for line in prompt.splitlines() if line.startswith(f"| sec-{number} ("))
                      for number in range(1, total + 1)}
@@ -143,11 +143,11 @@ class TestClosedIssues(ContextTestCase):
                 with self.subTest(number=number):
                     self.assertIn(f"{number}-я проблема", line)
                     if number <= 15:  # место сокращения видно, и сказано, сколько всего было
-                        self.assertRegex(line, r"… \(сокращено, всего символов: \d+\)$")
+                        self.assertRegex(line, r"… \(shortened, total characters: \d+\)$")
                         self.assertLess(len(line), BRIEF_CHARS + 90)
                     else:
                         self.assertTrue(line.endswith("КОНЕЦ"))
-            self.assertEqual(prompt.count("), основание: Проверено запуском"), FULL_CLOSED)
+            self.assertEqual(prompt.count("), basis: Проверено запуском"), FULL_CLOSED)
 
     def test_note_about_a_closing_is_kept_in_the_short_form(self):
         self.start([card("text", code_change=False)])
@@ -156,8 +156,8 @@ class TestClosedIssues(ContextTestCase):
                                                        for number in range(FULL_CLOSED + 1)])
         self.apply()  # тот же текст ещё раз
         self.apply()
-        self.assertIn("| sec-1 (касается текста — со слов агента. Закрыта на том же тексте, где её нашли: возможно, "
-                      "это ложная тревога, но исправление не доказано): Ключ 0\n", self.store.next_prompt("proj-a"))
+        self.assertIn("| sec-1 (affects text — by the agent's word. Closed on the same text where it was found: "
+                      "possibly a false alarm, but the fix is not proven): Ключ 0\n", self.store.next_prompt("proj-a"))
 
     def test_short_list_is_shown_in_full(self):
         self.start()
@@ -167,8 +167,8 @@ class TestClosedIssues(ContextTestCase):
         self.apply()
         self.apply()
         prompt = self.store.next_prompt("proj-a")
-        self.assertEqual(prompt.count("), основание: Проверено запуском"), FULL_CLOSED)
-        self.assertNotIn("одной строкой", prompt)
+        self.assertEqual(prompt.count("), basis: Проверено запуском"), FULL_CLOSED)
+        self.assertNotIn("one line each", prompt)
 
 
 class TestUnavailableCommits(ContextTestCase):
@@ -178,11 +178,11 @@ class TestUnavailableCommits(ContextTestCase):
         self.assertNotIn("unavailable_commits", self.store.next_prompt("proj-a"))
         self.assert_answer_refused(self.answer(unavailable_commits=[rejected]), "сравнивать не с чем", ValidationError)
         self.apply(**REWORK)
-        self.assertIn("Уже отправленные коммиты не переписывай", self.store.next_prompt("proj-a"))
+        self.assertIn("Do not rewrite commits that are already pushed", self.store.next_prompt("proj-a"))
         self.apply()
         prompt = " ".join(self.store.next_prompt("proj-a").split())
-        for text in ("Если git отвечает «bad object»", "сервер не обязан его отдать",
-                     'назови этот SHA в "unavailable_commits"'):
+        for text in ("If git says «bad object»", "the server is not obliged to serve it",
+                     "name that SHA in \"unavailable_commits\""):
             self.assertIn(text, prompt)
         audit = self.answer()
         silent = {name: value for name, value in audit.items() if name != "unavailable_commits"}
@@ -207,7 +207,7 @@ class TestUnavailableCommits(ContextTestCase):
         self.assertNotIn("warning", compared)
         self.assertNotIn("unavailable_commits", self.store.history("proj-a")[0]["details"])
         prompt = self.store.next_prompt("proj-a")
-        self.assertEqual(prompt.count(f"которых аудитор не получил, — сравнения с ними не было:\n| - {rejected}\n"), 1)
+        self.assertEqual(prompt.count(f"Rejected commits the auditor did not receive — no comparison was made with them:\n| - {rejected}\n"), 1)
 
     def test_owner_is_warned_even_if_the_answer_stops_the_mission(self):
         self.start()

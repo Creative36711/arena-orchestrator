@@ -17,21 +17,34 @@ AUDITS = (
 # Формулировки, которые обязана нести каждая роль. Список повторён здесь намеренно:
 # пропажа правила из текста промпта не должна проходить молча.
 RULES = (
-    "какие файловые инструменты есть именно в этой среде",
-    "прочитай инструкции канала, которым будешь пользоваться, — до передачи",
-    "Не рассчитывай на конкретный сервис",
-    "обязательным такой канал не считается",
-    "не переноси через текст модели, SQL, журналы, имена файлов или собранный руками base64",
-    "предел размера и способ проверки бери из инструкций канала",
-    "сверь размер и SHA-256 на отправляющей и принимающей сторонах",
-    "Не совпало — остановись и сообщи владельцу",
-    "сначала проверь состояние: задание, файл, журнал",
-    "Повторяй, только когда исход закрыт",
-    "Не открывай публичный доступ ради передачи",
-    "не помещай секреты в данные задачи, имена файлов, журналы и ответы",
-    "Если безопасного канала нет — остановись и скажи об этом",
-    "Ответ ограничен 1 МиБ",
-    "непрерывную base64-подобную строку от 8192 символов программа отклонит",
+    "which file tools exist in this very environment",
+    "instructions of the channel you are going to use — before transferring",
+    "Do not rely on a particular service",
+    "no such channel is mandatory",
+    "Do not carry file bytes through the model's chat text, answer fields, logs or file names",
+    "Move a file through a documented channel",
+    "take that channel's size limit and integrity checks from its own instructions",
+    "A channel may store blobs in a database or other SQL storage and stay legitimate",
+    "what matters is that it is documented, that access is restricted, and that its result is checked",
+    "The program neither provides such a channel nor forbids it as a class",
+    "no service is the expected one",
+    "compare size and SHA-256 on the sending and the receiving side",
+    "If they differ, stop and tell the owner",
+    "first check the actual state: the job, the file, the log",
+    "Repeat only once the outcome is established",
+    "Do not open public access to move a file",
+    "keep access limited to those who need it",
+    "never put secrets into task data, file names, logs or answers",
+    "If there is no safe channel, stop and say so",
+    "The answer is limited to 1 MiB",
+    "rejects a continuous base64-like run of 8192 characters",
+)
+
+# Канал, который хранит вложения в базе или другом SQL-хранилище, не запрещён как класс:
+# сохраняются только настоящие ограничения (доступ, целостность, проверка исхода).
+NOT_FORBIDDEN = (
+    "A channel may store blobs in a database or other SQL storage and stay legitimate",
+    "The program neither provides such a channel nor forbids it as a class",
 )
 
 
@@ -72,13 +85,24 @@ class TestPromptRules(StoreTestCase):
         for kind, prompt in self.walk():
             parts = prompt.split("\n\n")
             with self.subTest(kind=kind):
-                blocks.update(part for part in parts if part.startswith("Файлы и инструменты:"))
-                self.assertEqual(sum(part.startswith("Файлы и инструменты:") for part in parts), 1)
+                blocks.update(part for part in parts if part.startswith("Files and tools:"))
+                self.assertEqual(sum(part.startswith("Files and tools:") for part in parts), 1)
                 # Чужой текст выводится строками «| »: правила не должны смешиваться с данными.
-                self.assertNotIn("| Файлы и инструменты:", prompt)
+                self.assertNotIn("| Files and tools:", prompt)
                 # Правила идут до шаблона ответа: агент читает их раньше, чем отвечает.
-                self.assertLess(prompt.index("Файлы и инструменты:"), prompt.index("\n{\n"))
+                self.assertLess(prompt.index("Files and tools:"), prompt.index("\n{\n"))
         self.assertEqual(len(blocks), 1)
+
+    def test_database_or_sql_channel_is_described_not_condemned(self):
+        """Канал поверх базы или SQL не запрещён: правила говорят об ограничениях, а не о сервисе."""
+        for kind, prompt in self.walk():
+            text = flat(prompt)
+            with self.subTest(kind=kind):
+                for rule in NOT_FORBIDDEN:
+                    self.assertIn(rule, text)
+                # Ни один сервис не назван обязательным или единственно верным.
+                for service in ("Google", "Drive", "Supabase", "relay", "VPN"):
+                    self.assertNotIn(service, prompt)
 
     def test_no_service_is_named_as_the_expected_channel(self):
         for kind, prompt in self.walk():

@@ -1,23 +1,23 @@
 {
   "type": "final_acceptance",
-  "project_id": "<<ЗАПОЛНИ: id проекта из промпта>>",
-  "mission_id": "<<ЗАПОЛНИ: id миссии из промпта>>",
-  "step_id": "<<ЗАПОЛНИ: step_id из промпта>>",
-  "decision": "<<ЗАПОЛНИ: accept или reject>>",
+  "project_id": "<<ЗАПОЛНИ: id of the project from the prompt>>",
+  "mission_id": "<<ЗАПОЛНИ: id of the mission from the prompt>>",
+  "step_id": "<<ЗАПОЛНИ: step_id from the prompt>>",
+  "decision": "<<ЗАПОЛНИ: accept or reject>>",
   "card_reviews": [
     {
       "card_id": "card-1",
-      "result": "<<ЗАПОЛНИ: confirmed или not_confirmed>>",
-      "basis": "<<ЗАПОЛНИ: что проверено и чем подтверждено>>"
+      "result": "<<ЗАПОЛНИ: confirmed or not_confirmed>>",
+      "basis": "<<ЗАПОЛНИ: what was checked and how it was confirmed>>"
     }
   ],
   "remarks": [
-    "<<ЗАПОЛНИ: замечание; если замечаний нет — пустой список []>>"
+    "<<ЗАПОЛНИ: a remark; if there are none — an empty list []>>"
   ],
   "critical_security_issues": [
     {
-      "description": "<<ЗАПОЛНИ: новая критичная проблема и её место; если новых нет — замени весь список на []>>",
-      "concerns": "<<ЗАПОЛНИ: чего она касается: code, text или unclear>>"
+      "description": "<<ЗАПОЛНИ: a new critical issue and where it is; if there are none, replace the whole list with []>>",
+      "concerns": "<<ЗАПОЛНИ: what it affects: code, text or unclear>>"
     }
   ],
   "tool_feedback": []

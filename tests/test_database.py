@@ -446,7 +446,7 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
     def test_formal_closing_no_longer_lets_the_mission_through(self):
         store = self.migrated()
         prompt = store.next_prompt("formal")
-        self.assertIn("| sec-1. Прежнее закрытие не засчитано: проверяли только текст", prompt)
+        self.assertIn("| sec-1. The previous closure does not count: only text was checked", prompt)
         self.refuse(store, fill(prompt), "(sec-1)")
         store.apply_result(fill(prompt, decision="reject", remarks=["Код не проверяли"]))
         self.close_on_code(store, "formal")
@@ -459,6 +459,7 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
     def test_owner_is_told_that_the_decision_makes_an_old_closing_count_again(self):
         store = self.migrated()
         counted = "Прежнее закрытие засчитано после решения владельца о типе, новой проверки не было"
+        counted_en = "The previous closure counts after the owner's decision on the type; no new check was made"
         for project, mission, issue_id, types in (
                 ("formal", "formal-2", "sec-1", ["text"]), ("mixed", "mixed-1", "sec-1", ["text"]),
                 ("mixed", "mixed-2", "sec-2", ["text", "code"])):  # последнюю закрыли на коде
@@ -475,8 +476,9 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
                              "Новой проверки не было", "Это ваше мнение, а не проверка"):
                     self.assertIn(text, said["next_action"])
         prompt = store.next_prompt("formal")
-        self.assertIn(f"| sec-1. {counted} (миссия formal-2, ", prompt)  # приёмка узнаёт об этом тоже
-        self.assertIn("Пометка «указал владелец» — его решение, а не проверка", prompt)
+        # Приёмка узнаёт об этом тоже, но её промпт английский.
+        self.assertIn(f"| sec-1. {counted_en} (mission formal-2, ", prompt)
+        self.assertIn("The mark «set by the owner» is their decision, not a check", prompt)
         self.assertEqual(store.apply_result(fill(prompt))["status"], "completed")
 
 
@@ -526,7 +528,7 @@ class TestDatabaseOf030(TempDirTestCase):
 
     def test_answer_to_a_prompt_of_030_is_still_accepted(self):
         """Промпт выдала 0.3.0, а программу обновили, пока агент отвечал. Ответ составлен по её шаблону."""
-        self.assertIn("| sec-1 (касается текста — со слов агента; ", self.store.next_prompt("named-text"))
+        self.assertIn("| sec-1 (affects text — by the agent's word; ", self.store.next_prompt("named-text"))
         accepted = self.store.apply_result({
             "type": "final_acceptance", "project_id": "named-text", "mission_id": "named-text-1",
             "step_id": "step-6-ed39065911f34f96", "decision": "accept",
@@ -575,8 +577,8 @@ class TestDatabaseOf031(TempDirTestCase):
             self.assertEqual([[event["details"]["reason"] for event in shown[words]]
                               for words in ("owner_decisions", "owner_explanations")], [decisions, explanations])
         prompt = self.store.next_prompt("explained")
-        self.assertIn("| sec-1 (касается текста — со слов агента; ", prompt)
-        self.assertIn("| sec-2 (касается текста — указал владелец; ", prompt)
+        self.assertIn("| sec-1 (affects text — by the agent's word; ", prompt)
+        self.assertIn("| sec-2 (affects text — set by the owner; ", prompt)
         self.assertEqual(dump(self.db), before)  # прежние записи только читаются иначе
         confirmed = self.store.set_issue_type("explained", "sec-1", "text", "Сверил: в коде токена нет", confirm=True)
         self.assertEqual((confirmed["concerns_reason"], confirmed["owner_explanation"]),
@@ -591,8 +593,12 @@ class TestDatabaseOf031(TempDirTestCase):
         self.assertEqual((accepted["applied"], accepted["status"]), (True, "completed"))
 
     def test_owner_is_told_about_the_record_that_031_lost(self):
+        # Владельцу status и предупреждения приходят по-русски, промпт агента — по-английски.
         lost = ("Владелец указал, что она есть и в тексте, но записи об этом нет, и проверки никто не потребует. "
                 "Вернёт запись команда issue-type с --concerns both")
+        lost_en = ("The owner said it is also in the text, but there is no record of that, and "
+                   "no check will be required. The issue-type command with --concerns both "
+                   "restores the record")
         self.assertEqual([self.issue("lost", number)["note"] for number in (1, 2)], [lost, lost])
         closed = self.store.apply_result(fill(self.store.next_prompt("lost")))
         self.assertEqual(closed["closed_security_issues"], ["sec-1", "sec-2"])
@@ -606,18 +612,22 @@ class TestDatabaseOf031(TempDirTestCase):
 
     def test_auditor_is_warned_about_the_lost_record_while_it_is_open(self):
         """Пока запись с потерянной областью открыта, аудитор обязан видеть предупреждение в промпте."""
+        # Владельцу status и предупреждения приходят по-русски, промпт агента — по-английски.
         lost = ("Владелец указал, что она есть и в тексте, но записи об этом нет, и проверки никто не потребует. "
                 "Вернёт запись команда issue-type с --concerns both")
+        lost_en = ("The owner said it is also in the text, but there is no record of that, and "
+                   "no check will be required. The issue-type command with --concerns both "
+                   "restores the record")
         self.assertEqual([self.issue("lost", number)["status"] for number in (1, 2)], ["open"] * 2)
         prompt = self.store.next_prompt("lost")
-        self.assertTrue(prompt.startswith("Роль: независимый Auditor"))
+        self.assertTrue(prompt.startswith("Role: independent Auditor"))
         for number in (1, 2):
             with self.subTest(issue=f"sec-{number}"):
-                self.assertIn(f"| sec-{number}, предупреждение: {lost}\n", prompt)
+                self.assertIn(f"| sec-{number}, warning: {lost_en}\n", prompt)
         # обычные закрытые проблемы не меняются: у них по-прежнему основание закрытия, а не «предупреждение»
         closed = self.store.next_prompt("explained")
-        self.assertIn("| sec-1. Закрыта (", closed)
-        self.assertNotIn("предупреждение", closed)
+        self.assertIn("| sec-1. Closed (", closed)
+        self.assertNotIn("warning", closed)
 
 
 class TestMigration(AnyMigration, TempDirTestCase):

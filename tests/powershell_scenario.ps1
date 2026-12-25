@@ -145,7 +145,7 @@ try {
         $prompt = Get-Content -Raw $promptFile  # без -Encoding: кодировку PowerShell узнаёт сама
         Confirm-That ($prompt.Contains($project) -and $prompt.Contains($goal)) "промпт $($i + 1): кириллица цела"
         if ($i -eq 1) {
-            Confirm-That ($prompt.Contains('Метка сессии: PS-EXE-01') -and $prompt.Contains('не заменяет step_id')) 'метка видна в промпте и помечена как справочная'
+            Confirm-That ($prompt.Contains('Session label: PS-EXE-01') -and $prompt.Contains('never replaces step_id')) 'метка видна в промпте и помечена как справочная'
         }
         $null = Invoke-Orchestrator 'prompt', '--project', 'proj-ps', '--out', $promptFile -Code 2
         Confirm-That ($prompt.Equals((Get-Content -Raw $promptFile))) 'готовый файл не перезаписан'

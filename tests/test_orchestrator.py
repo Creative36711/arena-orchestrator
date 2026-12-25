@@ -110,13 +110,13 @@ class TestRework(StoreTestCase):
             {"criterion": 1, "result": "met", "basis": "Запустил"},
             {"criterion": 2, "result": "not_met", "basis": "Файла с тестом нет"}])
         prompt = self.store.next_prompt("proj-a")
-        for text in ("Попытка: 2 из 3", "remark-1 (попытка 1): Нет теста на пустое имя",
-                     f"Отклонённый SHA: {rejected}", "2 (not_met): Файла с тестом нет"):
+        for text in ("Attempt: 2 of 3", "remark-1 (attempt 1): Нет теста на пустое имя",
+                     f"Rejected SHA: {rejected}", "2 (not_met): Файла с тестом нет"):
             self.assertIn(text, prompt)
         self.apply(summary="ОПРАВДАНИЕ")
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("Пункты для перепроверки", prompt)
-        self.assertIn("remark-1 (попытка 1): Нет теста на пустое имя", prompt)
+        self.assertIn("Points to re-check", prompt)
+        self.assertIn("remark-1 (attempt 1): Нет теста на пустое имя", prompt)
         self.assertNotIn("ОПРАВДАНИЕ", prompt)
 
     def test_result_must_be_a_new_commit(self):
@@ -129,7 +129,7 @@ class TestRework(StoreTestCase):
         accepted = self.answer()["sha"]
         self.apply()
         self.apply()
-        self.assertIn(f"Базовый SHA: {accepted} (принятый результат карточки one)", self.store.next_prompt("proj-a"))
+        self.assertIn(f"Base SHA: {accepted} (accepted result of card one)", self.store.next_prompt("proj-a"))
         self.assert_answer_refused(self.answer(sha=accepted), "уже принятый", ValidationError)
         self.apply()
         self.assertIn(f"git diff {accepted} ", self.store.next_prompt("proj-a"))
@@ -145,11 +145,11 @@ class TestRework(StoreTestCase):
 
         self.assert_answer_refused(self.answer(sha=rejected), "уже отклонён аудитором (карточка one, попытка 1)",
                                    ValidationError)
-        self.assertIn(f"На карточке one отклонён SHA {rejected}", self.store.next_prompt("proj-a"))
+        self.assertIn(f"On card one SHA {rejected}", self.store.next_prompt("proj-a"))
         self.assertTrue(self.apply(sha=fresh, summary="ОПРАВДАНИЕ")["applied"])  # новый коммит не блокируется
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn(f"Коммиты, уже отклонённые в этой миссии:\n| {rejected} — карточка one, попытка 1\n", prompt)
-        self.assertIn("git diff <отклонённый SHA> <проверяемый SHA>", prompt)
+        self.assertIn(f"Commits already rejected in this mission:\n| {rejected} — card one, attempt 1\n", prompt)
+        self.assertIn("git diff <rejected SHA> <checked SHA>", prompt)
         self.assertNotIn("ОПРАВДАНИЕ", prompt)
 
         self.apply(**REWORK)
@@ -159,15 +159,15 @@ class TestRework(StoreTestCase):
         self.apply()
 
         self.apply()
-        self.assertNotIn("уже отклонённые", self.store.next_prompt("proj-a"))  # проверке текста коммиты не нужны
+        self.assertNotIn("already rejected", self.store.next_prompt("proj-a"))  # проверке текста коммиты не нужны
         self.apply(**REWORK)  # отклонён текст, поэтому в списке коммитов его не будет
         self.apply()
         self.apply()
         for sha in (rejected, fresh):
             self.assert_answer_refused(self.answer(sha=sha), "уже отклонён", ValidationError)
         self.assertTrue(self.apply()["applied"])
-        self.assertIn(f"Коммиты, уже отклонённые в этой миссии:\n| {rejected} — карточка one, попытка 1\n"
-                      f"| {fresh} — карточка two, попытка 1\nЭти SHA", self.store.next_prompt("proj-a"))
+        self.assertIn(f"Commits already rejected in this mission:\n| {rejected} — card one, attempt 1\n"
+                      f"| {fresh} — card two, attempt 1\nThese SHAs", self.store.next_prompt("proj-a"))
 
     def test_commit_rejected_in_one_mission_is_not_blocked_in_others(self):
         rejected = "1" * 40
@@ -181,7 +181,7 @@ class TestRework(StoreTestCase):
         self.apply()
         self.assertNotIn(rejected, self.store.next_prompt("proj-a"))
         self.assertTrue(self.apply(sha=rejected)["applied"])
-        self.assertNotIn("уже отклонённые", self.store.next_prompt("proj-a"))
+        self.assertNotIn("already rejected", self.store.next_prompt("proj-a"))
 
     def test_next_card_starts_afresh_and_sees_previous_results(self):
         self.start([card("one"), card("two", code_change=False), card("three")])
@@ -199,7 +199,7 @@ class TestRework(StoreTestCase):
             self.assertIn(role, prompt)
             self.assertIn(f"one — Карточка one: {accepted}", prompt)
             self.assertIn("Решение: хранить имя в UTF-8", prompt)
-            self.assertIn(f"Базовый SHA: {accepted} (принятый результат карточки one)", prompt)
+            self.assertIn(f"Base SHA: {accepted} (accepted result of card one)", prompt)
             self.apply()
 
     def test_pass_needs_every_criterion_and_remark_confirmed(self):
@@ -250,16 +250,16 @@ class TestClarification(StoreTestCase):
         self.apply(**QUESTION, remarks=["Проверить регистр букв"])
         prompt = self.store.next_prompt("proj-a")
         for text in ("Нужна ли точка в конце?", "Описание card-1", "Приветствие верное", "Проверить регистр букв",
-                     f"Проверяемый SHA: {checked}", f"Базовый SHA: {BASE}", "ТОЛЬКО ЧТЕНИЕ"):
+                     f"Checked SHA: {checked}", f"Base SHA: {BASE}", "READ-ONLY"):
             self.assertIn(text, prompt)
         self.assertEqual(self.apply(answer="Точка не нужна.")["stage"], "awaiting_auditor")
         prompt = self.store.next_prompt("proj-a")
-        for text in ("Нужна ли точка в конце?", "Точка не нужна.", f"Проверяемый SHA: {checked}",
-                     f"результат шага: {audited_step}", "remark-1 (попытка 1): Проверить регистр букв"):
+        for text in ("Нужна ли точка в конце?", "Точка не нужна.", f"Checked SHA: {checked}",
+                     f"Checked result of step: {audited_step}", "remark-1 (attempt 1): Проверить регистр букв"):
             self.assertIn(text, prompt)
         self.apply(**REWORK)  # исправление — только через явный rework
         prompt = self.store.next_prompt("proj-a")
-        for text in ("Точка не нужна.", "Проверить регистр букв", "Нет теста на пустое имя", "Попытка: 2 из 3"):
+        for text in ("Точка не нужна.", "Проверить регистр букв", "Нет теста на пустое имя", "Attempt: 2 of 3"):
             self.assertIn(text, prompt)
 
     def test_clarifications_and_attempts_are_counted_separately(self):
@@ -425,11 +425,11 @@ class TestSecurityIssues(StoreTestCase):
         self.store.new_mission("proj-a", "Следующая цель", BASE, "mission-2")
         self.apply()
         self.apply()
-        for role in ("независимый Auditor", "Reviewer — итоговая приёмка"):
+        for role in ("independent Auditor", "Reviewer — final acceptance"):
             prompt = self.store.next_prompt("proj-a")
             self.assertIn(role, prompt)
-            for text in (LEAK, f"Закрыта (миссия mission-a, проверка на шаге {audit['step_id']}: карточка card-1, "
-                               f"попытка 2 — SHA {result['sha']} из шага {result['step_id']}), основание: "
+            for text in (LEAK, f"Closed (mission mission-a, check at step {audit['step_id']}: card card-1, "
+                               f"attempt 2 — SHA {result['sha']} from step {result['step_id']}), basis: "
                                "grep по логам пуст", "history --issue <id> --for-auditor"):
                 self.assertIn(text, prompt)
             self.assertTrue(self.apply()["applied"])  # закрытая проблема не мешает ни pass, ни accept
@@ -442,10 +442,13 @@ class TestSecurityIssues(StoreTestCase):
         self.store.apply_result(first)
         found = self.answer(**REWORK, critical_security_issues=[new_issue(LEAK, "text")])
         self.store.apply_result(found)
-        repository = f"; состояние репозитория для сверки — {BASE}"
-        opened = (f"миссия mission-a, проверка на шаге {found['step_id']}: карточка one, попытка 1 — текст из шага "
+        repository = f"; repository state for comparison — {BASE}"
+        opened = (f"mission mission-a, check at step {found['step_id']}: card one, attempt 1 — text from step "
                   f"{first['step_id']}{repository}")
-        shown = f"| sec-1 (касается текста — со слов агента; {opened}): {LEAK}\n"
+        # status владельцу по-русски: тот же контекст в его языке
+        opened_ru = (f"миссия mission-a, проверка на шаге {found['step_id']}: карточка one, попытка 1 — текст из "
+                     f"шага {first['step_id']}; состояние репозитория для сверки — {BASE}")
+        shown = f"| sec-1 (affects text — by the agent's word; {opened}): {LEAK}\n"
         self.assertIn(shown, self.store.next_prompt("proj-a"))  # исполнителю
         fixed = self.answer(result_text="Без токена")
         self.store.apply_result(fixed)
@@ -454,10 +457,12 @@ class TestSecurityIssues(StoreTestCase):
         self.store.apply_result(closed)
         issue = self.store.status("proj-a")["security_issues"][0]
         # Базовый SHA — отдельным полем: это не SHA текста, у текста его нет.
-        self.assertEqual((issue["opened_sha"], issue["opened_repo_sha"], issue["opened_context"]), (None, BASE, opened))
+        self.assertEqual((issue["opened_sha"], issue["opened_repo_sha"], issue["opened_context"]),
+                         (None, BASE, opened_ru))
         self.assertEqual((issue["closed_sha"], issue["closed_repo_sha"], issue["closed_context"]),
                          (None, BASE, f"миссия mission-a, проверка на шаге {closed['step_id']}: карточка one, "
-                                      f"попытка 2 — текст из шага {fixed['step_id']}{repository}"))
+                                      f"попытка 2 — текст из шага {fixed['step_id']}; "
+                                      f"состояние репозитория для сверки — {BASE}"))
 
         commit = self.answer()
         self.store.apply_result(commit)
@@ -469,11 +474,16 @@ class TestSecurityIssues(StoreTestCase):
                    f"карточка one, попытка 2 — текст из шага {fixed['step_id']}; "
                    f"карточка two, попытка 1 — SHA {commit['sha']} из шага {commit['step_id']}; "
                    f"состояние репозитория для сверки — {commit['sha']}")
+        # Промпт агента английский: тот же контекст в его языке.
+        context_en = (f"mission mission-a, final acceptance at step {final['step_id']}: "
+                      f"card one, attempt 2 — text from step {fixed['step_id']}; "
+                      f"card two, attempt 1 — SHA {commit['sha']} from step {commit['step_id']}; "
+                      f"repository state for comparison — {commit['sha']}")
         self.assertEqual((issue["id"], issue["opened_sha"], issue["opened_repo_sha"], issue["opened_context"],
                           issue["closed_context"]), ("sec-2", None, commit["sha"], context, None))
         self.assertEqual(self.stored_shas(), [(None, None), (None, None)])
         self.store.new_mission("proj-a", "Исправить", BASE)
-        self.assertIn(f"| sec-2 (касается текста — со слов агента; {context}): Пароль в отчёте\n",
+        self.assertIn(f"| sec-2 (affects text — by the agent's word; {context_en}): Пароль в отчёте\n",
                       self.store.next_prompt("proj-a"))
 
     def test_issue_found_by_final_review_of_code_keeps_the_final_commit(self):
@@ -485,7 +495,7 @@ class TestSecurityIssues(StoreTestCase):
         issue = self.store.status("proj-a")["security_issues"][0]
         self.assertEqual((issue["opened_sha"], issue["opened_repo_sha"]), (final_sha, final_sha))
         self.assertNotIn("состояние репозитория", issue["opened_context"])  # проверяли сам коммит
-        self.assertIn(f"карточка two, попытка 1 — SHA {final_sha}", issue["opened_context"])
+        self.assertIn(f"карточка two, попытка 1 — SHA {final_sha}", issue["opened_context"])  # status — по-русски
 
     def test_issue_from_the_answer_that_stops_the_mission_is_saved(self):
         for verdict, limit, kind in ((REWORK, MAX_ATTEMPTS - 1, "attempts_exhausted"),
@@ -627,7 +637,7 @@ class TestCardsWithoutCode(StoreTestCase):
         self.start([card(code_change=False)])
         self.apply(result_text="Первая строка\n\n  Третья строка")
         prompt = self.store.next_prompt("proj-a")
-        self.assertIn("(строк: 3, символов: 30):\n| Первая строка\n|\n|   Третья строка\n", prompt)
+        self.assertIn("(lines: 3, characters: 30):\n| Первая строка\n|\n|   Третья строка\n", prompt)
         self.assertNotIn("sha", self.answer())
         self.assert_answer_refused(self.answer(sha=BASE), "sha", ValidationError)
         self.assertEqual(self.apply()["stage"], "awaiting_final_acceptance")
@@ -637,15 +647,15 @@ class TestCardsWithoutCode(StoreTestCase):
         self.start([card(code_change=False)])
         self.apply(result_text="Верный абзац\nПервая ошибка")
         self.apply(**REWORK)
-        self.assertIn("(попытка 1) — исправь его и верни целиком:\n| Верный абзац\n| Первая ошибка\n",
+        self.assertIn("(attempt 1) — fix it and return it in full:\n| Верный абзац\n| Первая ошибка\n",
                       self.store.next_prompt("proj-a"))
         self.apply(result_text="Верный абзац\nВторая ошибка")
-        self.assertNotIn("текст не изменился", self.store.next_prompt("proj-a"))
+        self.assertNotIn("the text has not changed", self.store.next_prompt("proj-a"))
         self.apply(**REWORK)
-        self.assertIn("(попытка 2) — исправь", self.store.next_prompt("proj-a"))
+        self.assertIn("(attempt 2) — fix", self.store.next_prompt("proj-a"))
         self.assertNotIn("Первая ошибка", self.store.next_prompt("proj-a"))
         self.apply(result_text="Верный абзац\nВторая ошибка")
-        self.assertIn("текст не изменился", self.store.next_prompt("proj-a"))
+        self.assertIn("the text has not changed", self.store.next_prompt("proj-a"))
 
     def test_code_fields_are_refused(self):
         self.start([card(code_change=False)])
@@ -663,7 +673,7 @@ class TestCardsWithoutCode(StoreTestCase):
             with self.subTest(text=text):
                 self.assert_answer_refused(self.answer(**changes), text, ValidationError)
         self.assertIn("не отправил ветку", self.apply(pushed=False)["warning"])
-        self.assertIn("отправлена: НЕТ", self.store.next_prompt("proj-a"))
+        self.assertIn("pushed: NO", self.store.next_prompt("proj-a"))
 
 
 if __name__ == "__main__":

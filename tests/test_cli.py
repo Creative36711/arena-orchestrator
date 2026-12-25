@@ -582,14 +582,14 @@ class TestIssueCommands(CliTestCase):
         changed = self.ok_json("issue-type", *about, "--concerns", "text", "--reason", "Токен из примера")
         self.assertEqual((changed["concerns"], changed["concerns_reason"]), ("text", "Токен из примера"))
         self.assertIn("Причину прочитают агенты, в том числе независимый аудитор", changed["next_action"])
-        self.assertIn("| sec-1, почему владелец указал этот тип: Токен из примера\n",
+        self.assertIn("| sec-1, why the owner set this type: Токен из примера\n",
                       self.ok("prompt", "--project", "proj-a"))
         self.refused("issue-explain", *about, text="--reason")
         self.refused("issue-explain", *about, "--concerns", "text", "--reason", "Причина", text="--concerns")
         explained = self.ok_json("issue-explain", *about, "--reason", "Токен отозван, źródło: ёж")
         self.assertEqual({name: value for name, value in explained.items() if value != changed.get(name)},
                          {"owner_explanation": "Токен отозван, źródło: ёж", "next_action": explained["next_action"]})
-        self.assertIn("| sec-1, пояснение владельца: Токен отозван, źródło: ёж\n",
+        self.assertIn("| sec-1, owner explanation: Токен отозван, źródło: ёж\n",
                       self.ok("prompt", "--project", "proj-a"))
         for command in ("issue-type", "issue-explain"):  # кто прочитает слова владельца
             self.assertIn("независимый аудитор", " ".join(self.ok(command, "--help").split()))

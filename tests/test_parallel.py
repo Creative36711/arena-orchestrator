@@ -10,17 +10,19 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import sys
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from unittest import mock
 
-from arena_orchestrator import database, store as store_module
+from arena_orchestrator import answers, database, store as store_module
 from arena_orchestrator.errors import ConcurrencyError, DatabaseFileError, StateError, ValidationError
 from arena_orchestrator.store import Store
 from support import (BASE, EXPLAINED_SQL, LEGACY_SQL, PREVIOUS_SQL, REPO, SAME_SCHEMA_SQL, StoreTestCase,
-                     TempDirTestCase, card, dump, fill, new_issue, run_cli)
+                     TempDirTestCase, card, dump, fill, finish, new_issue, run_cli, start_cli)
 
 
 def pcard(card_id, deps=None, code=True):
@@ -317,9 +319,12 @@ class TestParallelAnswerIntegrity(ParallelCase):
 class TestParallelSecurity(ParallelCase):
     def test_critical_issue_is_not_bypassed_by_stale_parallel_prompt(self):
         self.start_parallel([pcard("a"), pcard("b")])
-        self.apply_for("a")
+        answer_a = self.answer_for("a")
+        self.store.apply_result(answer_a)
         self.apply_for("b")
-        stale_b_pass = {**self.answer_for("b"), "unavailable_commits": []}  # промпт выдан до находки
+        # Промпт выдан до находки; отклонённый sibling-SHA учтён явно, чтобы гейт
+        # именно критичной проблемы, а не unavailable_commits, решил исход.
+        stale_b_pass = {**self.answer_for("b"), "unavailable_commits": [answer_a["sha"]]}
         self.assertEqual(stale_b_pass["resolved_security_issues"], [])
         self.apply_for("a", verdict="rework", remarks=[], critical_security_issues=[new_issue("Утечка в коде")])
         self.assertEqual(self.issues(), {"sec-1": "open"})
@@ -556,6 +561,218 @@ class TestParallelMigration(TempDirTestCase):
         mission = Store(db).status("legacy-active")["mission"]
         self.assertEqual((mission["status"], mission["stop_kind"]), ("stopped", "migrated"))
 
+
+
+class TestAuditorFixIntegratedRejectedSha(ParallelCase):
+    def test_rejected_sha_cannot_be_final_integrated_sha(self):
+        self.start_parallel([pcard("bad"), pcard("a")])
+        rejected_sha = hashlib.sha1(b"rejected-card-bad").hexdigest()
+        self.apply_for("bad", sha=rejected_sha)
+        self.apply_for("bad", verdict="rework", remarks=["Не работает"])
+        self.apply_for("bad")  # вторая попытка — новый SHA от fill
+        self.apply_for("bad", unavailable_commits=[rejected_sha])
+        self.accept_card("a")
+        self.assertEqual(self.stage(), "awaiting_final_acceptance")
+        prompt = self.store.next_prompt("proj-a")
+        basis = "Ветки слиты вручную, конфликтов нет, тесты на интегрированном коммите прошли"
+        bad_final = fill(prompt, integrated_sha=rejected_sha, integration_basis=basis)
+        # assert_answer_refused сам сверяет дамп базы до/после: отказ ничего не меняет.
+        self.assert_answer_refused(bad_final, rejected_sha)
+        self.assertEqual(self.stage(), "awaiting_final_acceptance")
+        self.assertEqual(self.store.status("proj-a")["mission"]["status"], "active")
+        integrated = hashlib.sha1(b"integrated-after-rejected").hexdigest()
+        applied = self.store.apply_result(fill(prompt, integrated_sha=integrated, integration_basis=basis))
+        self.assertEqual(applied["status"], "completed")
+        self.assertEqual(self.store.status("proj-a")["mission"]["result_sha"], integrated)
+
+
+class TestAuditorFixParallelAuditors(ParallelCase):
+    def test_second_auditor_reconfirms_issue_shown_in_its_prompt(self):
+        self.start_parallel([pcard("a"), pcard("b"), pcard("d")])
+        self.apply_for("a")
+        self.apply_for("a", verdict="rework", remarks=[], critical_security_issues=[new_issue("Утечка в коде")])
+        self.assertEqual(self.issues(), {"sec-1": "open"})
+        # Аудиторский шаг b открывается, когда проблема уже открыта: она в его промпте.
+        self.apply_for("b")
+        answer_b = self.answer_for("b")
+        self.assertEqual([item["id"] for item in answer_b["resolved_security_issues"]], ["sec-1"])
+        answer_b = {**answer_b, "resolved_security_issues": [
+            {**item, "basis": "Второй аудитор: проверил результат лично"}
+            for item in answer_b["resolved_security_issues"]]}
+        self.apply_for("a")  # вторая попытка a
+        answer_a = self.answer_for("a")
+        answer_a = {**answer_a, "resolved_security_issues": [
+            {**item, "basis": "Первый аудитор: проверил результат лично"}
+            for item in answer_a["resolved_security_issues"]]}
+        closed = self.store.apply_result(answer_a)
+        self.assertEqual(closed["closed_security_issues"], ["sec-1"])
+
+        def closure_row():
+            with closing(sqlite3.connect(self.db)) as conn:
+                return conn.execute("SELECT closed_step_id, closed_basis, closed_at FROM security_issues"
+                                    " WHERE project_id = 'proj-a' AND number = 1").fetchone()
+        before = closure_row()
+        self.assertEqual(before[0], answer_a["step_id"])
+        # Второй аудитор подтверждает ту же уже закрытую проблему: ответ применяется,
+        # но запись о первом закрытии не перезаписывается.
+        applied_b = self.store.apply_result(answer_b)
+        self.assertTrue(applied_b["applied"])
+        self.assertTrue(self.cards_status()["b"]["accepted"])
+        self.assertEqual(self.issues(), {"sec-1": "closed"})
+        self.assertEqual(closure_row(), before)
+
+    def test_arbitrary_already_closed_issue_cannot_be_reconfirmed(self):
+        self.start_parallel([pcard("a"), pcard("d")])
+        self.apply_for("a")
+        self.apply_for("a", verdict="rework", remarks=[], critical_security_issues=[new_issue("Утечка")])
+        self.apply_for("a")
+        self.apply_for("a")  # pass закрывает sec-1; аудиторский шаг d ещё не открыт
+        self.assertEqual(self.issues(), {"sec-1": "closed"})
+        self.apply_for("d")
+        answer_d = self.answer_for("d")
+        self.assertEqual(answer_d["resolved_security_issues"], [])
+        forged = {**answer_d, "resolved_security_issues": [{"id": "sec-1", "basis": "Подтверждаю задним числом"}]}
+        self.assert_answer_refused(forged, "sec-1")
+        self.assertTrue(self.store.apply_result(answer_d)["applied"])
+
+
+class TestAuditorFixStaleUnavailable(ParallelCase):
+    def test_sibling_rejection_after_prompt_requires_explicit_accounting(self):
+        self.start_parallel([pcard("a"), pcard("b")])
+        executor_a = self.answer_for("a")
+        self.store.apply_result(executor_a)
+        self.apply_for("b")
+        stale_b = self.answer_for("b")  # промпт выдан до отклонения a
+        self.apply_for("a", verdict="rework", remarks=["Не работает"])
+        # Отказ оставляет базу без изменений (проверяет assert_answer_refused),
+        # шаг b открыт, его замечания не потеряны: повтор после обновления prompt безопасен.
+        self.assert_answer_refused(stale_b, executor_a["sha"])
+        self.assertIn("b", {step["card_id"] for step in self.open_steps()})
+        refreshed = self.answer_for("b")  # обновлённый промпт уже знает отклонённый SHA
+        incomplete = {**refreshed, "compared_commits": [], "unavailable_commits": []}
+        self.assert_answer_refused(incomplete, executor_a["sha"])
+        accounted = {**refreshed, "unavailable_commits": [executor_a["sha"]]}
+        self.assertTrue(self.store.apply_result(accounted)["applied"])
+
+
+class TestAuditorFixSameShaPending(ParallelCase):
+    def test_pending_sha_of_another_card_cannot_be_reused(self):
+        self.start_parallel([pcard("a"), pcard("b")])
+        answer_a = self.answer_for("a")
+        self.store.apply_result(answer_a)
+        self.assert_answer_refused({**self.answer_for("b"), "sha": answer_a["sha"]}, answer_a["sha"])
+        self.assertTrue(self.apply_for("b")["applied"])
+
+
+class TestAuditorFixDeepDag(ParallelCase):
+    def chain(self, size, cycle=False):
+        cards = [pcard(f"c{number}", [f"c{number - 1}"] if number else []) for number in range(size)]
+        if cycle:
+            cards[0]["depends_on"] = [f"c{size - 1}"]
+        return cards
+
+    def test_deep_chain_and_cycle_do_not_raise_recursion_error(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a", parallel=True)
+        size = 1500
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(500)
+        try:
+            self.assert_answer_refused(
+                fill(self.store.next_prompt("proj-a"), cards=self.chain(size, cycle=True)), "цикл")
+            applied = self.apply(cards=self.chain(size))
+        finally:
+            sys.setrecursionlimit(old_limit)
+        self.assertEqual(len(applied["open_steps"]), 1)
+        self.assertEqual(applied["open_steps"][0]["card_id"], "c0")
+
+
+class TestAuditorFixVisibility(ParallelCase):
+    def test_transitive_dependencies_shown_independent_explanations_not_shown(self):
+        marker = "Маркер-объяснение независимой карточки X"
+        # Текстовая цепочка: прямые и транзитивные зависимости видны целиком,
+        # ровно те тексты, которые программа считает увиденными участником.
+        self.start_parallel([pcard("a", code=False), pcard("b", ["a"], code=False),
+                             pcard("c", ["b"], code=False), pcard("x", code=False)])
+        self.apply_for("x", result_text=marker)
+        self.apply_for("x")
+        self.apply_for("a", result_text="Текст-результат-A-маркер")
+        self.apply_for("a")
+        self.apply_for("b", result_text="Текст-результат-B-маркер")
+        self.apply_for("b")
+        executor_prompt = self.prompt_for("c")
+        self.assertIn("Текст-результат-A-маркер", executor_prompt)
+        self.assertIn("Текст-результат-B-маркер", executor_prompt)
+        self.assertNotIn(marker, executor_prompt)
+        self.apply_for("c")
+        auditor_prompt = self.prompt_for("c")
+        self.assertIn("Текст-результат-A-маркер", auditor_prompt)
+        self.assertIn("Текст-результат-B-маркер", auditor_prompt)
+        self.assertNotIn(marker, auditor_prompt)  # объяснение исполнителя независимой карточки не показывается
+        self.assertNotIn("Описание x", auditor_prompt)
+        # Кодовая цепочка: обе зависимости предъявлены по SHA (предки результата).
+        self.start_parallel([pcard("a"), pcard("b", ["a"]), pcard("c", ["b"])],
+                            project="proj-b", mission="mission-b")
+        self.accept_card("a", "proj-b")
+        self.accept_card("b", "proj-b")
+        statuses = self.cards_status("proj-b")
+        code_prompt = self.prompt_for("c", "proj-b")
+        self.assertIn(statuses["a"]["accepted_sha"], code_prompt)
+        self.assertIn(statuses["b"]["accepted_sha"], code_prompt)
+
+
+class TestAuditorFixSeparateProcesses(ParallelCase):
+    def race_processes(self, answers):
+        """Ответы применяются отдельными процессами CLI, отпущенными одновременно."""
+        commands = []
+        for number, answer in enumerate(answers):
+            path = self.dir / f"race{number}.json"
+            path.write_text(json.dumps(answer), encoding="utf-8")
+            commands.append(("apply", "--file", path))
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")  # все процессы ждут одну блокировку
+            running = [start_cli(self.db, *command) for command in commands]
+            time.sleep(1.5)
+        return [finish(process) for process in running]
+
+    def test_answers_for_different_cards_from_separate_processes_both_apply(self):
+        self.start_parallel([pcard("a"), pcard("b")])
+        results = self.race_processes([self.answer_for("a"), self.answer_for("b")])
+        self.assertEqual(sorted(result.returncode for result in results), [0, 0],
+                         [result.stderr for result in results])
+        self.assertTrue(all(json.loads(result.stdout)["applied"] for result in results))
+        self.assertEqual({step["card_id"] for step in self.open_steps()}, {"a", "b"})
+        self.assertEqual({step["stage"] for step in self.open_steps()}, {"awaiting_auditor"})
+
+    def test_identical_answer_from_separate_processes_applies_once(self):
+        self.start_parallel([pcard("a")])
+        answer = self.answer_for("a")
+        results = self.race_processes([answer, dict(answer)])
+        self.assertEqual(sorted(result.returncode for result in results), [0, 0],
+                         [result.stderr for result in results])
+        payloads = [json.loads(result.stdout) for result in results]
+        self.assertEqual(sorted(payload["applied"] for payload in payloads), [False, True])
+        self.assertEqual(sorted(payload["duplicate"] for payload in payloads), [False, True])
+        with closing(sqlite3.connect(self.db)) as conn:
+            saved = conn.execute("SELECT COUNT(*) FROM answers WHERE step_id = ?",
+                                 (answer["step_id"],)).fetchone()[0]
+        self.assertEqual(saved, 1)
+
+    def test_competing_answers_from_separate_processes_apply_once(self):
+        self.start_parallel([pcard("a")])
+        first = self.answer_for("a")
+        second = {**first, "summary": "Конкурирующий ответ"}
+        results = self.race_processes([first, second])
+        self.assertEqual(sorted(result.returncode for result in results), [0, 2],
+                         [result.stderr for result in results])
+        refused = next(result for result in results if result.returncode == 2)
+        self.assertIn("устарел", refused.stderr)
+        winner = json.loads(next(result.stdout for result in results if result.returncode == 0))
+        self.assertTrue(winner["applied"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            saved = json.loads(conn.execute("SELECT payload_json FROM answers WHERE step_id = ?",
+                                            (first["step_id"],)).fetchone()[0])
+        self.assertIn(saved["summary"], {first["summary"], second["summary"]})
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,16 +142,19 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
     if record is not None:
         envelope.update(card_id=record["card"]["id"], attempt=step["attempt"])
     if step["stage"] == PROPOSAL:
-        return answers.proposal_template(envelope)
+        return answers.proposal_template(envelope, parallel=is_parallel(view))
     if step["stage"] == EXECUTOR:
         return answers.executor_template(envelope, record["card"])
     if step["stage"] == AUDITOR:
         return answers.auditor_template(envelope, record["card"], _ids(record["remarks"]),
                                         _ids(split_issues(view)[0]), concerns=possible_concerns(view),
-                                        compare=bool(commits_to_compare(view)))
+                                        compare=bool(commits_to_compare(view)),
+                                        compared_shas=[item["sha"] for item in commits_to_compare(view)],
+                                        include_compared=is_parallel(view))
     if step["stage"] == CLARIFICATION:
         return answers.clarification_template(envelope)
-    return answers.final_template(envelope, _card_ids(view), possible_concerns(view))
+    return answers.final_template(envelope, _card_ids(view), possible_concerns(view),
+                                  parallel=is_parallel(view))
 
 
 # --- решения по стадиям ----------------------------------------------------------------
@@ -309,7 +312,8 @@ def _decide_auditor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> T
         payload, card, step["attempt"], audited_sha=result["sha"], remark_ids=_ids(record["remarks"]),
         open_issues=view["open_issues"], concerns=possible_concerns(view),
         rejected_shas=[item["sha"] for item in commits_to_compare(view)],
-        already_closed_issues=view["closed_issues"],
+        already_closed_issues=_shown_closed_issues(view),
+        prompt_rejected_shas=view.get("prompt_rejected_shas"),
     )
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": result["sha"]}
@@ -360,7 +364,8 @@ def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Tra
         payload, card_ids=_card_ids(view), open_issue_ids=_ids(view["open_issues"]),
         concerns=possible_concerns(view), parallel=True,
         has_code=any(record["card"]["code_change"] for record in view["cards"]),
-        base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code)
+        base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code,
+        rejected_code_shas=[item["sha"] for item in rejected_commits(view)])
     details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
                "integrated_sha": final.get("integrated_sha"),
                "integration_basis": final.get("integration_basis")}
@@ -418,8 +423,39 @@ def _visible_records(view: dict[str, Any]) -> list[dict[str, Any]]:
     return seen
 
 
+def dependency_records(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Прямые и транзитивные зависимости текущей карточки в порядке плана.
+
+    Это ровно тот контекст, который промпт показывает участнику целиком и чьи
+    тексты ``_seen_texts`` считает увиденными им: ни больше, ни меньше.
+    Независимые (не предки) карточки сюда не попадают, даже если уже приняты.
+    """
+    if view["current"] is None or not is_parallel(view):
+        return []
+    visible_ids = {record["card"]["id"] for record in _visible_records(view)}
+    visible_ids.discard(view["current"]["card"]["id"])
+    return [record for record in view["cards"]
+            if record["card"]["id"] in visible_ids]
+
+
+def _shown_closed_issues(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Закрытые sibling-проверкой проблемы, которые были открыты в промпте этого шага.
+
+    Программа определяет это по окну шага: проблема открыта при его открытии
+    (``opened_at <= step.created_at``) и закрыта позже (``closed_at`` позже).
+    Только такие записи допустимы в ``resolved_security_issues`` устаревшего
+    ответа; уже закрытая до открытия шага запись подтверждением не становится.
+    """
+    created_at = view["step"].get("created_at")
+    if not created_at:
+        return []
+    return [issue for issue in view["closed_issues"]
+            if issue.get("opened_at") and issue.get("closed_at")
+            and issue["opened_at"] <= created_at < issue["closed_at"]]
+
+
 def _seen_texts(view: dict[str, Any]) -> list[str]:
-    """Карточки, текст которых участнику показали: проверяемая и те, что приняты в этой миссии раньше."""
+    """Карточки, текст которых участнику показали: проверяемая и принятые зависимости (транзитивно)."""
     return [record["card"]["id"] for record in _visible_records(view) if not record["card"]["code_change"]]
 
 
@@ -629,6 +665,16 @@ def _require_new_commit(view: dict[str, Any], sha: str) -> None:
                 f"sha: {sha} уже отклонён аудитором (карточка {rejected['card_id']}, попытка "
                 f"{rejected['attempt']}) и в этой миссии больше не принимается. Нужен новый коммит; несогласие "
                 "с замечанием можно подтвердить, например, новым тестом"
+            )
+    # Параллельно: SHA, уже сданный другой карточкой и ещё ожидающий аудита, тоже
+    # не новый результат этой карточки. Иначе две независимые карточки приняли бы
+    # один коммит двумя разными аудитами, а последовательный режим такой SHA не принял бы.
+    for submitted in view.get("executor_results") or []:
+        if submitted.get("sha") == sha:
+            raise ValidationError(
+                f"sha: {sha} уже сдан исполнителем карточки {submitted.get('card_id')} "
+                f"(шаг {submitted.get('step_id')}, попытка {submitted.get('attempt')}) и в этой миссии "
+                "не принимается повторно. Нужен собственный новый коммит этой карточки"
             )
 
 

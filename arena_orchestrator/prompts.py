@@ -417,30 +417,42 @@ def _previous_results(view: dict[str, Any]) -> str:
 
 
 def _parallel_context(view: dict[str, Any]) -> str:
-    """Контекст карточки в параллельной миссии: принятые зависимости целиком — это
-    то, с чем карточка обязана совместиться. Другие принятые независимые карточки
-    видны только одной строкой: их diff не является базой этой карточки."""
+    """Контекст карточки в параллельной миссии: принятые прямые и транзитивные
+    зависимости целиком — это то, с чем карточка обязана совместиться и что
+    программа считает увиденным участником текстом. Другие принятые независимые
+    карточки видны только одной строкой: их diff не является базой этой карточки,
+    а их тексты участнику не показывались и увиденными не считаются."""
     current = view["current"]
-    dep_ids = set(current["card"].get("depends_on") or [])
+    direct_ids = set(current["card"].get("depends_on") or [])
+    dependencies = process.dependency_records(view)
+    dependency_ids = {record["card"]["id"] for record in dependencies}
     sections = []
     dep_items = []
     other_items = []
-    for record in view["cards"]:
-        if record["accepted"] is None or record is current:
+    for record in dependencies:
+        if record["accepted"] is None:
             continue
         card, accepted = record["card"], record["accepted"]
-        label = f"{card['id']} — {card['title']}:"
-        if card["id"] in dep_ids:
-            dep_items.append((label, accepted["sha"] or accepted["text"]))
-        elif accepted["sha"]:
-            other_items.append((label, f"SHA {accepted['sha']} (независимая карточка, не база этой)"))
+        suffix = "" if card["id"] in direct_ids else " (транзитивная зависимость)"
+        dep_items.append((f"{card['id']} — {card['title']}{suffix}:",
+                          accepted["sha"] or accepted["text"]))
+    for record in view["cards"]:
+        if record["accepted"] is None or record is current or record["card"]["id"] in dependency_ids:
+            continue
+        card, accepted = record["card"], record["accepted"]
+        if accepted["sha"]:
+            other_items.append((f"{card['id']} — {card['title']}:",
+                                f"SHA {accepted['sha']} (независимая карточка, не база этой)"))
         else:
-            other_items.append((label, "принятый текст независимой карточки (её полный текст не включён)"))
-    deps_note = ("Кодовая зависимость включается в твою ветку до собственных изменений "
-                 "(merge или cherry-pick принятого SHA); текстовая приводится целиком выше.") \
+            other_items.append((f"{card['id']} — {card['title']}:",
+                                "принятый текст независимой карточки (её полный текст не включён)"))
+    deps_note = ("Кодовые зависимости включаются в твою ветку до собственных изменений "
+                 "(merge или cherry-pick принятых SHA прямых зависимостей; транзитивные "
+                 "уже являются их предками); текстовые приводятся целиком выше.") \
         if dep_items and current["card"]["code_change"] else ""
     sections.append(_quoted_items(
-        "Принятые зависимости этой карточки (обязательный контекст):", dep_items, deps_note))
+        "Принятые зависимости этой карточки — прямые и транзитивные (обязательный контекст):",
+        dep_items, deps_note))
     sections.append(_quoted_items(
         "Другие уже принятые независимые карточки (одной строкой, не база):", other_items))
     return "\n".join(section for section in sections if section)
@@ -544,8 +556,9 @@ def _parallel_ancestors(view: dict[str, Any], _base: str, sha: str) -> str:
     """Параллельная карточка с кодовыми зависимостями: их SHA — предки результата."""
     if not process.is_parallel(view):
         return ""
-    deps = [(dep["card_id"], dep["sha"]) for dep in view["current"].get("dependency_results") or []
-            if dep.get("sha")]
+    deps = [(record["card"]["id"], record["accepted"]["sha"])
+            for record in process.dependency_records(view)
+            if record["accepted"] and record["accepted"]["sha"]]
     if not deps:
         return ""
     lines = "".join(
@@ -567,7 +580,10 @@ def _rejected_commits(view: dict[str, Any]) -> str:
         "Если git отвечает «bad object», этого коммита у тебя нет: после amend или push --force на\n"
         "него не указывает ни одна ветка. Попробуй git fetch origin <отклонённый SHA>, но сервер не\n"
         "обязан его отдать. Не получил — сравнения не было: назови этот SHA в \"unavailable_commits\"\n"
-        "и проверь замечания прямо на новом коммите. Сравнил со всеми — верни там [].")
+        "и проверь замечания прямо на новом коммите. Сравнил со всеми — верни там []."
+        + (" В параллельной миссии в \"compared_commits\" оставь только те SHA из этого списка, "
+           "которые действительно сравнил; остальные перенеси в \"unavailable_commits\"."
+            if process.is_parallel(view) else ""))
 
 
 def _accepted_card(record: dict[str, Any]) -> str:

@@ -1495,11 +1495,55 @@ def _parallel_card_progress(conn: sqlite3.Connection, mission: sqlite3.Row,
     return progress
 
 
+def _step_creation_event_id(conn: sqlite3.Connection, mission_id: str, step_id: str) -> int | None:
+    """Событие, открывшее шаг (по нему видно, что было известно при открытии)."""
+    for row in conn.execute(
+            "SELECT id, details_json FROM events WHERE mission_id = ? ORDER BY id", (mission_id,)):
+        details = json.loads(row["details_json"])
+        opened = details.get("next_step_ids") or ([details["next_step_id"]]
+                                                  if details.get("next_step_id") else [])
+        if step_id in opened:
+            return row["id"]
+    return None
+
+
+def _prompt_rejected_shas(conn: sqlite3.Connection, mission_id: str, step: sqlite3.Row) -> list[str] | None:
+    """Отклонённые коммиты, известные при открытии аудиторского шага.
+
+    События ``auditor_rework`` после события открытия шага в снимок не входят:
+    их sibling-аудитор мог отклонить уже после выдачи промпта, и устаревший
+    ответ обязан это показать явно (см. answers._read_unavailable).
+    """
+    creation_id = _step_creation_event_id(conn, mission_id, step["id"])
+    if creation_id is None:
+        return None  # шаг прежних версий без события открытия: снимок не угадываем
+    shas: list[str] = []
+    for row in conn.execute(
+            "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'auditor_rework'"
+            " AND id < ? ORDER BY id", (mission_id, creation_id)):
+        sha = json.loads(row["details_json"]).get("sha")
+        if sha and sha.lower() not in shas:
+            shas.append(sha.lower())
+    return shas
+
+
 def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> dict[str, Any]:
     """Всё, что нужно для промпта и проверки ответа на шаг."""
     records, results, result_sha = _replay(conn, mission)
     issues = _load_issues(conn, mission["project_id"])
     label = _label_for_step(conn, mission["project_id"], step["id"])
+    executor_results = []
+    for row in conn.execute(
+            "SELECT steps.id, steps.card_index, steps.attempt FROM steps"
+            " JOIN answers ON answers.step_id = steps.id"
+            " WHERE steps.mission_id = ? AND steps.stage = ? ORDER BY steps.number",
+            (mission["id"], process.EXECUTOR)):
+        result = results.get(row["id"])
+        if result and result["sha"]:
+            executor_results.append({
+                "step_id": row["id"], "card_id": records[row["card_index"]]["card"]["id"],
+                "attempt": row["attempt"], "sha": result["sha"],
+            })
     return {
         "project": _project(conn, mission["project_id"]),
         "mission": {**{name: mission[name] for name in
@@ -1507,7 +1551,10 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row) -> 
                     "execution_mode": (mission["execution_mode"]
                                        if "execution_mode" in mission.keys() else process.SEQUENTIAL),
                     "result_sha": result_sha},
-        "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index")},
+        "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index",
+                                               "created_at")},
+        "executor_results": executor_results,
+        "prompt_rejected_shas": _prompt_rejected_shas(conn, mission["id"], step),
         "session_label": label,
         "cards": records,
         "current": None if step["card_index"] is None else records[step["card_index"]],

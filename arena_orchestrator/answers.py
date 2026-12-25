@@ -106,16 +106,22 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
 
 
 def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids: list[str],
-                     issue_ids: list[str], *, concerns: tuple[str, ...], compare: bool) -> dict[str, Any]:
+                     issue_ids: list[str], *, concerns: tuple[str, ...], compare: bool,
+                     compared_shas: Iterable[str] = (), include_compared: bool = False) -> dict[str, Any]:
     sha = {"sha": placeholder("SHA, который ты проверил: git rev-parse HEAD")} if card["code_change"] else {}
     unavailable = {"unavailable_commits": [
         placeholder("отклонённый SHA, который не удалось получить; если сравнил все — пустой список []")
     ]} if compare else {}
+    # Параллельный снимок: какие отклонённые SHA были в выданном промпте. Аудитор
+    # оставляет здесь только действительно сравненные; остальные переносит в
+    # unavailable_commits. Устаревший ответ не покроет sibling-отклонённые позже SHA.
+    compared = {"compared_commits": list(compared_shas)} if compare and include_compared else {}
     return {
         "type": "auditor_result",
         **envelope,
         **sha,
         **unavailable,
+        **compared,
         "verdict": placeholder("pass, rework или clarification"),
         "criteria_results": [
             {
@@ -250,23 +256,29 @@ def _require_valid_dependencies(cards: list[dict[str, Any]]) -> None:
         if unknown:
             raise ValidationError(
                 f"cards: карточка {card['id']} зависит от отсутствующих в плане: {', '.join(unknown)}")
-    visiting: set[str] = set()
-    done: set[str] = set()
-
-    def visit(card_id: str) -> None:
-        if card_id in done:
-            return
-        if card_id in visiting:
-            raise ValidationError(
-                f"cards: зависимости образуют цикл вокруг карточки {card_id}; параллельный план должен быть DAG")
-        visiting.add(card_id)
-        for dep in graph[card_id]:
-            visit(dep)
-        visiting.discard(card_id)
-        done.add(card_id)
-
-    for card_id in graph:
-        visit(card_id)
+    # Итеративный DFS (цвета вершин): цепочка зависимостей длиннее предела
+    # рекурсии Python не должна превращаться в необработанный RecursionError.
+    state: dict[str, int] = {}  # 1 — в текущем стеке, 2 — полностью проверена
+    for start in graph:
+        if state.get(start) == 2:
+            continue
+        stack: list[tuple[str, Any]] = [(start, iter(graph[start]))]
+        state[start] = 1
+        while stack:
+            card_id, dependencies = stack[-1]
+            try:
+                dep = next(dependencies)
+            except StopIteration:
+                state[card_id] = 2
+                stack.pop()
+                continue
+            if state.get(dep) == 1:
+                raise ValidationError(
+                    f"cards: зависимости образуют цикл вокруг карточки {dep}; параллельный план должен быть DAG")
+            if state.get(dep) == 2:
+                continue
+            state[dep] = 1
+            stack.append((dep, iter(graph[dep])))
 
 
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
@@ -296,10 +308,12 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
                         audited_sha: str | None, remark_ids: list[str], open_issues: list[dict[str, Any]],
                         concerns: tuple[str, ...], rejected_shas: list[str],
-                        already_closed_issues: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
+                        already_closed_issues: Iterable[dict[str, Any]] = (),
+                        prompt_rejected_shas: Iterable[str] | None = None) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                             "critical_security_issues", "resolved_security_issues"},
-                 {"sha", "clarification_question", "unavailable_commits", "tool_feedback"}, "auditor_result")
+                 {"sha", "clarification_question", "unavailable_commits", "compared_commits",
+                  "tool_feedback"}, "auditor_result")
     _check_card(payload, card, attempt)
     if card["code_change"]:
         sha = require_sha(payload.get("sha"), "sha")
@@ -307,7 +321,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             raise ValidationError(f"sha: аудитор проверил {sha}, а на проверку передан {audited_sha}")
     else:
         _require_absent(payload, ("sha",), "карточка не меняет код, поле должно отсутствовать или быть null")
-    unavailable = _read_unavailable(payload, rejected_shas)
+    unavailable = _read_unavailable(payload, rejected_shas, prompt_rejected_shas)
 
     verdict = require_choice(payload["verdict"], "verdict", ("pass", "rework", "clarification"))
     criteria = _read_criteria(payload["criteria_results"], len(card["criteria"]))
@@ -322,7 +336,8 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
         raise ValidationError("clarification_question: вопрос допустим только при verdict=clarification")
 
     if verdict == "pass":
-        issue_ids = _check_issues_of_pass(card, critical, resolved_issues, open_issues)
+        issue_ids = _check_issues_of_pass(card, critical, resolved_issues, open_issues,
+                                          already_closed_issues)
         failed = [str(number) for number in range(1, len(card["criteria"]) + 1)
                   if criteria.get(number) != "met"]
         if failed:
@@ -355,7 +370,8 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
                           concerns: tuple[str, ...], parallel: bool = False, has_code: bool = False,
                           base_sha: str | None = None,
-                          accepted_code_shas: Iterable[str] = ()) -> dict[str, Any]:
+                          accepted_code_shas: Iterable[str] = (),
+                          rejected_code_shas: Iterable[str] = ()) -> dict[str, Any]:
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
                  | extra_required, {"tool_feedback"}, "final_acceptance")
@@ -372,7 +388,8 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
     remarks = require_texts(payload["remarks"], "remarks", allow_empty=True)
     critical = _read_new_issues(payload["critical_security_issues"], concerns)
     integration = _read_integration(payload, decision, parallel=parallel, has_code=has_code,
-                                    base_sha=base_sha, accepted_code_shas=accepted_code_shas)
+                                    base_sha=base_sha, accepted_code_shas=accepted_code_shas,
+                                    rejected_code_shas=rejected_code_shas)
 
     if decision == "accept":
         if critical or open_issue_ids:
@@ -388,26 +405,34 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             )
     elif not remarks and not critical:
         raise ValidationError("reject требует хотя бы одно конкретное замечание в remarks")
-    return {"decision": decision, "critical": critical}
+    return {"decision": decision, "critical": critical, **integration}
 
 
 # --- общие части проверок ---------------------------------------------------------------
 
 def _read_integration(payload: dict[str, Any], decision: str, *, parallel: bool, has_code: bool,
-                      base_sha: str | None, accepted_code_shas: Iterable[str]) -> dict[str, Any]:
+                      base_sha: str | None, accepted_code_shas: Iterable[str],
+                      rejected_code_shas: Iterable[str] = ()) -> dict[str, Any]:
     """Явная интеграция параллельных результатов — отдельное утверждение Reviewer.
 
     Программа SHA не проверяет по репозиторию, но не принимает под видом
-    интегрированного коммита базу миссии или (при нескольких кодовых карточках)
-    SHA отдельной карточки: объединение нужно собрать и проверить вручную.
+    интегрированного коммита базу миссии, SHA отдельной карточки (при нескольких
+    кодовых карточках) или коммит, который аудитор этой миссии уже отклонил:
+    объединение нужно собрать и проверить вручную.
     """
     if not parallel:
         return {}
     basis = require_text(payload["integration_basis"], "integration_basis")
     raw_sha = payload.get("integrated_sha")
     accepted = [sha.lower() for sha in accepted_code_shas if sha]
+    rejected = {sha.lower() for sha in rejected_code_shas if sha}
     if decision == "accept" and has_code:
         sha = require_sha(raw_sha, "integrated_sha")
+        if sha in rejected:
+            raise ValidationError(
+                f"integrated_sha: {sha} — это коммит, уже отклонённый аудитором в этой миссии. "
+                "Интегрированный результат нужно собрать заново из принятых результатов "
+                "и проверить целиком; отклонённый коммит основанием не становится")
         if base_sha is not None and sha == base_sha.lower():
             raise ValidationError(
                 "integrated_sha: это базовый SHA миссии, изменений карточек в нём нет. "
@@ -479,17 +504,72 @@ def _read_new_issues(value: Any, concerns: tuple[str, ...]) -> list[dict[str, st
     return issues
 
 
-def _read_unavailable(payload: dict[str, Any], rejected_shas: list[str]) -> list[str]:
-    """Отклонённые коммиты, с которыми аудитор не смог сравнить результат. Молчать об этом нельзя."""
+def _read_unavailable(payload: dict[str, Any], rejected_shas: list[str],
+                      prompt_rejected_shas: Iterable[str] | None = None) -> list[str]:
+    """Отклонённые коммиты, с которыми аудитор не смог сравнить результат. Молчать об этом нельзя.
+
+    ``prompt_rejected_shas`` — набор на момент открытия аудиторского шага. Если
+    sibling-аудитор после этого отклонил новые коммиты, устаревший ответ не может
+    молча заявить []: каждый такой SHA обязан быть явно перечислен в
+    ``unavailable_commits`` обновлённого ответа. Программа не отличает «аудитор
+    успел сравнить после исходного промпта» от устаревшего ответа, поэтому
+    требует явного учёта, а не угадывает; шаг при отказе остаётся открытым.
+    """
     field = "unavailable_commits"
     if not rejected_shas:
         _require_absent(payload, (field,), "сравнивать не с чем, поле должно отсутствовать или быть null")
+        _require_absent(payload, ("compared_commits",), "сравнивать не с чем, поле должно отсутствовать или быть null")
         return []
-    if payload.get(field) is None:
+    compared = _read_sha_list(payload, "compared_commits", rejected_shas)
+    raw = payload.get(field)
+    if raw is None:
+        if prompt_rejected_shas is not None:
+            known = {sha.lower() for sha in prompt_rejected_shas}
+            new_since_prompt = [sha for sha in rejected_shas if sha.lower() not in known]
+            unaccounted = [sha for sha in new_since_prompt if sha.lower() not in compared]
+            if unaccounted:
+                raise ValidationError(
+                    f"{field}: после открытия этого аудиторского шага отклонены новые коммиты: "
+                    f"{', '.join(unaccounted)}. В выданном промпте их ещё не было, поэтому ответ "
+                    "не применён и ничего не сохранено. Получите prompt этого же шага заново и в новом "
+                    "ответе явно учтите эти SHA: сравните с ними и оставьте в compared_commits либо "
+                    "перечислите в unavailable_commits; шаг остался открытым, повтор безопасен."
+                )
         raise ValidationError(
             f"{field}: обязательное поле, потому что в миссии есть отклонённые коммиты. Перечислите те, которые не "
             f"удалось получить, а если результат сравнён со всеми — верните []. {_IF_OLD_PROMPT}"
         )
+    shas = [require_sha(item, f"{field}[{index}]")
+            for index, item in enumerate(require_texts(raw, field, allow_empty=True))]
+    _require_unique(shas, f"{field}: SHA")
+    unknown = [sha for sha in shas if sha not in rejected_shas]
+    if unknown:
+        raise ValidationError(f"{field}: в этой миссии не отклоняли {', '.join(unknown)}")
+    if prompt_rejected_shas is not None:
+        accounted = {sha.lower() for sha in [*shas, *compared]}
+        if "compared_commits" in payload:
+            # Снимок в ответе обязан покрывать все отклонённые коммиты миссии:
+            # новые sibling-SHA сюда попадают только из обновлённого промпта.
+            unaccounted = [sha for sha in rejected_shas if sha.lower() not in accounted]
+        else:
+            known = {sha.lower() for sha in prompt_rejected_shas}
+            unaccounted = [sha for sha in rejected_shas
+                           if sha.lower() not in known and sha.lower() not in accounted]
+        if unaccounted:
+            raise ValidationError(
+                f"{field}: после открытия этого аудиторского шага отклонены новые коммиты, не учтённые "
+                f"в ответе: {', '.join(unaccounted)}. Молча считать их сравненными нельзя: ответ не "
+                "применён, замечания не потеряны (шаг открыт). Получите prompt этого же шага заново и "
+                "в новом ответе каждый такой SHA либо оставьте в compared_commits после сравнения, "
+                "либо перечислите в unavailable_commits; повтор после обновления безопасен."
+            )
+    return shas
+
+
+def _read_sha_list(payload: dict[str, Any], field: str, rejected_shas: list[str]) -> list[str]:
+    """Необязательный снимок сравненных отклонённых коммитов (параллельный аудит)."""
+    if payload.get(field) is None:
+        return []
     shas = [require_sha(item, f"{field}[{index}]")
             for index, item in enumerate(require_texts(payload[field], field, allow_empty=True))]
     _require_unique(shas, f"{field}: SHA")
@@ -506,8 +586,17 @@ def _about_result(card: dict[str, Any], critical: list[dict[str, str]]) -> list[
 
 
 def _check_issues_of_pass(card: dict[str, Any], critical: list[dict[str, str]], resolved: dict[str, str],
-                          open_issues: list[dict[str, Any]]) -> list[str]:
-    """Проверить, что pass не обходит критичные проблемы. Возвращает id тех, что он обязан закрыть."""
+                          open_issues: list[dict[str, Any]],
+                          already_closed_issues: Iterable[dict[str, Any]] = ()) -> list[str]:
+    """Проверить, что pass не обходит критичные проблемы. Возвращает id тех, что он обязан закрыть.
+
+    ``already_closed_issues`` сюда передаёт только store/process и только те
+    записи, которые были открыты в промпте именно этого шага (открыты при его
+    открытии и закрыты sibling-проверкой позже). Их повторное подтверждение
+    здесь допустимо, но запись о первом закрытии store не перезаписывает.
+    Произвольно уже закрытая проблема (закрыта до открытия шага или открыта
+    после него) подтверждением не становится.
+    """
     if _about_result(card, critical):
         raise ValidationError(
             "pass несовместим с критичной проблемой безопасности, которая есть или может быть в проверяемом "
@@ -515,6 +604,8 @@ def _check_issues_of_pass(card: dict[str, Any], critical: list[dict[str, str]], 
             "critical_security_issues: только тогда проблемы будут зафиксированы"
         )
     required = [issue["id"] for issue in open_issues if audit_checks(card["code_change"], issue["concerns"])]
+    permitted_closed = [issue["id"] for issue in already_closed_issues
+                        if audit_checks(card["code_change"], issue["concerns"]) and issue["id"] in resolved]
     others = [issue["id"] for issue in open_issues if issue["id"] not in required and issue["id"] in resolved]
     if others:
         raise ValidationError(
@@ -523,6 +614,15 @@ def _check_issues_of_pass(card: dict[str, Any], critical: list[dict[str, str]], 
                if not card["code_change"] else "Проблему в тексте закрывает только аудит карточки с текстом. ")
             + "Уберите её из списка: она останется открытой и этому pass не мешает"
         )
+    unshown = [item for item in resolved
+               if item not in required and item not in permitted_closed and item not in others]
+    if unshown:
+        raise ValidationError(
+            f"resolved_security_issues: {', '.join(unshown)} — не открытая в выданном промпте этого шага "
+            "проблема, которую проверяет эта карточка (уже закрыта до открытия шага, открыта после него "
+            "или относится к другой области). Закрытие фиксирует только проверка, которой проблему "
+            "показали открытой; получите prompt этого же шага заново."
+        )
     unconfirmed = [item for item in required if item not in resolved]
     if unconfirmed:
         raise ValidationError(
@@ -530,7 +630,7 @@ def _check_issues_of_pass(card: dict[str, Any], critical: list[dict[str, str]], 
             "нужно вернуть валидный rework или clarification либо подтвердить закрытие каждой "
             "в resolved_security_issues с основанием"
         )
-    return required
+    return [*required, *[item for item in permitted_closed if item not in required]]
 
 
 def _require_exactly(given: dict[str, str], expected: list[str], field: str) -> None:

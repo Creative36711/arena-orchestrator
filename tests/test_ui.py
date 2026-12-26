@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import html
 import http.client
 import json
+import sqlite3
 import threading
 import unittest
 from unittest import mock
@@ -11,7 +14,7 @@ from urllib.parse import urlencode
 
 from arena_orchestrator.errors import ConcurrencyError, UnconfirmedWriteError, ValidationError
 from arena_orchestrator.ui import DEFAULT_HOST, build_parser, build_server, normalize_answer_text
-from support import BASE, REPO, StoreTestCase, dump, fill
+from support import BASE, LEGACY_SQL, REPO, StoreTestCase, dump, fill, run_cli
 
 
 class UiTestCase(StoreTestCase):
@@ -69,6 +72,29 @@ class UiTestCase(StoreTestCase):
     def executor_answer(self, **changes):
         """Ответ Executor на текущий открытый шаг — как его заполнил бы агент из промпта."""
         return fill(self.store.next_prompt("proj-a"), **changes)
+
+    def prompt_from_ui(self, project="proj-a", step=None):
+        path = f"/prompt?project={project}" + (f"&step={step}" if step else "")
+        body = self.get_ok(path)
+        start = body.index('<textarea id="prompt-text"')
+        start = body.index(">", start) + 1
+        return html.unescape(body[start:body.index("</textarea>", start)])
+
+    def answer_prompt_via_ui(self, prompt_text, *, fenced=True, **changes):
+        """Обычный проход владельца: проверить черновик, посмотреть его, отдельно нажать Apply."""
+        answer = fill(prompt_text, **changes)
+        raw = ("```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```") if fenced \
+            else json.dumps(answer, ensure_ascii=False)
+        status, body, _ = self.post("/answer/preview", {"project": answer["project_id"], "answer": raw})
+        self.assertEqual(status, 200, body)
+        self.assertIn("Применить ответ (Apply)", body)
+        return self.post_ok("/answer/apply",
+                            {"project": answer["project_id"], "answer": normalize_answer_text(raw)})
+
+    def cli_json(self, *args):
+        result = run_cli(self.db, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
 
 
 class TestProjectAndMissionViews(UiTestCase):
@@ -419,6 +445,109 @@ class TestMissionActions(UiTestCase):
         self.assertIn("Результат неизвестен", body)
         self.assertIn("Не повторяйте действие вслепую", body)
         self.assertNotIn("Traceback", body)
+
+
+class TestUiCliSequentialContract(UiTestCase):
+    """UI и CLI — одна база и одни операции Store: проход, промпт и отказы совпадают."""
+
+    def cli_mission(self):
+        self.assertEqual(run_cli(self.db, "init").returncode, 0)  # база уже создана в setUp: init идемпотентен-чтением
+        created = run_cli(self.db, "project-create", "--name", "Проект", "--repo", REPO, "--id", "proj-a")
+        self.assertEqual(created.returncode, 0, created.stderr)
+        started = run_cli(self.db, "new-mission", "--project", "proj-a", "--goal", "Добавить приветствие",
+                          "--base-sha", BASE, "--id", "mission-a")
+        self.assertEqual(started.returncode, 0, started.stderr)
+
+    def test_ui_prompt_matches_cli_prompt_for_same_open_step(self):
+        self.cli_mission()
+        cli = run_cli(self.db, "prompt", "--project", "proj-a")
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(self.prompt_from_ui().rstrip("\n"), cli.stdout.rstrip("\n"))
+
+    def test_full_sequential_mission_through_ui_and_cli_agree(self):
+        self.cli_mission()
+        # Reviewer: предложение -> задачи; затем пауза не меняет открытый шаг исполнителя.
+        self.answer_prompt_via_ui(self.prompt_from_ui())
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_executor")
+        step_before_pause = self.store.status("proj-a")["mission"]["step_id"]
+        self.post_ok("/mission/pause", {"project": "proj-a"})
+        status, body, _ = self.get("/prompt?project=proj-a")
+        self.assertEqual(status, 409)
+        self.assertIn("приостановлен", body)
+        self.post_ok("/mission/resume", {"project": "proj-a"})
+        self.assertEqual(self.store.status("proj-a")["mission"]["step_id"], step_before_pause)
+        # Executor -> Auditor -> итоговая приёмка Reviewer, каждый раз промпт из UI.
+        self.answer_prompt_via_ui(self.prompt_from_ui(), fenced=False)
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
+        self.answer_prompt_via_ui(self.prompt_from_ui())
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_final_acceptance")
+        body = self.answer_prompt_via_ui(self.prompt_from_ui())
+        self.assertIn("Ответ принят", body)
+        cli_status = self.cli_json("status", "--project", "proj-a")
+        self.assertEqual(cli_status["mission"]["status"], "completed")
+        self.assertEqual(cli_status["mission"]["stage"], "completed")
+        self.assertEqual([p["id"] for p in self.cli_json("project-list")], ["proj-a"])  # проект не потерян и не продублирован
+        history = self.cli_json("history", "--project", "proj-a", "--limit", "100")
+        self.assertTrue(any(event["event_type"] == "mission_proposal_applied" for event in history))
+
+    def test_validation_failures_preserve_db_and_correct_answer_then_works(self):
+        self.start()  # открыт шаг Executor у карточки с кодом
+        prompt = self.prompt_from_ui()
+        good = fill(prompt)
+        bad_answers = [
+            {**good, "type": "auditor_result"},          # не тот тип ответа для шага
+            {**good, "summary": "<<ЗАПОЛНИ: что сделано>>"},  # незаполненная заглушка
+            {**good, "sha": "не-sha"},                    # не полный SHA
+        ]
+        for bad in bad_answers:
+            before = dump(self.db)
+            status, body, _ = self.post("/answer/apply",
+                                        {"project": "proj-a", "answer": json.dumps(bad, ensure_ascii=False)})
+            self.assertIn(status, (400, 409), body)
+            self.assertNotIn("Traceback", body)
+            self.assertEqual(dump(self.db), before)
+            self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_executor")
+        self.answer_prompt_via_ui(prompt)  # тот же открытый шаг, теперь верный ответ
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
+
+    def test_work_on_one_project_preserves_another_project(self):
+        self.start()
+        self.store.create_project("Второй проект", f"{REPO}-proj-b", "proj-b")
+        self.store.new_mission("proj-b", "Другая цель", BASE, "mission-b")
+        before_b = self.store.status("proj-b")
+        self.answer_prompt_via_ui(self.prompt_from_ui())
+        self.assertEqual(self.store.status("proj-b"), before_b)
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
+
+    def test_legacy_database_is_explained_and_not_altered_by_ui(self):
+        legacy_db = self.dir / "legacy.db"
+        conn = sqlite3.connect(legacy_db)
+        try:
+            conn.executescript(LEGACY_SQL)
+            conn.commit()
+        finally:
+            conn.close()
+        before_hash = hashlib.sha256(legacy_db.read_bytes()).hexdigest()
+        server = build_server(legacy_db, host=DEFAULT_HOST, port=0)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address
+            conn = http.client.HTTPConnection(host, port, timeout=10)
+            try:
+                conn.request("GET", "/")
+                response = conn.getresponse()
+                body = response.read().decode("utf-8")
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+        self.assertEqual(response.status, 500)
+        self.assertIn("migrate", body)
+        self.assertNotIn("Traceback", body)
+        self.assertEqual(hashlib.sha256(legacy_db.read_bytes()).hexdigest(), before_hash)
 
 
 class TestMissingDatabase(UiTestCase):

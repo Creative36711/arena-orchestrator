@@ -214,8 +214,24 @@ class TestSafetyAndReadOnly(UiTestCase):
     def test_security_headers(self):
         self.start()
         _status, _body, headers = self.get("/?project=proj-a")
-        self.assertIn("default-src 'none'", headers.get("Content-Security-Policy", ""))
+        csp = headers.get("Content-Security-Policy", "")
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
         self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+
+    def test_frame_ancestors_present_on_error_pages(self):
+        # frame-ancestors 'none' должен быть и на страницах ошибок, не только на успехе.
+        self.start()
+        cases = []
+        cases.append(self.get("/no-such-page"))                      # 404
+        cases.append(self.get("/history?project=proj-a&limit=abc"))   # 400 validation
+        cases.append(self.get("/?project=proj-a", method="POST"))    # 405
+        cases.append(self.post("/mission/pause", {"project": "proj-a"}, token=False))  # 403
+        for status, _body, headers in cases:
+            self.assertIn(status, (400, 403, 404, 405), status)
+            self.assertIn("frame-ancestors 'none'",
+                          headers.get("Content-Security-Policy", ""), status)
 
 
 class TestNormalizeAnswer(unittest.TestCase):

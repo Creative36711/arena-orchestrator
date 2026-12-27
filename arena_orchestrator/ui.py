@@ -112,6 +112,31 @@ def require_loopback_host(host: str) -> str:
     return (host or "").strip()
 
 
+def host_from_header(host_header: str) -> str:
+    """Выделить сам адрес из заголовка Host (без порта), с учётом IPv6 в скобках.
+
+    ``Host`` может быть ``127.0.0.1:8765``, ``[::1]:8765``, ``localhost:8765``
+    или пустым. Для проверки loopback нужен именно адрес, без порта и скобок.
+    """
+    value = (host_header or "").strip()
+    if not value:
+        return ""
+    if value.startswith("["):  # IPv6 в скобках: [::1] или [::1]:port
+        end = value.find("]")
+        if end != -1:
+            return value[1:end]
+    try:
+        ipaddress.ip_address(value)  # литерал без порта — IPv4 или IPv6
+        return value
+    except ValueError:
+        pass
+    if ":" in value:  # host:port — порт справа от последнего двоеточия
+        head, _, tail = value.rpartition(":")
+        if tail.isdigit():
+            return head
+    return value
+
+
 # Только подписи для дисплея. Сами значения (`stage` и т. п.) программа показывает
 # рядом как есть — источник правды всегда `Store`, а не эта таблица.
 _STAGE_LABELS = {
@@ -766,7 +791,28 @@ class _UIHandler(BaseHTTPRequestHandler):
             "существующая командная строка (prompt, apply, pause, resume, stop).")
         self._send(405, page, extra_headers={"Allow": "GET, HEAD, POST"})
 
+    def _refuse_bad_host(self, *, head_only: bool = False) -> bool:
+        """Единая проверка Host-заголовка для GET, HEAD и POST до маршрута и данных.
+
+        Заголовок Host должен быть loopback этого компьютера. Иначе страница могла
+        быть встроена чужой страницей (rebinding) или подменена через внешнюю
+        точку доступа — тогда данные проекта ушли не этому серверу. Отказ идёт до
+        чтения маршрута, формы и базы. Возвращает True, если запрос отклонён.
+        """
+        header = self.headers.get("Host", "")
+        if not is_loopback_host(host_from_header(header)):
+            self._send(400, _error_page(
+                "Не тот Host-заголовок",
+                f"Интерфейс отвечает только на loopback-Host этого компьютера "
+                f"(127.0.0.1, ::1, localhost). Заголовок Host {header!r} отклонён: "
+                "маршрут не читался и база не менялась."),
+                head_only=head_only)
+            return True
+        return False
+
     def do_POST(self) -> None:
+        if self._refuse_bad_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         if path not in _WRITE_ROUTES:
@@ -809,6 +855,8 @@ class _UIHandler(BaseHTTPRequestHandler):
         self._handle(head_only=True)
 
     def _handle(self, *, head_only: bool) -> None:
+        if self._refuse_bad_host(head_only=head_only):
+            return
         try:
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"

@@ -18,7 +18,8 @@ from urllib.parse import urlencode
 from arena_orchestrator import ui
 from arena_orchestrator.errors import ConcurrencyError, UnconfirmedWriteError, ValidationError
 from arena_orchestrator.ui import (DEFAULT_HOST, build_parser, build_server,
-                                  is_loopback_host, normalize_answer_text, require_loopback_host)
+                                  host_from_header, is_loopback_host,
+                                  normalize_answer_text, require_loopback_host)
 from support import BASE, LEGACY_SQL, REPO, ROOT, StoreTestCase, dump, fill, run_cli
 
 
@@ -650,6 +651,97 @@ class TestBindHostPolicy(StoreTestCase):
             self.assertEqual(server.socket.family, socket.AF_INET6)
         finally:
             server.server_close()
+
+
+class TestHostHeaderValidation(UiTestCase):
+    """Единая проверка Host-заголовка для GET, HEAD и POST до маршрута и данных."""
+
+    def _request(self, method, path, *, host=None, skip_host=False,
+                 body=None, content_type=None):
+        h, port = self.server.server_address
+        conn = http.client.HTTPConnection(h, port, timeout=10)
+        try:
+            if skip_host:
+                conn.putrequest(method, path, skip_host=True)
+                if content_type:
+                    conn.putheader("Content-Type", content_type)
+                if body is not None:
+                    conn.putheader("Content-Length", str(len(body)))
+                conn.endheaders()
+                if body is not None:
+                    conn.send(body)
+            else:
+                headers = {}
+                if host is not None:
+                    headers["Host"] = host
+                if content_type:
+                    headers["Content-Type"] = content_type
+                conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            return response.status, response.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def test_host_from_header_parses_address_without_port(self):
+        self.assertEqual(host_from_header("127.0.0.1:8765"), "127.0.0.1")
+        self.assertEqual(host_from_header("[::1]:8765"), "::1")
+        self.assertEqual(host_from_header("localhost:8765"), "localhost")
+        self.assertEqual(host_from_header("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(host_from_header("::1"), "::1")
+        self.assertEqual(host_from_header("attacker.example:8080"), "attacker.example")
+        self.assertEqual(host_from_header(""), "")
+
+    def test_foreign_host_rejected_for_all_three_methods(self):
+        for method, path in (("GET", "/"), ("HEAD", "/"), ("POST", "/answer/preview")):
+            before = dump(self.db)
+            status, body = self._request(method, path, host="attacker.example")
+            self.assertEqual(status, 400, f"{method} {path}: {body}")
+            if method != "HEAD":  # у HEAD в ответе нет тела по определению
+                self.assertIn("Host", body)
+            self.assertEqual(dump(self.db), before, method)
+
+    def test_missing_host_rejected_for_all_three_methods(self):
+        for method, path in (("GET", "/"), ("HEAD", "/"), ("POST", "/answer/preview")):
+            before = dump(self.db)
+            status, body = self._request(method, path, skip_host=True)
+            self.assertEqual(status, 400, f"{method} {path}: {body}")
+            if method != "HEAD":  # у HEAD в ответе нет тела по определению
+                self.assertIn("Host", body)
+            self.assertEqual(dump(self.db), before, method)
+
+    def test_foreign_host_blocks_token_protected_write_before_form_read(self):
+        # Даже с верным токеном чужой Host отклоняется до чтения формы и маршрута.
+        fields = urlencode({"project": "proj-a", "answer": "{}", "ui_token": self.server.ui_token})
+        before = dump(self.db)
+        status, body = self._request("POST", "/answer/apply", host="attacker.example",
+                                     body=fields,
+                                     content_type="application/x-www-form-urlencoded")
+        self.assertEqual(status, 400, body)
+        self.assertEqual(dump(self.db), before)
+
+    def test_valid_loopback_host_continues_for_all_three_methods(self):
+        self.start()
+        host, port = self.server.server_address
+        shown_host = f"127.0.0.1:{port}"
+        status, body = self._request("GET", "/", host=shown_host)
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("Traceback", body)
+        status, _ = self._request("HEAD", "/", host=shown_host)
+        self.assertEqual(status, 200)
+        # Токен-защищённая запись с корректным loopback-Host продолжает работать.
+        answer = self.executor_answer()
+        raw = json.dumps(answer, ensure_ascii=False)
+        status, body = self._request("POST", "/answer/preview", host=shown_host,
+                                     body=urlencode({"project": answer["project_id"], "answer": raw,
+                                                      "ui_token": self.server.ui_token}),
+                                     content_type="application/x-www-form-urlencoded")
+        self.assertEqual(status, 200, body)
+
+    def test_existing_token_protected_flow_unaffected(self):
+        # Полный обычный проход владельца: проверка и применение с авто-Host (loopback).
+        self.start()
+        self.answer_prompt_via_ui(self.prompt_from_ui())
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
 
 
 class TestUiCommandLine(unittest.TestCase):

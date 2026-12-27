@@ -113,18 +113,28 @@ def require_loopback_host(host: str) -> str:
 
 
 def host_from_header(host_header: str) -> str:
-    """Выделить сам адрес из заголовка Host (без порта), с учётом IPv6 в скобках.
+    """Выделить адрес из заголовка Host, если вся строка — корректный authority.
 
     ``Host`` может быть ``127.0.0.1:8765``, ``[::1]:8765``, ``localhost:8765``
-    или пустым. Для проверки loopback нужен именно адрес, без порта и скобок.
+    или без порта. Всё значение должно быть корректным: после закрывающей
+    скобки IPv6 допустимы только порт (``:port``), а после IPv4-имени — только
+    порт. Иначе — пустая строка, которая не проходит проверку loopback (fail-closed),
+    поэтому чужеродный атакуюший контент после адреса не проскакивает проверку.
     """
     value = (host_header or "").strip()
     if not value:
         return ""
-    if value.startswith("["):  # IPv6 в скобках: [::1] или [::1]:port
-        end = value.find("]")
-        if end != -1:
-            return value[1:end]
+    if value.startswith("["):  # IPv6 в скобках: [addr] или [addr]:port
+        end_bracket = value.find("]")
+        if end_bracket == -1:
+            return ""  # нет закрывающей скобки — некорректный authority
+        inner = value[1:end_bracket]
+        rest = value[end_bracket + 1:]
+        if rest == "":
+            return inner
+        if rest.startswith(":") and rest[1:].isdigit() and rest[1:] != "":
+            return inner
+        return ""  # после ']' — что угодно, кроме порта: некорректно
     try:
         ipaddress.ip_address(value)  # литерал без порта — IPv4 или IPv6
         return value
@@ -132,9 +142,9 @@ def host_from_header(host_header: str) -> str:
         pass
     if ":" in value:  # host:port — порт справа от последнего двоеточия
         head, _, tail = value.rpartition(":")
-        if tail.isdigit():
+        if head and tail.isdigit():
             return head
-    return value
+    return ""
 
 
 # Только подписи для дисплея. Сами значения (`stage` и т. п.) программа показывает
@@ -792,19 +802,30 @@ class _UIHandler(BaseHTTPRequestHandler):
         self._send(405, page, extra_headers={"Allow": "GET, HEAD, POST"})
 
     def _refuse_bad_host(self, *, head_only: bool = False) -> bool:
-        """Единая проверка Host-заголовка для GET, HEAD и POST до маршрута и данных.
+        """Единая проверка заголовка Host для GET, HEAD и POST до маршрута и данных.
 
-        Заголовок Host должен быть loopback этого компьютера. Иначе страница могла
-        быть встроена чужой страницей (rebinding) или подменена через внешнюю
-        точку доступа — тогда данные проекта ушли не этому серверу. Отказ идёт до
-        чтения маршрута, формы и базы. Возвращает True, если запрос отклонён.
+        Допускается ровно один заголовок Host, и его значение должно быть loopback
+        нием этого компьютера. Иначе страница могла быть встроена чужой страницей
+        (rebinding) или подменена — тогда данные проекта ушли не этому серверу.
+        Повторяющиеся или отсутствующие Host-заголовки отклоняются без разбора,
+        даже если первый из них выглядит локально. Отказ идёт до чтения маршрута,
+        формы и базы. Возвращает True, если запрос отклонён.
         """
-        header = self.headers.get("Host", "")
-        if not is_loopback_host(host_from_header(header)):
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1:
+            self._send(400, _error_page(
+                "Неоднозначный Host-заголовок",
+                "Запрос должен содержать ровно один заголовок Host, и он должен быть "
+                "loopback-адресом этого компьютера (127.0.0.1, ::1, localhost). "
+                "Маршрут не читался и база не менялась."),
+                head_only=head_only)
+            return True
+        host = hosts[0]
+        if not is_loopback_host(host_from_header(host)):
             self._send(400, _error_page(
                 "Не тот Host-заголовок",
                 f"Интерфейс отвечает только на loopback-Host этого компьютера "
-                f"(127.0.0.1, ::1, localhost). Заголовок Host {header!r} отклонён: "
+                f"(127.0.0.1, ::1, localhost). Заголовок Host {host!r} отклонён: "
                 "маршрут не читался и база не менялась."),
                 head_only=head_only)
             return True

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -52,6 +53,38 @@ DEFAULT_HISTORY_LIMIT = 50
 MAX_FORM_BYTES = 16 * 1024 * 1024
 _WRITE_ROUTES = frozenset({"/answer/preview", "/answer/apply",
                            "/mission/pause", "/mission/resume", "/mission/stop"})
+
+
+def is_loopback_host(host: str) -> bool:
+    """Адрес принадлежит loopback этого компьютера? Только такое биндирование безопасно."""
+    candidate = (host or "").strip()
+    if not candidate:
+        return False
+    # `localhost` — условное имя, которое всегда разрешается в loopback этого компьютера.
+    if candidate.lower() == "localhost":
+        return True
+    # Литеральный адрес: проверяем строго по адресу. Имя хоста, которое может
+    # разрешаться и в сеть, здесь не принимается — проверка fail-closed.
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def require_loopback_host(host: str) -> str:
+    """Отклонить не-loopback цель бинда до создания сокета.
+
+    Единое правило для прямого вызова ``build_server`` и для ``--host`` команды:
+    сервер по умолчанию слушает только этот компьютер, а сетевой бинд — только
+    осознанный, поэтому он отклоняется без исключений и без изменения состояния.
+    """
+    if not is_loopback_host(host):
+        shown = (host or "").strip()
+        raise ValidationError(
+            f"host: слушать можно только на loopback-адресе этого компьютера "
+            f"(127.0.0.1, ::1, localhost); адрес {shown!r} отклонён.")
+    return (host or "").strip()
+
 
 # Только подписи для дисплея. Сами значения (`stage` и т. п.) программа показывает
 # рядом как есть — источник правды всегда `Store`, а не эта таблица.
@@ -1011,6 +1044,8 @@ def _parse_limit(raw: str | None) -> int:
 
 def build_server(db_path: str | Path, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
     """Сервер интерфейса. ``Store`` базу сам не создаёт — нужны существующие ``init``/``migrate``."""
+    # Не-loopback цель бинда отклоняется до создания сокета: сетевой доступ — не по умолчанию.
+    host = require_loopback_host(host)
     return _UIServer((host, port), Store(db_path))
 
 
@@ -1026,7 +1061,8 @@ def build_parser() -> argparse.ArgumentParser:
                              f"{default_db_path()}".replace("%", "%%"))
     parser.add_argument("--host", default=DEFAULT_HOST, metavar="АДРЕС",
                         help=f"адрес прослушивания; по умолчанию {DEFAULT_HOST} (только этот компьютер). "
-                             "0.0.0.0 стоит задавать, только если нужен доступ по сети осознанно")
+                             "допускаются только loopback-адреса (127.0.0.1, ::1, localhost); "
+                             "сетевой бинд отклоняется")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, metavar="НОМЕР",
                         help=f"порт; по умолчанию {DEFAULT_PORT}")
     return parser
@@ -1038,11 +1074,16 @@ def main(argv: list[str] | None = None) -> int:
         build_parser().error("--db: укажите файл базы или опустите параметр, чтобы использовать базу по умолчанию.")
     if not str(args.host).strip():
         build_parser().error("--host: укажите адрес, например 127.0.0.1.")
+    # То же правило, что и в build_server: не-loopback адрес отклоняется до старта.
+    try:
+        args.host = require_loopback_host(args.host)
+    except ValidationError as exc:
+        build_parser().error(str(exc))
     if not 0 <= args.port <= 65535:
         build_parser().error("--port: ожидается целое число от 0 до 65535.")
     db_path = default_db_path() if args.db is None else Path(os.path.expanduser(args.db))
     server = build_server(db_path, host=args.host, port=args.port)
-    shown_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    shown_host = args.host
     actual_port = server.server_address[1]
     print(f"Интерфейс открыт: http://{shown_host}:{actual_port}/ "
           f"(база: {db_path}; остановить сервер — Ctrl+C)", flush=True)

@@ -7,14 +7,18 @@ import html
 import http.client
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 import unittest
 from unittest import mock
 from urllib.parse import urlencode
 
+from arena_orchestrator import ui
 from arena_orchestrator.errors import ConcurrencyError, UnconfirmedWriteError, ValidationError
-from arena_orchestrator.ui import DEFAULT_HOST, build_parser, build_server, normalize_answer_text
-from support import BASE, LEGACY_SQL, REPO, StoreTestCase, dump, fill, run_cli
+from arena_orchestrator.ui import (DEFAULT_HOST, build_parser, build_server,
+                                  is_loopback_host, normalize_answer_text, require_loopback_host)
+from support import BASE, LEGACY_SQL, REPO, ROOT, StoreTestCase, dump, fill, run_cli
 
 
 class UiTestCase(StoreTestCase):
@@ -575,6 +579,53 @@ class TestMissingDatabase(UiTestCase):
             thread.join(timeout=10)
 
 
+class TestBindHostPolicy(StoreTestCase):
+    """Не-loopback бинд отклоняется до сокета; loopback-старт не трогается."""
+
+    LOOPBACK = ("127.0.0.1", "::1", "localhost", " 127.0.0.1 ")
+    NOT_LOOPBACK = ("0.0.0.0", "::", "192.168.1.10", "10.0.0.5", "8.8.8.8",
+                    "example.com", "", " ")
+
+    def test_loopback_detection(self):
+        for host in self.LOOPBACK:
+            self.assertTrue(is_loopback_host(host), host)
+        for host in self.NOT_LOOPBACK:
+            self.assertFalse(is_loopback_host(host), host)
+
+    def test_require_loopback_host_accepts_and_normalizes(self):
+        for host in self.LOOPBACK:
+            self.assertEqual(require_loopback_host(host), host.strip())
+
+    def test_require_loopback_host_rejects_non_loopback(self):
+        for host in self.NOT_LOOPBACK:
+            with self.assertRaises(ValidationError):
+                require_loopback_host(host)
+
+    def test_build_server_rejects_non_loopback_before_binding(self):
+        # Пока стратегия не пропустит адрес, сокет не должен быть создан:
+        # конструктор сервера (он bindит) не доходит до вызова.
+        with mock.patch.object(ui._UIServer, "__init__",
+                               side_effect=AssertionError("socket was bound")) as init:
+            with self.assertRaises(ValidationError):
+                build_server(self.db, host="0.0.0.0", port=0)
+            init.assert_not_called()
+
+    def test_build_server_rejects_every_non_loopback_target(self):
+        for host in self.NOT_LOOPBACK:
+            with self.assertRaises(ValidationError):
+                build_server(self.db, host=host, port=0)
+
+    def test_build_server_still_starts_loopback_without_docker(self):
+        # Обычный старт на loopback: без Docker и без новых зависимостей.
+        server = build_server(self.db, host=DEFAULT_HOST, port=0)
+        try:
+            host, port = server.server_address
+            self.assertEqual(host, DEFAULT_HOST)
+            self.assertGreater(port, 0)
+        finally:
+            server.server_close()
+
+
 class TestUiCommandLine(unittest.TestCase):
     def test_parser_defaults_to_loopback(self):
         args = build_parser().parse_args([])
@@ -582,9 +633,33 @@ class TestUiCommandLine(unittest.TestCase):
         self.assertGreater(args.port, 0)
 
     def test_main_rejects_empty_host(self):
-        from arena_orchestrator.ui import main
         with self.assertRaises(SystemExit):
-            main(["--host", " "])
+            ui.main(["--host", " "])
+
+    def test_main_rejects_non_loopback_host(self):
+        for host in ("0.0.0.0", "::", "192.168.0.10", "10.1.2.3",
+                     "8.8.8.8", "example.com"):
+            with self.assertRaises(SystemExit):
+                ui.main(["--host", host])
+
+    def test_main_starts_loopback_host(self):
+        # --host 127.0.0.1 проходит ту же политику и запускает сервер.
+        server = mock.MagicMock()
+        server.server_address = (DEFAULT_HOST, 0)
+        with mock.patch.object(ui, "build_server", return_value=server) as build:
+            rc = ui.main(["--host", DEFAULT_HOST, "--port", "0"])
+        self.assertEqual(rc, 0)
+        build.assert_called_once()
+        self.assertEqual(build.call_args.kwargs["host"], DEFAULT_HOST)
+        server.serve_forever.assert_called_once()
+
+    def test_cli_process_rejects_non_loopback_host(self):
+        # Настоящий вызов команды: отказ по --host до любого старта сервера.
+        result = subprocess.run(
+            [sys.executable, "-m", "arena_orchestrator.ui", "--host", "0.0.0.0"],
+            cwd=ROOT, capture_output=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--host", result.stderr.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":

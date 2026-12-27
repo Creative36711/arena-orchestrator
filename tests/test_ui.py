@@ -7,6 +7,7 @@ import html
 import http.client
 import json
 import sqlite3
+import socket
 import subprocess
 import sys
 import threading
@@ -616,12 +617,37 @@ class TestBindHostPolicy(StoreTestCase):
                 build_server(self.db, host=host, port=0)
 
     def test_build_server_still_starts_loopback_without_docker(self):
-        # Обычный старт на loopback: без Docker и без новых зависимостей.
-        server = build_server(self.db, host=DEFAULT_HOST, port=0)
+        # Настоящий старт на каждом loopback-адресе: сокет bindится, GET / отдаётся 200.
+        # Без Docker и без новых зависимостей. IPv6-адрес (::1) тянет family AF_INET6,
+        # иначе базовый IPv4-сервер упал бы здесь же.
+        for host in ("127.0.0.1", "::1", "localhost"):
+            server = build_server(self.db, host=host, port=0)
+            thread = threading.Thread(target=server.serve_forever,
+                                      kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                address = server.server_address
+                bound_host, port = address[0], address[1]
+                self.assertEqual(bound_host, host if host != "localhost" else "127.0.0.1")
+                self.assertGreater(port, 0)
+                conn = http.client.HTTPConnection(bound_host, port, timeout=10)
+                try:
+                    conn.request("GET", "/")
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200, host)
+                    self.assertTrue(response.read())
+                finally:
+                    conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=10)
+
+    def test_build_server_ipv6_target_uses_inet6_family(self):
+        # IPv6-литерал должен подняться на AF_INET6, а не упасть с gaierror.
+        server = build_server(self.db, host="::1", port=0)
         try:
-            host, port = server.server_address
-            self.assertEqual(host, DEFAULT_HOST)
-            self.assertGreater(port, 0)
+            self.assertEqual(server.socket.family, socket.AF_INET6)
         finally:
             server.server_close()
 
@@ -643,15 +669,16 @@ class TestUiCommandLine(unittest.TestCase):
                 ui.main(["--host", host])
 
     def test_main_starts_loopback_host(self):
-        # --host 127.0.0.1 проходит ту же политику и запускает сервер.
-        server = mock.MagicMock()
-        server.server_address = (DEFAULT_HOST, 0)
-        with mock.patch.object(ui, "build_server", return_value=server) as build:
-            rc = ui.main(["--host", DEFAULT_HOST, "--port", "0"])
-        self.assertEqual(rc, 0)
-        build.assert_called_once()
-        self.assertEqual(build.call_args.kwargs["host"], DEFAULT_HOST)
-        server.serve_forever.assert_called_once()
+        # --host 127.0.0.1 и --host ::1 проходят ту же политику и запускают сервер.
+        for host in (DEFAULT_HOST, "::1"):
+            server = mock.MagicMock()
+            server.server_address = (host, 0, 0, 0) if host == "::1" else (host, 0)
+            with mock.patch.object(ui, "build_server", return_value=server) as build:
+                rc = ui.main(["--host", host, "--port", "0"])
+            self.assertEqual(rc, 0, host)
+            build.assert_called_once()
+            self.assertEqual(build.call_args.kwargs["host"], host)
+            server.serve_forever.assert_called_once()
 
     def test_cli_process_rejects_non_loopback_host(self):
         # Настоящий вызов команды: отказ по --host до любого старта сервера.

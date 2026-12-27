@@ -30,6 +30,7 @@ import hmac
 import ipaddress
 import json
 import os
+import socket
 import secrets
 import sys
 from html import escape
@@ -69,6 +70,31 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(candidate).is_loopback
     except ValueError:
         return False
+
+
+def display_host(host: str) -> str:
+    """Адрес для ссылки в сообщении старта: IPv6-адрес в квадратных скобках."""
+    candidate = (host or "").strip()
+    try:
+        if ipaddress.ip_address(candidate).version == 6:
+            return f"[{candidate}]"
+    except ValueError:
+        pass
+    return candidate
+
+
+def address_family_for_host(host: str) -> int:
+    """Подfamily сокета для адреса бинда: IPv6-литерал — AF_INET6, иначе IPv4.
+
+    ``ThreadingHTTPServer`` по умолчанию прослушивает только IPv4, поэтому
+    ``::1`` без этого не поднимется. Loopback-политика уже гарантирует, что
+    здесь может прийти только локальный адрес, но именно этот адрес решает family.
+    """
+    candidate = (host or "").strip()
+    try:
+        return socket.AF_INET6 if ipaddress.ip_address(candidate).version == 6 else socket.AF_INET
+    except ValueError:
+        return socket.AF_INET
 
 
 def require_loopback_host(host: str) -> str:
@@ -660,6 +686,9 @@ class _UIServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address: tuple[str, int], store: Store) -> None:
+        # IPv6-адрес (например ::1) требует family AF_INET6: базовый класс прослушивает
+        # только IPv4 и упал бы с gaierror на bind.
+        self.address_family = address_family_for_host(server_address[0])
         self.ui_store = store
         # Токен живёт только в памяти этого процесса и в формах, которые он отдаёт.
         # В адрес страницы и в журнал он не попадает; после перезапуска старые формы честно откажут.
@@ -1083,7 +1112,7 @@ def main(argv: list[str] | None = None) -> int:
         build_parser().error("--port: ожидается целое число от 0 до 65535.")
     db_path = default_db_path() if args.db is None else Path(os.path.expanduser(args.db))
     server = build_server(db_path, host=args.host, port=args.port)
-    shown_host = args.host
+    shown_host = display_host(args.host)
     actual_port = server.server_address[1]
     print(f"Интерфейс открыт: http://{shown_host}:{actual_port}/ "
           f"(база: {db_path}; остановить сервер — Ctrl+C)", flush=True)

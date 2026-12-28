@@ -231,12 +231,21 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 ответа и завершается кодом 2. Источник ответа у неё тот же, что у `apply`: `--file`,
 `--json` или stdin.
 
+Команда `watch` убирает владельца и из сдачи ответа: она следит за папкой `inbox` рядом
+с базой (создаётся при необходимости) и применяет ответы ровно как `apply` — только на
+текущий открытый шаг. Применённый файл уходит в соседнюю `applied/` с файлом результата
+(`<имя>.result.json`), отклонённый — в `rejected/` с первой точной ошибкой
+(`<имя>.error.txt`: строка и столбец для синтаксиса, поле и причина для схемы), повтор
+уже применённого ответа помечается duplicate и второй раз не применяется. Остановка —
+`Ctrl+C`; если миссия на паузе, watch останавливается сам, а файлы остаются в `inbox`
+до `resume` и нового запуска. Периодичность опроса — `--interval` (по умолчанию 1 секунда).
+
 В каждом промпте есть готовый шаблон ответа с правильными идентификаторами.
 Образцы форматов лежат в `examples/`. Шаблоны и образцы нельзя отправить как
 есть: ответ с незаполненной заглушкой `<<ЗАПОЛНИ…>>` отклоняется.
 
 Команды: `init`, `migrate`, `project-create`, `project-list`, `project-select`,
-`project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `pause`, `resume`, `stop`,
+`project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`. Подробности — `--help`, в том числе после имени команды.
 

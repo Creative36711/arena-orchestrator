@@ -715,6 +715,12 @@ class Store:
             _check_feedback_transition(conn, view, transition, feedback)
             return {"valid": True, "type": envelope["type"], "step_id": step["id"]}
 
+    def has_paused_mission(self) -> bool:
+        """Есть ли активная миссия на паузе: дежурная приёмка (watch) в паузе не работает."""
+        with self._read() as conn:
+            return conn.execute(
+                "SELECT 1 FROM missions WHERE status = 'active' AND paused != 0 LIMIT 1").fetchone() is not None
+
 
 # --- переходы ---------------------------------------------------------------------------------
 

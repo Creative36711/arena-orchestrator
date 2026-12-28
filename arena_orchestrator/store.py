@@ -22,7 +22,8 @@ from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAG
                        feedback_owner_action, read_tool_feedback)
 from .process import Transition
 from .prompts import build_prompt
-from .validation import require_choice, require_id, require_line, require_session_label, require_sha, require_text
+from .validation import (require_choice, require_id, require_line, require_optional_line, require_session_label,
+                       require_sha, require_text)
 
 # Язык сгенерированных инструкций в промптах. Тексты владельцу (status, ошибки, справка)
 # остаются русскими: язык промпта — не язык программы. Данные процесса не переводятся.
@@ -49,18 +50,27 @@ class Store:
 
     # --- проекты ------------------------------------------------------------------------
 
-    def create_project(self, name: str, repo_url: str, project_id: str | None = None) -> dict[str, Any]:
+    def create_project(self, name: str, repo_url: str, project_id: str | None = None, *,
+                       repo_folder: str | None = None, host_name: str | None = None,
+                       access_mode: str | None = None) -> dict[str, Any]:
+        # Контекст ПК владельца (UI-PILOT-04) необязателен: пустое значение —
+        # поле не задано, и промпты проекта остаются байт-в-байт прежними.
         project = {
             "id": uuid.uuid4().hex if project_id is None else require_id(project_id, "id проекта"),
             "name": require_line(name, "name"),
             "repo_url": require_line(repo_url, "repo"),
+            "repo_folder": require_optional_line(repo_folder, "repo_folder"),
+            "host_name": require_optional_line(host_name, "host_name"),
+            "access_mode": require_optional_line(access_mode, "access_mode"),
         }
         with self._write() as conn:
             others = conn.execute("SELECT id, repo_url FROM projects ORDER BY created_at, id").fetchall()
             if any(other["id"] == project["id"] for other in others):
                 raise ValidationError(f"Проект с id {project['id']} уже существует.")
-            conn.execute("INSERT INTO projects (id, name, repo_url, created_at) VALUES (?, ?, ?, ?)",
-                         (*project.values(), now()))
+            conn.execute(
+                "INSERT INTO projects (id, name, repo_url, repo_folder, host_name, access_mode, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (*project.values(), now()))
             _add_event(conn, project["id"], None, "project_created",
                        details={"name": project["name"], "repo_url": project["repo_url"]})
         same = [other["id"] for other in others if _same_repo(other["repo_url"], project["repo_url"])]
@@ -70,6 +80,28 @@ class Store:
                 "Если проект создан повторно по ошибке, работайте с прежним."
             )
         return project
+
+    def set_project_pc_context(self, project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Задать или снять поля контекста ПК проекта одной явной операцией.
+
+        Присутствие ключа в ``updates`` означает «изменить это поле»: строка
+        задаёт значение, ``None`` или пустая строка снимает его. Поля, которых
+        в updates нет, не трогаются; ничего не происходит молча.
+        """
+        allowed = ("repo_folder", "host_name", "access_mode")
+        unknown = sorted(set(updates) - set(allowed))
+        if unknown:
+            raise ValidationError(f"Неизвестные поля контекста ПК: {', '.join(unknown)}")
+        if not updates:
+            raise ValidationError("Укажите хотя бы одно поле контекста ПК: repo_folder, host_name или access_mode.")
+        normalized = {field: require_optional_line(updates[field], field) for field in allowed if field in updates}
+        with self._write() as conn:
+            _project(conn, project_id)
+            assignments = ", ".join(f"{field} = ?" for field in normalized)  # имена полей — только из allowlist
+            conn.execute(f"UPDATE projects SET {assignments} WHERE id = ?",
+                         (*normalized.values(), project_id))
+            _add_event(conn, project_id, None, "project_pc_context_set", details={**normalized})
+            return _project(conn, project_id)
 
     def list_projects(self) -> list[dict[str, Any]]:
         with self._read() as conn:

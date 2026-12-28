@@ -22,7 +22,7 @@ from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, Unco
 from .files import can_publish, publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 BUSY_TIMEOUT_MS = 5000
 
 MISSING = "missing"
@@ -30,9 +30,10 @@ EMPTY = "empty"
 LEGACY = "legacy"    # база версии 0.1.0: без метки, распознаётся по точному набору таблиц
 PREVIOUS = "previous"  # база версий 0.2.0 и 0.2.1: схема 2
 PREVIOUS3 = "previous3"  # база версий 0.3.x: схема 3
+PREVIOUS4 = "previous4"  # база версии 0.4.x: схема 4
 CURRENT = "current"
 
-_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3"}
+_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3", PREVIOUS4: "0.4"}
 
 _LEGACY_COLUMNS = {
     "projects": {"id", "name", "repo_url", "created_at"},
@@ -178,6 +179,15 @@ _PARALLEL_COLUMNS = (
     "DROP INDEX IF EXISTS one_open_step",
 )
 
+# Всё, что добавила версия 5: необязательный контекст ПК владельца для проекта
+# (UI-PILOT-04). Колонки пустые (NULL), пока владелец их не задаст, поэтому
+# промпты прежних баз остаются байт-в-байт прежними.
+_PC_COLUMNS = (
+    "ALTER TABLE projects ADD COLUMN repo_folder TEXT",
+    "ALTER TABLE projects ADD COLUMN host_name TEXT",
+    "ALTER TABLE projects ADD COLUMN access_mode TEXT",
+)
+
 
 def default_db_path() -> Path:
     """Путь по умолчанию — вне репозитория программы.
@@ -238,6 +248,8 @@ def _identify(conn: sqlite3.Connection, path: Path) -> str:
             return PREVIOUS
         if version == 3:
             return PREVIOUS3
+        if version == 4:
+            return PREVIOUS4
         raise DatabaseFileError(
             f"{path}: база создана другой версией программы (схема {version}, поддерживается "
             f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
@@ -295,7 +307,7 @@ def initialize(path: Path) -> bool:
         # Пока ждали блокировку, базу по этому пути мог создать другой процесс.
         created = not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
         if created:
-            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS):
+            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS, *_PC_COLUMNS):
                 conn.execute(statement)
             _mark(conn)
     if not created:
@@ -336,15 +348,19 @@ def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
             ready.append(_back_up(path, state))
             if state == LEGACY:
                 stopped = _upgrade_from_0_1_0(conn)
-                for statement in _ISSUE_COLUMNS:
+                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS):
                     conn.execute(statement)
             elif state == PREVIOUS:
                 stopped = []
-                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS):
+                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS, *_PC_COLUMNS):
                     conn.execute(statement)
-            else:  # PREVIOUS3: типы проблем уже записаны, неясных задним числом не появляется
+            elif state == PREVIOUS3:  # типы проблем уже записаны, неясных задним числом не появляется
                 stopped = []
-                for statement in _PARALLEL_COLUMNS:
+                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS):
+                    conn.execute(statement)
+            else:  # PREVIOUS4: не хватает только контекста ПК проекта
+                stopped = []
+                for statement in _PC_COLUMNS:
                     conn.execute(statement)
             _mark(conn)
             unclear = _unclear_issues(conn) if state in (LEGACY, PREVIOUS) else {}

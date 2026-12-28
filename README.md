@@ -205,7 +205,15 @@ python -m arena_orchestrator new-mission --project proj-example `
 ```
 
 `--base-sha` — полный SHA коммита, от которого начинается работа
-(`git rev-parse HEAD`). Дальше повторяется один цикл:
+(`git rev-parse HEAD`).
+
+У проекта можно задать необязательный контекст ПК владельца: `--repo-folder`
+(папка репозитория на ПК), `--host-name` (имя ПК) и `--access-mode` (`direct` или
+`through the bridge`) при `project-create`, либо позже командой `project-set`
+(пустая строка снимает поле). Если контекст задан, блок `Local PC context` появляется
+в начале каждого промпта; если не задан — промпты байт-в-байт прежние. Значения
+попадают в промпт агента открытым текстом: пароли, токены и ключи туда не записывайте
+(программа отклонит похожее на секрет). Дальше повторяется один цикл:
 
 ```powershell
 python -m arena_orchestrator prompt --out prompt-1.txt   # откройте файл и скопируйте текст в сессию
@@ -244,7 +252,7 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 Образцы форматов лежат в `examples/`. Шаблоны и образцы нельзя отправить как
 есть: ответ с незаполненной заглушкой `<<ЗАПОЛНИ…>>` отклоняется.
 
-Команды: `init`, `migrate`, `project-create`, `project-list`, `project-select`,
+Команды: `init`, `migrate`, `project-create`, `project-set`, `project-list`, `project-select`,
 `project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`. Подробности — `--help`, в том числе после имени команды.

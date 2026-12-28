@@ -57,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--name", required=True, help="название в одну строку")
     command.add_argument("--repo", required=True, help="адрес единственного репозитория проекта")
     command.add_argument("--id", help="id проекта; без него создаётся случайный")
+    _add_pc_context_arguments(command)
+
+    command = commands.add_parser(
+        "project-set",
+        help="задать или снять контекст ПК проекта (папка репозитория, имя ПК, способ доступа)")
+    _require_project(command)
+    _add_pc_context_arguments(command, clearing=True)
 
     commands.add_parser("project-list", help="список проектов")
 
@@ -197,6 +204,18 @@ def _add_step_selector(command: argparse.ArgumentParser) -> None:
                        help="id карточки; в параллельной миссии выбирает её открытый шаг")
 
 
+def _add_pc_context_arguments(command: argparse.ArgumentParser, *, clearing: bool = False) -> None:
+    """Необязательные поля контекста ПК проекта (UI-PILOT-04) для project-create/project-set."""
+    suffix = "; пустая строка — снять значение" if clearing else ""
+    warning = " Не указывайте пароли, токены, ключи и другие секреты: значение попадёт в промпт агента."
+    command.add_argument("--repo-folder", metavar="ПУТЬ",
+                         help=f"папка репозитория на ПК владельца{suffix}.{warning}")
+    command.add_argument("--host-name", metavar="ИМЯ",
+                         help=f"имя ПК владельца, например DESKTOP-XXXX{suffix}.{warning}")
+    command.add_argument("--access-mode", metavar="СПОСОБ",
+                         help=f"способ доступа к ПК: direct или through the bridge{suffix}.{warning}")
+
+
 def _require_issue(command: argparse.ArgumentParser) -> None:
     _require_project(command)
     command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
@@ -264,7 +283,15 @@ def _run(args: argparse.Namespace) -> Any:
 
     store = Store(path)
     if args.command == "project-create":
-        return store.create_project(args.name, args.repo, args.id)
+        return store.create_project(args.name, args.repo, args.id, repo_folder=args.repo_folder,
+                                    host_name=args.host_name, access_mode=args.access_mode)
+    if args.command == "project-set":
+        updates = {field: value for field in ("repo_folder", "host_name", "access_mode")
+                   if (value := getattr(args, field)) is not None}
+        if not updates:
+            raise ValidationError(
+                "Укажите хотя бы одно поле контекста ПК: --repo-folder, --host-name или --access-mode.")
+        return store.set_project_pc_context(args.project, updates)
     if args.command == "project-list":
         return store.list_projects()
     if args.command == "project-select":

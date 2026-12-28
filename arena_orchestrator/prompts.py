@@ -377,6 +377,7 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
         *_session_label_header(view),
         f"Project: {project['name']} (id: {project['id']})",
         f"Project repository — the only one: {project['repo_url']}",
+        *_pc_context_lines(project),
         f"Mission: {view['mission']['id']}",
         f"Step (step_id): {step['id']}",
     ]
@@ -395,6 +396,21 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
     if extra:
         lines.append(extra)
     return "\n".join(lines)
+
+
+def _pc_context_lines(project: dict[str, Any]) -> list[str]:
+    """Необязательный контекст ПК владельца (UI-PILOT-04): ни одного заданного
+    поля — ни одной лишней строки, промпт байт-в-байт как раньше."""
+    labels = (("host_name", "PC host"), ("repo_folder", "Repository folder on the PC"),
+              ("access_mode", "Access mode"))
+    shown = [(label, project.get(field)) for field, label in labels if project.get(field)]
+    if not shown:
+        return []
+    lines = ["Local PC context (for convenience):", *(f"- {label}: {value}" for label, value in shown)]
+    if str(project.get("access_mode") or "").strip().casefold() == "through the bridge":
+        # Ссылка и правила моста уже есть в общем разделе файлов выше — здесь не дублируем.
+        lines.append("- The optional bridge from the files section is how to reach this PC in this mode.")
+    return lines
 
 
 def _session_label_header(view: dict[str, Any]) -> list[str]:

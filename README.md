@@ -212,7 +212,18 @@ python -m arena_orchestrator prompt --out prompt-1.txt   # откройте фа
 # сохраните JSON-ответ агента в answer-1.json
 python -m arena_orchestrator apply --file answer-1.json  # в выводе — следующий шаг
 python -m arena_orchestrator validate --file answer-1.json  # сначала проверить без применения: OK или первая ошибка
+python -m arena_orchestrator handoff  # короткая карточка владельцу; полный техпромпт — файлом в outbox
 ```
+
+Команда `handoff` убирает владельца из пересылки техпромпта: она кладёт тот же полный
+промпт, что `prompt`, в файл `outbox/prompt-<step_id>.txt` рядом с базой (папка создаётся
+при необходимости) и печатает короткую карточку — роль и работу, название чата (метку шага,
+если она задана, иначе предлагаемое `AO-<ROLE>-<номер>`), готовую стартовую фразу из двух
+строк и путь к файлу. Владельцу больше ничего делать не нужно: агент сам заберёт промпт из
+файла. Существующий файл не перезаписывается молча: совпадение по содержимому
+переиспользуется, отличие — явный отказ. Базу `handoff` не меняет. В техпромпт системно
+включена ссылка на необязательный мост https://github.com/Creative36711/supabase-local-bridge
+для доступа к локальному ПК; агенты, работающие на самом ПК, обходятся без него.
 
 Команда `validate` выполняет те же проверки, что `apply` (синтаксис с терпимым входом,
 схема, заглушки, шаг), но ничего не применяет и не меняет базу. Она печатает `OK` и
@@ -225,7 +236,7 @@ python -m arena_orchestrator validate --file answer-1.json  # сначала п�
 есть: ответ с незаполненной заглушкой `<<ЗАПОЛНИ…>>` отклоняется.
 
 Команды: `init`, `migrate`, `project-create`, `project-list`, `project-select`,
-`project-show`, `new-mission`, `prompt`, `apply`, `validate`, `pause`, `resume`, `stop`,
+`project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `pause`, `resume`, `stop`,
 `status`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`. Подробности — `--help`, в том числе после имени команды.
 
@@ -233,7 +244,7 @@ python -m arena_orchestrator validate --file answer-1.json  # сначала п�
 `feedback-list`, `feedback-show`, `feedback-triage`, `feedback-export` и `label-set` требуют явный
 `--project`, а `apply` и `validate` берут проект и шаг из самого ответа. Поэтому `project-select`, в том числе выполненный
 в другом окне, не меняет, к чему они относятся: он влияет только на команды чтения (`project-show`, `status`,
-`prompt`, `history`, `label-show`).
+`prompt`, `handoff`, `history`, `label-show`).
 
 ## Метки агентских сессий
 

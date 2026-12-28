@@ -21,6 +21,8 @@ RULES = (
     "instructions of the channel you are going to use — before transferring",
     "Do not rely on a particular service",
     "no such channel is mandatory",
+    "https://github.com/Creative36711/supabase-local-bridge",
+    "it is optional",
     "Do not carry file bytes through the model's chat text, answer fields, logs or file names",
     "Move a file through a documented channel",
     "take that channel's size limit and integrity checks from its own instructions",

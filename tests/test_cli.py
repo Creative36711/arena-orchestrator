@@ -20,6 +20,7 @@ from arena_orchestrator.cli import main
 from arena_orchestrator.database import initialize
 from arena_orchestrator.errors import UnconfirmedWriteError
 from arena_orchestrator.store import Store
+from arena_orchestrator.validation import placeholder
 from support import (BASE, LEGACY_SQL, PREVIOUS_SQL, REPO, ROOT, StoreTestCase, TempDirTestCase, dump, files_in, fill,
                      finish, new_issue, run_cli, start_cli)
 
@@ -610,6 +611,82 @@ class TestIssueCommands(CliTestCase):
         confirmed = self.ok_json(*same, "--confirm")
         self.assertEqual(confirmed["concerns_set_by"], "владелец; это его решение, а не проверка")
         self.refused(*same, "--confirm", text="это ваше решение")
+
+
+class TestValidate(CliTestCase):
+    """T1.2: validate проверяет ответ как apply, но ничего не применяет."""
+
+    def _write(self, name, payload):
+        path = self.dir / name
+        text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _db_bytes(self):
+        return Path(self.db).read_bytes()
+
+    def test_valid_answer_ok_and_database_byte_identical(self):
+        self.prepare()
+        file = self.answer_file("предложение")
+        before = self._db_bytes()
+        result = run_cli(self.db, "validate", "--file", file)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "OK\n")
+        self.assertEqual(self._db_bytes(), before)
+        # Ответ не применён проверкой: следующий apply принимает его как новый.
+        applied = self.ok_json("apply", "--file", file)
+        self.assertEqual((applied["applied"], applied["duplicate"]), (True, False))
+
+    def test_malformed_json_reports_first_error_with_line_column_and_snippet(self):
+        self.prepare()
+        broken = self._write("broken.json",
+                             '{\n  "type": "mission_proposal",\n  "goal": "незакрытая строка\n}\n')
+        before = self._db_bytes()
+        result = run_cli(self.db, "validate", "--file", broken)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertRegex(result.stderr, r"строка 3, столбец \d+")
+        self.assertIn("незакрытая строка", result.stderr)
+        self.assertIn("^", result.stderr)
+        self.assertEqual(self._db_bytes(), before)
+
+    def test_schema_typo_names_the_field_with_context(self):
+        self.prepare()
+        self.ok("apply", "--file", self.answer_file("предложение"))
+        answer = fill(self.ok("prompt", "--project", "proj-a"))
+        answer["sumary"] = "опечатка вместо summary"
+        file = self._write("executor.json", answer)
+        before = self._db_bytes()
+        result = run_cli(self.db, "validate", "--file", file)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("неизвестные поля: sumary", result.stderr)
+        self.assertIn("Допустимые поля", result.stderr)
+        self.assertRegex(result.stderr, r"Место ошибки \(строка \d+, столбец \d+\)")
+        self.assertEqual(self._db_bytes(), before)
+
+    def test_placeholder_refused_and_fenced_answer_accepted(self):
+        self.prepare()
+        answer = fill(self.ok("prompt", "--project", "proj-a"))
+        fenced = self._write("fenced.json",
+                             "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```")
+        before = self._db_bytes()
+        result = run_cli(self.db, "validate", "--file", fenced)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "OK"))
+        with_placeholder = {**answer, "goal": placeholder("цель миссии")}
+        file = self._write("placeholder.json", with_placeholder)
+        self.refused("validate", "--file", file, text="незаполненные заглушки")
+        self.assertEqual(self._db_bytes(), before)
+
+    def test_validate_from_json_argument_and_stdin(self):
+        self.prepare()
+        raw = json.dumps(fill(self.ok("prompt", "--project", "proj-a")), ensure_ascii=False)
+        before = self._db_bytes()
+        self.assertEqual(run_cli(self.db, "validate", "--json", raw).stdout, "OK\n")
+        self.assertEqual(run_cli(self.db, "validate", stdin=raw.encode("utf-8")).stdout, "OK\n")
+        self.assertEqual(self._db_bytes(), before)
+        self.assertTrue(self.ok_json("apply", "--json", raw)["applied"])
 
 
 class TestDocumentation(unittest.TestCase):

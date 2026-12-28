@@ -211,20 +211,27 @@ python -m arena_orchestrator new-mission --project proj-example `
 python -m arena_orchestrator prompt --out prompt-1.txt   # откройте файл и скопируйте текст в сессию
 # сохраните JSON-ответ агента в answer-1.json
 python -m arena_orchestrator apply --file answer-1.json  # в выводе — следующий шаг
+python -m arena_orchestrator validate --file answer-1.json  # сначала проверить без применения: OK или первая ошибка
 ```
+
+Команда `validate` выполняет те же проверки, что `apply` (синтаксис с терпимым входом,
+схема, заглушки, шаг), но ничего не применяет и не меняет базу. Она печатает `OK` и
+завершается кодом 0, если ответ примет `apply`, либо первую ошибку с местом в тексте
+ответа и завершается кодом 2. Источник ответа у неё тот же, что у `apply`: `--file`,
+`--json` или stdin.
 
 В каждом промпте есть готовый шаблон ответа с правильными идентификаторами.
 Образцы форматов лежат в `examples/`. Шаблоны и образцы нельзя отправить как
 есть: ответ с незаполненной заглушкой `<<ЗАПОЛНИ…>>` отклоняется.
 
 Команды: `init`, `migrate`, `project-create`, `project-list`, `project-select`,
-`project-show`, `new-mission`, `prompt`, `apply`, `pause`, `resume`, `stop`,
+`project-show`, `new-mission`, `prompt`, `apply`, `validate`, `pause`, `resume`, `stop`,
 `status`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`. Подробности — `--help`, в том числе после имени команды.
 
 Команды `new-mission`, `pause`, `resume`, `stop`, `issue-type`, `issue-explain`,
 `feedback-list`, `feedback-show`, `feedback-triage`, `feedback-export` и `label-set` требуют явный
-`--project`, а `apply` берёт проект и шаг из самого ответа. Поэтому `project-select`, в том числе выполненный
+`--project`, а `apply` и `validate` берут проект и шаг из самого ответа. Поэтому `project-select`, в том числе выполненный
 в другом окне, не меняет, к чему они относятся: он влияет только на команды чтения (`project-show`, `status`,
 `prompt`, `history`, `label-show`).
 

@@ -643,6 +643,45 @@ class Store:
             _check_feedback_transition(conn, view, transition, feedback)
             return _advance(conn, view, transition, payload, feedback)
 
+    def validate_result(self, payload: Any) -> dict[str, Any]:
+        """Проверить ответ на открытый шаг, ничего не применяя и не записывая.
+
+        Проверки те же, что в ``apply_result`` до перехода: конверт, шаг,
+        проект и миссия, статус шага, пауза, ожидаемый тип ответа, схема по
+        ``process.decide`` и ограничения на tool_feedback. Разница только в
+        том, что работа идёт в читающей транзакции, а ``_advance`` не
+        выполняется, поэтому база остаётся байт-в-байт прежней. Если шаг уже
+        закрыт принятым ответом, его повтор валиден так же, как в apply.
+        """
+        envelope = read_envelope(payload)
+        with self._read() as conn:
+            step = _step(conn, envelope["step_id"])
+            if step is None:
+                raise StateError(
+                    "step_id: такого шага в этой базе нет. Проверьте --db и то, что агент скопировал "
+                    "step_id из промпта без изменений."
+                )
+            for field in ("project_id", "mission_id"):
+                if envelope[field] != step[field]:
+                    raise ValidationError(f"{field}: не совпадает с шагом {step['id']}; ожидается {step[field]}")
+            mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+            if step["status"] != "open":
+                _repeat_of_closed_step(conn, step, payload)
+                return {"valid": True, "duplicate": True, "type": envelope["type"], "step_id": step["id"]}
+            if mission["paused"]:
+                raise StateError(
+                    "Процесс приостановлен, ответ сейчас неприменим. После resume этот же ответ можно "
+                    "применить: шаг остаётся открытым."
+                )
+            expected = process.EXPECTED_ANSWER[step["stage"]]
+            if envelope["type"] != expected:
+                raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
+            view = _view(conn, mission, step)
+            feedback = read_tool_feedback(payload)
+            transition = process.decide(view, payload)
+            _check_feedback_transition(conn, view, transition, feedback)
+            return {"valid": True, "type": envelope["type"], "step_id": step["id"]}
+
 
 # --- переходы ---------------------------------------------------------------------------------
 

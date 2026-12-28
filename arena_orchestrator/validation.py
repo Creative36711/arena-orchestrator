@@ -207,6 +207,100 @@ def _closest_field(name: str, allowed: list[str]) -> str | None:
     return matches[0] if matches else None
 
 
+# --- контекст вокруг места ошибки (показывает только validate) --------------------
+_LINE_COLUMN_RE = re.compile(r"строка (\d+), столбец (\d+)")
+_CONTEXT_WIDTH = 100
+
+
+def add_error_context(text: str, error: ValidationError) -> ValidationError:
+    """Дополнить отказ коротким фрагментом текста вокруг места ошибки.
+
+    Для синтаксических ошибок строка и столбец уже названы в сообщении разбора —
+    добавляется сам фрагмент. Для ошибок схемы место ошибки — поле, названное в
+    сообщении: его имя ищется в тексте ответа. Если место определить не удалось,
+    ошибка возвращается без изменений. Контекст только поясняет отказ и никогда
+    не должен его маскировать, поэтому любая сбойная попытка его построить
+    возвращает исходную ошибку.
+    """
+    message = str(error)
+    try:
+        match = _LINE_COLUMN_RE.search(message)
+        if match:
+            # Строка/столбец разбора относятся к телу после снятия обёртки ```json.
+            context = _error_snippet(_strip_fence(text), int(match.group(1)), int(match.group(2)))
+        else:
+            context = _field_error_snippet(text, message)
+    except Exception:
+        return error
+    return ValidationError(f"{message}\n{context}") if context else error
+
+
+def _error_snippet(text: str, lineno: int, colno: int) -> str:
+    """Строка с ошибкой и предыдущая перед ней, с указателем столбца ошибки."""
+    lines = text.splitlines()
+    if not 1 <= lineno <= len(lines):
+        return ""
+    parts = [f"Место ошибки (строка {lineno}, столбец {colno}):"]
+    for number in range(max(1, lineno - 1), lineno + 1):
+        line = lines[number - 1]
+        if number == lineno:
+            window, caret = _context_window(line, colno - 1)
+            parts.append(f"    {window}")
+            parts.append(f"    {' ' * caret}^")
+        else:
+            parts.append(f"    {_context_window(line, 0)[0]}")
+    return "\n".join(parts)
+
+
+def _context_window(line: str, index: int) -> tuple[str, int]:
+    """Окно шириной до _CONTEXT_WIDTH вокруг позиции index и смещение указателя в нём."""
+    index = min(max(index, 0), len(line))
+    if len(line) <= _CONTEXT_WIDTH:
+        return line, index
+    start = min(max(0, index - _CONTEXT_WIDTH // 2), len(line) - _CONTEXT_WIDTH)
+    prefix = "…" if start else ""
+    suffix = "…" if start + _CONTEXT_WIDTH < len(line) else ""
+    return prefix + line[start:start + _CONTEXT_WIDTH] + suffix, len(prefix) + index - start
+
+
+def _field_error_snippet(text: str, message: str) -> str:
+    """Фрагмент вокруг поля, названного в сообщении об ошибке схемы, если оно нашлось в тексте."""
+    name = _error_field_name(message)
+    if not name:
+        return ""
+    for needle in (json.dumps(name, ensure_ascii=False), json.dumps(name)):
+        index = text.find(needle)
+        if index == -1:
+            continue
+        lineno = text.count("\n", 0, index) + 1
+        colno = index - text.rfind("\n", 0, index)
+        return _error_snippet(text, lineno, colno)
+    return ""
+
+
+def _error_field_name(message: str) -> str:
+    """Имя поля из сообщения об ошибке: сначала явные формы, затем путь в начале сообщения."""
+    patterns = (
+        r"неизвестные поля: ([^.\n]+)",
+        r"отсутствуют обязательные поля: ([^.\n]+)",
+        r"Поле [«']([^»']+)[»']",
+        r"в полях: ([^\n.]+)",
+    )
+    candidate = ""
+    for pattern in patterns:
+        match = re.search(pattern, message)
+        if match:
+            candidate = match.group(1).split(",")[0].strip()
+            break
+    if not candidate:
+        match = re.match(r"([A-Za-z_][\w]*(?:\[\d+\])?(?:\.[A-Za-z_][\w]*(?:\[\d+\])?)*):", message)
+        if not match:
+            return ""
+        candidate = match.group(1)
+    name = re.sub(r"\[\d+\]$", "", candidate.rsplit(".", 1)[-1])
+    return name if name and " " not in name else ""
+
+
 def _short_int(literal: str) -> int:
     if len(literal) > MAX_INT_DIGITS:
         raise ValidationError("В JSON слишком длинное целое число.")

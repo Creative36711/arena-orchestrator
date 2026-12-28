@@ -21,7 +21,7 @@ from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, 
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
 from .files import publish
 from .store import Store
-from .validation import MAX_INPUT_BYTES, decode_text, parse_agent_answer
+from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer
 
 EXIT_REFUSED = 2      # отказ: состояние не изменено
 EXIT_BUSY = 3         # база занята: состояние не изменено, можно повторить
@@ -85,9 +85,12 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить промпт в новый файл UTF-8")
 
     command = commands.add_parser("apply", help="применить JSON-ответ агента; проект и шаг указаны в самом ответе")
-    source = command.add_mutually_exclusive_group()
-    source.add_argument("--file", metavar="ФАЙЛ", help="файл с ответом; без --file и --json — stdin")
-    source.add_argument("--json", help="ответ одной строкой")
+    _add_answer_source(command)
+
+    command = commands.add_parser(
+        "validate",
+        help="проверить JSON-ответ агента без применения (база не изменяется); проект и шаг указаны в самом ответе")
+    _add_answer_source(command)
 
     _require_project(commands.add_parser("pause", help="приостановить миссию"))
     _require_project(commands.add_parser("resume", help="продолжить приостановленную миссию"))
@@ -168,6 +171,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_answer_source(command: argparse.ArgumentParser) -> None:
+    """Источник ответа: файл, строка или stdin (одинаково для apply и validate)."""
+    source = command.add_mutually_exclusive_group()
+    source.add_argument("--file", metavar="ФАЙЛ", help="файл с ответом; без --file и --json — stdin")
+    source.add_argument("--json", help="ответ одной строкой")
+
+
 def _require_issue(command: argparse.ArgumentParser) -> None:
     _require_project(command)
     command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
@@ -245,6 +255,13 @@ def _run(args: argparse.Namespace) -> Any:
         return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel)
     if args.command == "apply":
         return store.apply_result(parse_agent_answer(_read_answer(args)))
+    if args.command == "validate":
+        raw = _read_answer(args)
+        try:
+            store.validate_result(parse_agent_answer(raw))
+        except ValidationError as exc:
+            raise add_error_context(raw, exc) from exc
+        return "OK"
     if args.command == "pause":
         return store.pause(args.project)
     if args.command == "resume":

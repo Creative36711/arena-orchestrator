@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import codecs
+import difflib
 import json
 import re
 from typing import Any, Iterator
@@ -87,6 +88,123 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValidationError(f"Поле {ascii(key)} повторяется в одном JSON-объекте.")
         result[key] = value
     return result
+
+
+# --- терпимый разбор ответа агента -----------------------------------------------
+# parse_json выше — строгий: ровно один JSON без текста и обёртки. Чтобы агенты
+# не заставляли владельца вмешиваться из-за блока ```json или короткой фразы
+# перед объектом, ответ читается терпимее, но проверки содержания не ослабляются:
+# несколько объектов отклоняются (не угадываем нужный), а дубли ключей, схема и
+# заглушки всё так же проверяются в parse_json / check_payload.
+def _scan_int(literal: str) -> int:
+    # Сканирующий разбор только ищет границы объекта — значение не используется:
+    # длинное число в int не превращаем (Python ограничивает длину числа),
+    # строгий parse_json ниже потом отклонит его с нужным сообщением.
+    return 0 if len(literal) > MAX_INT_DIGITS else int(literal)
+
+
+def _scan_constant(name: str) -> None:
+    # Аналогично: NaN/Infinity в сканировании пропускаем, строгий разбор отклонит.
+    return None
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=dict, parse_int=_scan_int, parse_constant=_scan_constant)
+# Обёртка ```json (или ``` без языка) на весь ответ. Язык отличный от json —
+# не тот блок, отклоняем, чтобы не читать не тот ответ.
+_FENCE_RE = re.compile(
+    r"\A\s*```[ \t]*([0-9A-Za-z_+#.\-]*)?[ \t]*(?:\r\n|\r|\n)(.*?)(?:\r\n|\r|\n)?[ \t]*```[ \t]*\Z",
+    re.DOTALL,
+)
+
+
+def parse_agent_answer(text: str) -> Any:
+    """Разобрать ответ агента, терпимо к обёртке ```json и короткому тексту вокруг.
+
+    Принимается ровно один JSON-объект. Обёртка ```json снимается; перед и после
+    объекта допускается короткая поясняющая фраза — она игнорируется. Если в
+    ответе несколько JSON-объектов (или объект и массив), нужный не угадывается,
+    ответ отклоняется. Строгие проверки — дубли ключей, нестандартные числа,
+    схема и заглушки — остаются за parse_json и check_payload, поэтому не
+    ослабляются.
+    """
+    if not isinstance(text, str):
+        raise ValidationError("Ответ должен быть текстом.")
+    if len(text) > MAX_INPUT_BYTES:
+        raise ValidationError(f"JSON больше допустимых {MAX_INPUT_BYTES} символов.")
+    body = _strip_fence(text)
+    # Все верхнеуровневые JSON-значения в теле: парсим каждое, начиная со скобки.
+    # Поясняющий текст между ними пропускаем; невалидный кусок запоминаем, чтобы
+    # сообщить строку и столбец, но не считаем его объектом.
+    spans: list[tuple[int, int, bool]] = []
+    first_error: json.JSONDecodeError | None = None
+    pos = 0
+    length = len(body)
+    while pos < length:
+        while pos < length and body[pos] in " \t\r\n":
+            pos += 1
+        if pos >= length:
+            break
+        char = body[pos]
+        if char not in "{[":
+            # Текст вне JSON: перескакиваем к следующей возможной скобке.
+            after = pos + 1
+            candidates = [p for p in (body.find("{", after), body.find("[", after)) if p != -1]
+            if not candidates:
+                break
+            pos = min(candidates)
+            continue
+        try:
+            _, end = _DECODER.raw_decode(body, pos)
+        except RecursionError as exc:
+            # Слишком глубоко вложенный JSON: дальше посимвольно не перебираем
+            # (это было бы долго и бессмысленно) — тот же отказ, что в parse_json.
+            raise ValidationError(f"JSON вложен глубже допустимых {MAX_DEPTH} уровней.") from exc
+        except json.JSONDecodeError as exc:
+            if first_error is None:
+                first_error = exc
+            pos += 1
+            continue
+        except ValueError as exc:
+            raise ValidationError(f"Некорректный JSON: {exc}.") from exc
+        spans.append((pos, end, char == "{"))
+        pos = end
+    if not spans:
+        if first_error is not None:
+            exc = first_error
+            raise ValidationError(
+                f"Некорректный JSON (строка {exc.lineno}, столбец {exc.colno}): {exc.msg}."
+            ) from exc
+        raise ValidationError(
+            "В ответе не найден JSON-объект: ожидается ровно один объект в фигурных скобках {...}."
+        )
+    if len(spans) > 1:
+        raise ValidationError(
+            "В ответе несколько JSON-объектов; ожидается ровно один. Не удалось выбрать нужный — "
+            "пришлите один объект без лишнего JSON вокруг него."
+        )
+    start, end, is_object = spans[0]
+    if not is_object:
+        raise ValidationError("Ответ должен быть одним JSON-объектом, а не массивом.")
+    return parse_json(body[start:end])
+
+
+def _strip_fence(text: str) -> str:
+    """Снять обёртку ```json с ответа целиком. Без обёртки текст возвращается как есть."""
+    match = _FENCE_RE.match(text)
+    if not match:
+        return text
+    language = match.group(1) or ""
+    if language and language.lower() != "json":
+        raise ValidationError(
+            f"Ответ обёрнут в блок ```{language}, а ожидался блок ```json с одним JSON-объектом."
+        )
+    return match.group(2)
+
+
+def _closest_field(name: str, allowed: list[str]) -> str | None:
+    """Ближайшее похожее допустимое поле — для подсказки при опечатке, не для тихой замены."""
+    matches = difflib.get_close_matches(name, allowed, n=1, cutoff=0.5)
+    return matches[0] if matches else None
 
 
 def _short_int(literal: str) -> int:
@@ -199,7 +317,18 @@ def require_keys(value: Any, required: set[str], optional: set[str], where: str)
         raise ValidationError(f"{where}: отсутствуют обязательные поля: {', '.join(sorted(missing))}")
     unknown = value.keys() - required - optional
     if unknown:
-        raise ValidationError(f"{where}: неизвестные поля: {', '.join(sorted(unknown))}")
+        allowed = sorted(required | optional)
+        # Опечатку не чиним тихой заменой — только указываем допустимые поля и,
+        # если похоже имя, подсказываем, какое поле, вероятно, имелось в виду.
+        hint = ""
+        for bad in sorted(unknown):
+            close = _closest_field(bad, allowed)
+            if close:
+                hint += f" Поле «{bad}» похоже на допустимое «{close}»."
+        raise ValidationError(
+            f"{where}: неизвестные поля: {', '.join(sorted(unknown))}. "
+            f"Допустимые поля: {', '.join(allowed)}.{hint}"
+        )
 
 
 def require_int(value: Any, field: str) -> int:

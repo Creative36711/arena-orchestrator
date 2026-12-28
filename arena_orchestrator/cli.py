@@ -21,7 +21,7 @@ from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, 
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
 from .files import publish
 from .store import Store
-from .validation import MAX_INPUT_BYTES, decode_text, parse_json
+from .validation import MAX_INPUT_BYTES, decode_text, parse_agent_answer
 
 EXIT_REFUSED = 2      # отказ: состояние не изменено
 EXIT_BUSY = 3         # база занята: состояние не изменено, можно повторить
@@ -244,7 +244,7 @@ def _run(args: argparse.Namespace) -> Any:
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
         return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel)
     if args.command == "apply":
-        return store.apply_result(parse_json(_read_answer(args)))
+        return store.apply_result(parse_agent_answer(_read_answer(args)))
     if args.command == "pause":
         return store.pause(args.project)
     if args.command == "resume":

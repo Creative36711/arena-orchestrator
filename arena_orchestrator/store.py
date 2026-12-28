@@ -1518,6 +1518,12 @@ def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
     if mission["stop_kind"]:
         position.update(stop_kind=mission["stop_kind"], stop_reason=mission["stop_reason"])
     action = process.next_action(mission["stage"], paused)
+    if mission["stop_kind"] == "final_rejected":
+        # Владельцу не нужно самому собирать причины из history: новая миссия
+        # начнётся с готового промпта восстановления Reviewer (T3.2).
+        action = ("Миссия отклонена при итоговой приёмке и остановлена. Начните новую миссию командой "
+                  "new-mission: её первый промпт Reviewer будет готовым промптом восстановления "
+                  "с причинами этого отклонения.")
     if label is not None:
         action = f"{action} Метка сессии шага: {label['label']} (справочная)."
     if _is_parallel(mission):
@@ -1683,7 +1689,35 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "open_issues": [issue for issue in issues if issue["status"] == "open"],
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
         "tool_feedback": _feedback_records(conn, mission["project_id"], lang=lang),
+        "previous_rejection": _previous_final_rejection(conn, mission),
     }
+
+
+def _previous_final_rejection(conn: sqlite3.Connection, mission: sqlite3.Row) -> dict[str, Any] | None:
+    """Последняя прежняя миссия проекта, отклонённая при итоговой приёмке и с тех
+    пор ещё не «закрытая» завершённой миссией, — для промпта восстановления
+    следующей миссии (T3.2). Нет такой — ``None``, и промпт байт-в-байт прежний.
+    Как только после отклонённой миссии принимается хотя бы одна миссия
+    (``completed``), причины учтены и recovery больше не показывается."""
+    row = conn.execute(
+        "SELECT r.* FROM missions r WHERE r.project_id = ? AND r.id != ?"
+        " AND r.stop_kind = 'final_rejected'"
+        " AND r.rowid < (SELECT rowid FROM missions WHERE id = ?)"
+        " AND NOT EXISTS (SELECT 1 FROM missions c WHERE c.project_id = r.project_id"
+        " AND c.status = 'completed' AND c.rowid > r.rowid)"
+        " ORDER BY r.rowid DESC LIMIT 1",
+        (mission["project_id"], mission["id"], mission["id"])).fetchone()
+    if row is None:
+        return None
+    remarks: list[str] = []
+    step = conn.execute(
+        "SELECT id FROM steps WHERE mission_id = ? AND stage = ? AND status = 'answered'",
+        (row["id"], process.FINAL)).fetchone()
+    if step is not None:
+        answer = conn.execute("SELECT payload_json FROM answers WHERE step_id = ?", (step["id"],)).fetchone()
+        if answer is not None:
+            remarks = [str(item) for item in json.loads(answer["payload_json"]).get("remarks") or []]
+    return {"mission_id": row["id"], "goal": row["goal"], "remarks": remarks}
 
 
 def _load_issues(conn: sqlite3.Connection, project_id: str,

@@ -644,12 +644,13 @@ def _new_issue_rules(view: dict[str, Any]) -> str:
     """Как описать новую проблему и назвать, чего она касается: по этому решается, кто сможет её закрыть."""
     concerns = process.possible_concerns(view)
     accepted_text = any(record["accepted"] and record["accepted"]["text"] for record in view["cards"])
+    affects = concerns[0] if len(concerns) == 1 else f"{', '.join(concerns[:-1])} or {concerns[-1]}"
     return (
         "  Name where it is, but do not copy the secret itself: the answer is stored in plain text.\n"
         + ("" if not accepted_text else
            "  If it is in text that has already been accepted for a card, name that card: only another\n"
            "  card whose text takes its place will fix it.\n")
-        + '  In "concerns" state what it affects: this decides which check can close it.\n'
+        + f'  In "concerns" state what it affects: {affects} — this decides which check can close it.\n'
         + "\n".join(f'  "{name}" — {_CONCERNS_HELP[name]}.' for name in concerns)
         + ("" if TEXT not in concerns else
            "\n  The problem itself decides, not where you learned about it: a correct report of a code\n"
@@ -736,8 +737,14 @@ def _answer_section(view: dict[str, Any]) -> str:
     return (
         "Answer with a single JSON object only, without any text around it. Replace every\n"
         "«<<ЗАПОЛНИ: …>>» placeholder — it is a fixed program token, not a word to translate —\n"
-        "because an answer with an unfilled placeholder is refused. Do not change the other\n"
-        "values: step_id binds the answer to this very step.\n\n"
+        "because an answer with an unfilled placeholder is refused. Do not change the identifying\n"
+        "values (project_id, mission_id, step_id, card_id, attempt): step_id binds the answer to\n"
+        "this very step. Fields that already hold a real value instead of a placeholder are choices\n"
+        "or booleans pre-filled with a valid default (\"verdict\": \"pass\", \"decision\": \"accept\",\n"
+        "\"result\": \"met\" or \"confirmed\", \"concerns\", \"code_change\": true, \"pushed\": true and\n"
+        "similar): keep such a value only if it is the conclusion you actually reached — otherwise\n"
+        "set the allowed value you mean. The allowed values are stated in the sections above.\n"
+        "Booleans are JSON true/false, never words or quoted text.\n\n"
         f"{template}\n\n"
         f"{_FEEDBACK_ANSWER}\n{FEEDBACK_DATA_WARNING_EN}\n"
         "The program checks only the format, the identifiers, the SHA match and the absence of\n"

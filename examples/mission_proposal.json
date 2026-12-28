@@ -12,7 +12,7 @@
       "criteria": [
         "<<ЗАПОЛНИ: a checkable criterion>>"
       ],
-      "code_change": "<<ЗАПОЛНИ: true or false>>"
+      "code_change": true
     }
   ],
   "tool_feedback": []

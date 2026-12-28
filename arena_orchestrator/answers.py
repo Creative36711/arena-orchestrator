@@ -61,6 +61,15 @@ def fingerprint(payload: dict[str, Any]) -> str:
 
 
 # --- шаблоны -----------------------------------------------------------------------
+#
+# Поля выбора и булевы поля в шаблонах стоят с настоящим допустимым значением
+# (первым из допустимых в проверке), а не со строкой-подсказкой внутри значения:
+# именно подсказка («true or false» текстом вместо булева, «pass, rework or
+# clarification» вместо verdict) провоцировала битый JSON и ложные отказы.
+# Подсказка о допустимых значениях живёт текстом рядом в промпте, а раздел
+# ответа прямо говорит: значение по умолчанию оставляют, только если оно и есть
+# сделанный вывод. Текстовые поля остаются заглушками, поэтому шаблон целиком
+# по-прежнему отклоняется, пока не заполнен.
 
 def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> dict[str, Any]:
     card = {
@@ -68,7 +77,7 @@ def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> di
         "title": placeholder("short one-line title"),
         "description": placeholder("what to do"),
         "criteria": [placeholder("a checkable criterion")],
-        "code_change": placeholder("true or false"),
+        "code_change": True,
     }
     if parallel:
         # Заглушка одним элементом заставляет Reviewer решить явно: список id
@@ -96,7 +105,7 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
             "files_changed": [placeholder("path of a changed file")],
             "sha": placeholder("full commit SHA: git rev-parse HEAD"),
             "branch": placeholder("working branch name"),
-            "pushed": placeholder("true or false — whether the branch was pushed"),
+            "pushed": True,
         }
     return {
         **template,
@@ -123,18 +132,18 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
         **sha,
         **unavailable,
         **compared,
-        "verdict": placeholder("pass, rework or clarification"),
+        "verdict": "pass",
         "criteria_results": [
             {
                 "criterion": number,
-                "result": placeholder("met, not_met or not_checked"),
+                "result": "met",
                 "basis": placeholder("which check was run and what it showed"),
             }
             for number in range(1, len(card["criteria"]) + 1)
         ],
         "remarks": [placeholder("a remark; if there are none — an empty list []")],
         "resolved_remarks": [{"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in remark_ids],
-        "clarification_question": placeholder("the Reviewer question for clarification, otherwise null"),
+        "clarification_question": None,
         "critical_security_issues": _new_issues_template(concerns),
         "resolved_security_issues": [
             {"id": item, "basis": placeholder(_IF_NOT_PASS)} for item in issue_ids
@@ -146,7 +155,7 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
 def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
     return [{
         "description": placeholder("a new critical issue and where it is; if there are none, replace the whole list with []"),
-        "concerns": placeholder(f"what it affects: {', '.join(concerns[:-1])} or {concerns[-1]}"),
+        "concerns": concerns[0] if concerns else UNCLEAR,
     }]
 
 
@@ -164,11 +173,11 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
     template = {
         "type": "final_acceptance",
         **envelope,
-        "decision": placeholder("accept or reject"),
+        "decision": "accept",
         "card_reviews": [
             {
                 "card_id": card_id,
-                "result": placeholder("confirmed or not_confirmed"),
+                "result": "confirmed",
                 "basis": placeholder("what was checked and how it was confirmed"),
             }
             for card_id in card_ids

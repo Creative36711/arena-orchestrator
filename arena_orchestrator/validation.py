@@ -37,6 +37,17 @@ _BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,199}")
 _BAD_CHARS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 # Файл, вложенный в ответ: непрерывный хвост base64 без пробелов и переносов.
 _BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % MAX_INLINE_BASE64)
+# Контекст ПК проекта попадает в промпт агента открытым текстом: явные секреты
+# (пароль в URL, «token=…», служебные слова) туда записывать нельзя.
+_URL_CREDENTIAL_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_SECRET_WORDS = (
+    "password", "passwd", "пароль",
+    "token", "токен",
+    "secret", "секрет",
+    "api_key", "api-key", "apikey",
+    "private_key", "private key", "приватный ключ",
+    "credential", "-----begin",
+)
 
 
 def placeholder(hint: str) -> str:
@@ -460,6 +471,31 @@ def require_session_label(value: Any, field: str) -> str:
             f"от 1 до {MAX_LABEL_CHARS} символов (например, ORC-EXE-02)"
         )
     return value
+
+
+def require_optional_line(value: Any, field: str) -> str | None:
+    """Необязательный однострочный текст контекста ПК проекта; пустое значит «не задано».
+
+    Значение целиком попадает в промпт агента, поэтому оно обязано быть одной
+    строкой без управляющих символов и не должно выглядеть как секрет: пароли,
+    токены и ключи в контексте ПК не хранятся и не показываются агентам.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{field}: ожидается строка")
+    text = value.strip()
+    if not text:
+        return None
+    require_line(text, field)
+    lowered = text.casefold()
+    if _URL_CREDENTIAL_RE.search(text) or any(word in lowered for word in _SECRET_WORDS):
+        raise ValidationError(
+            f"{field}: похоже на секрет (пароль, токен или ключ). Значения контекста ПК "
+            "попадают в промпт агента открытым текстом: не записывайте туда пароли, "
+            "токены, ключи и другие секреты — только имя ПК, папку и способ доступа."
+        )
+    return text
 
 
 def require_sha(value: Any, field: str) -> str:

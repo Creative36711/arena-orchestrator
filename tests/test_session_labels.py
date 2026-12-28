@@ -481,6 +481,8 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                 self.assertEqual(dump(report["backup"]), before_dump)
                 before_tables["missions"] = [{**row, "execution_mode": "sequential"}
                                              for row in before_tables["missions"]]
+                before_tables["projects"] = [{**row, "repo_folder": None, "host_name": None,
+                                               "access_mode": None} for row in before_tables["projects"]]
 
                 store = Store(db)
                 before_status = store.status(project)
@@ -564,6 +566,11 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                                           for row in current], old_rows)
                     elif table == "missions":
                         self.assertEqual([{k: v for k, v in row.items() if k != "execution_mode"}
+                                          for row in current], old_rows)
+                    elif table == "projects":
+                        # Контекст ПК (схема 5) после миграции пуст у всех прежних проектов.
+                        self.assertEqual([{k: v for k, v in row.items()
+                                           if k not in ("repo_folder", "host_name", "access_mode")}
                                           for row in current], old_rows)
                     else:
                         self.assertEqual(current, old_rows)

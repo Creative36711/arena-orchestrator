@@ -128,6 +128,7 @@ def _proposal(view: dict[str, Any]) -> list[str]:
          "Split this request into ordered cards. Do not invent another task and do not widen the\n"
          "request. If it is unclear or impossible, do not return JSON: ask the owner a question in\n"
          "plain text."),
+        _recovery(view),
         issues,
         _check_types(view["open_issues"]),
         ("Card requirements (parallel mode):\n"
@@ -154,6 +155,34 @@ def _proposal(view: dict[str, Any]) -> list[str]:
          "  the executor's answer and repository files do not change;\n"
          "- card id: Latin letters, digits, «_» and «-»."),
     ]
+
+
+def _recovery(view: dict[str, Any]) -> str:
+    """Промпт восстановления после final_rejected (T3.2): причины отказа прежней
+    миссии и готовое задание исправить план. Нет прежнего отклонения — пусто,
+    и промпт байт-в-байт прежний."""
+    info = view.get("previous_rejection")
+    if not info:
+        return ""
+    parts = [
+        "Recovery after a rejected final acceptance:\n"
+        f"Mission {info['mission_id']} was stopped because Reviewer rejected it at the final acceptance. "
+        "This proposal is its recovery plan — not a fresh start from the goal alone.\n"
+        "Your task: revise the plan so the new mission addresses every recorded reason below. "
+        "Include cards that resolve each final remark, close the open critical security issues and handle "
+        "the critical tool observations; do not repeat the rejected plan unchanged."
+    ]
+    if info.get("goal"):
+        parts.append(_quoted("Goal of the rejected mission:", info["goal"]))
+    remarks = info.get("remarks") or []
+    if remarks:
+        parts.append(_quoted_items("Final acceptance remarks — the recorded reasons for the rejection:",
+                                   [(f"{number}.", remark) for number, remark in enumerate(remarks, 1)]))
+    else:
+        parts.append("Final acceptance remarks: none were recorded — the reasons are the open items below.")
+    parts.append("The open critical security issues listed below and the critical tool observations "
+                 "in this prompt are the remaining recorded reasons: address them in the plan as well.")
+    return "\n\n".join(parts)
 
 
 def _executor(view: dict[str, Any]) -> list[str | None]:

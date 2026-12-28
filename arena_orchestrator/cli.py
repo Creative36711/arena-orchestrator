@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
@@ -85,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="короткая карточка владельцу; полный промпт агента кладётся в outbox рядом с базой (база не изменяется)")
     _allow_project(command)
     _add_step_selector(command)
+
+    command = commands.add_parser(
+        "watch",
+        help="следить за inbox рядом с базой и применять ответы на текущий открытый шаг (Ctrl+C — остановка)")
+    command.add_argument("--interval", type=float, default=1.0, metavar="СЕК",
+                         help="пауза между проверками папки inbox, секунд (по умолчанию 1)")
 
     command = commands.add_parser("apply", help="применить JSON-ответ агента; проект и шаг указаны в самом ответе")
     _add_answer_source(command)
@@ -275,6 +283,8 @@ def _run(args: argparse.Namespace) -> Any:
         return "OK"
     if args.command == "handoff":
         return _handoff(store, args, path)
+    if args.command == "watch":
+        return watch_loop(store, path, args.interval)
     if args.command == "pause":
         return store.pause(args.project)
     if args.command == "resume":
@@ -389,6 +399,118 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
     if warning:
         lines.append(warning)
     return "\n".join(lines)
+
+
+def watch_loop(store: Store, db_path: Path, interval: float) -> str:
+    """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C или паузы миссии.
+
+    Применённый ответ уходит в соседнюю applied/ с файлом результата, отклонённый —
+    в rejected/ с файлом точной ошибки; повтор уже применённого ответа отмечает
+    duplicate и второй раз не применяется (как apply). В паузе приёмка не работает:
+    watch останавливается сам, файлы остаются в inbox до resume и нового запуска.
+    """
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValidationError("interval: укажите положительное число секунд между проверками inbox.")
+    base = db_path.absolute().parent
+    inbox, applied, rejected = base / "inbox", base / "applied", base / "rejected"
+    for directory in (inbox, applied, rejected):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValidationError(f"Не удалось создать папку {directory}: {exc.strerror or exc}.") from exc
+    print(f"Watch: inbox {inbox}; применённые — {applied}, отклонённые — {rejected}. "
+          "Остановка — Ctrl+C.", flush=True)
+    try:
+        while True:
+            if store.has_paused_mission():
+                return "Миссия приостановлена: watch остановлен, приёмка в паузе не работает."
+            for message in process_inbox_once(store, inbox):
+                print(message, flush=True)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return "Watch остановлен (Ctrl+C)."
+
+
+def process_inbox_once(store: Store, inbox: Path) -> list[str]:
+    """Один проход по inbox: каждый файл — как apply, результат — файлом рядом с обработанным.
+
+    Папки applied/ и rejected/ — соседи inbox. Нет папки или файлов — просто пустой
+    список, без ошибок. В паузе ничего не обрабатывается.
+    """
+    applied, rejected = inbox.parent / "applied", inbox.parent / "rejected"
+    for directory in (inbox, applied, rejected):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValidationError(f"Не удалось создать папку {directory}: {exc.strerror or exc}.") from exc
+    if store.has_paused_mission():
+        return []
+    messages = []
+    for path in sorted(inbox.iterdir()):
+        if not path.is_file():
+            continue
+        try:
+            messages.append(_process_answer_file(store, path, applied, rejected))
+        except (OSError, ValidationError) as exc:
+            # Сбой записи результата/переноса не должен останавливать дежурство или
+            # терять ответ: файл остаётся в inbox и будет разобран следующим проходом.
+            messages.append(f"{path.name}: ошибка обработки ({exc}); файл оставлен в inbox для повторной попытки.")
+    return messages
+
+
+def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path) -> str:
+    """Применить один файл из inbox ровно как apply; исходник уходит в applied/ или rejected/."""
+    raw = ""
+    try:
+        raw = _read_file(str(path))
+        payload = parse_agent_answer(raw)
+    except ValidationError as exc:
+        return _reject_answer(path, rejected, str(add_error_context(raw, exc)))
+    try:
+        result = store.apply_result(payload)
+    except (ConcurrencyError, UnconfirmedWriteError) as exc:
+        # Исход перехода неизвестен или база временно занята: файл не отклоняем
+        # окончательно, следующий проход повторит попытку.
+        return f"{path.name}: не применён ({exc}); файл оставлен в inbox для повторной попытки."
+    except ValidationError as exc:
+        return _reject_answer(path, rejected, str(add_error_context(raw, exc)))
+    except OrchestratorError as exc:
+        return _reject_answer(path, rejected, str(exc))
+    destination = _unique_path(applied, path.name)
+    _save(json.dumps(result, ensure_ascii=False, indent=2), str(applied / f"{destination.stem}.result.json"),
+          prefix="result")
+    _move_without_overwrite(path, destination)
+    if result.get("duplicate"):
+        return f"{path.name}: повтор уже применённого ответа (duplicate), повторно не применён."
+    return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}."
+
+
+def _reject_answer(path: Path, rejected: Path, reason: str) -> str:
+    """Отклонённый ответ и точная первая ошибка — файлами в rejected/."""
+    destination = _unique_path(rejected, path.name)
+    _save(reason, str(rejected / f"{destination.stem}.error.txt"), prefix="error")
+    _move_without_overwrite(path, destination)
+    first = reason.splitlines()[0] if reason.splitlines() else reason
+    return f"{path.name}: отклонён — {first}"
+
+
+def _unique_path(directory: Path, name: str) -> Path:
+    """Свободный путь в папке: существующий файл никогда не заменяется."""
+    candidate = directory / name
+    counter = 2
+    while candidate.exists():
+        candidate = directory / f"{Path(name).stem}-{counter}{Path(name).suffix}"
+        counter += 1
+    return candidate
+
+
+def _move_without_overwrite(source: Path, destination: Path) -> None:
+    """Перенести файл, не затирая чужой: publish отказывает занятому имени сам."""
+    if publish(source, destination):
+        os.remove(source)
+        return
+    # Жёстких ссылок на этом диске нет: destination только что проверен свободным.
+    os.replace(source, destination)
 
 
 def _history(store: Store, project_id: str, args: argparse.Namespace) -> Any:

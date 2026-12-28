@@ -254,11 +254,15 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 
 Команды: `init`, `migrate`, `project-create`, `project-set`, `project-list`, `project-select`,
 `project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
-`status`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
+`status`, `inventory`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`. Подробности — `--help`, в том числе после имени команды.
 
+`inventory` — только чтение: одной компактной сводкой показывает открытые критичные
+проблемы и критичные наблюдения проекта (тот же состав, что в `status`), откуда
+каждая взялась и каким шагом или проверкой закрывается. Базу не меняет.
+
 Команды `new-mission`, `pause`, `resume`, `stop`, `issue-type`, `issue-explain`,
-`feedback-list`, `feedback-show`, `feedback-triage`, `feedback-export` и `label-set` требуют явный
+`feedback-list`, `feedback-show`, `feedback-triage`, `feedback-export`, `inventory` и `label-set` требуют явный
 `--project`, а `apply` и `validate` берут проект и шаг из самого ответа. Поэтому `project-select`, в том числе выполненный
 в другом окне, не меняет, к чему они относятся: он влияет только на команды чтения (`project-show`, `status`,
 `prompt`, `handoff`, `history`, `label-show`).

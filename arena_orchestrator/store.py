@@ -246,6 +246,60 @@ class Store:
                 }
             return result
 
+    # Порядок critical-feedback в инвентаре: сначала ничего не разобранные (open),
+    # затем идущие к закрытию — awaiting_owner (связанная проблема уже закрыта) и
+    # reviewed (владелец уже разобрал, но запись ещё открыта).
+    _FEEDBACK_STATUS_RANK = {"open": 0, "awaiting_owner": 1, "reviewed": 2}
+
+    def inventory(self, project_id: str) -> dict[str, Any]:
+        """Сводка открытых критичных проблем и наблюдений проекта — только чтение.
+
+        Состав совпадает со ``status``: открытые security_issues и critical
+        tool_feedback со статусом != resolved (ни больше, ни меньше), но одним
+        компактным списком: что открыто, откуда взялось и каким шагом/проверкой
+        закрывается. База не изменяется.
+        """
+        def closes(issue: dict[str, Any]) -> str:
+            check = {CODE: "проверка code-области аудитором (pass по code-карточке)",
+                     TEXT: "проверка текстовой области аудитором (pass по текстовой карточке)",
+                     BOTH: "обе проверки аудитором (code и text)"}.get(
+                         issue["concerns"], "проверка аудитором по области проблемы")
+            if issue["concerns"] == UNCLEAR:
+                return ("сначала классификация области владельцем (issue-type), "
+                        f"затем {check}")
+            if not str(issue.get("concerns_set_by") or "").startswith("владелец"):
+                return (f"подтверждение типа владельцем (issue-type --confirm), затем {check}")
+            return check
+
+        with self._read() as conn:
+            project = _project(conn, project_id)
+            issues = [{
+                "id": issue["id"], "status": issue["status"], "description": issue["description"],
+                "concerns": issue["concerns"], "concerns_set_by": issue["concerns_set_by"],
+                "basis": issue.get("closed_basis") or issue.get("concerns_reason"),
+                "closes": closes(issue),
+                "opened_step_id": issue["opened_step_id"], "mission_id": issue["mission_id"],
+                "card_id": issue["card_id"],
+            } for issue in _load_issues(conn, project_id) if issue["status"] == "open"]
+            feedback = sorted(
+                (record for record in _feedback_records(conn, project_id)
+                 if record["severity"] == CRITICAL and record["status"] != "resolved"),
+                key=lambda record: (self._FEEDBACK_STATUS_RANK.get(record["status"], 3), record["id"]))
+            return {
+                "project": project,
+                "security_issues": issues,
+                "tool_feedback": [{
+                    "id": record["id"], "status": record["status"], "tool": record.get("tool"),
+                    "expected": record.get("expected"), "actual": record.get("actual"),
+                    "severity": record["severity"], "basis": record.get("basis"),
+                    "mission_id": record["mission_id"], "step_id": record["step_id"],
+                    "security_issue": record.get("security_issue"),
+                    "triage_decision": (record.get("triage") or {}).get("decision"),
+                    "closes": "feedback-triage с decision=resolved, basis и impact-check",
+                    "next_action": record["next_action"],
+                } for record in feedback],
+            }
+
     def set_session_label(self, project_id: str, role: str, *, label: str | None = None, clear: bool = False,
                           step_id: str | None = None, attempt: int | None = None) -> dict[str, Any]:
         """Назначить, изменить или снять справочную метку агентской сессии для конкретного шага.

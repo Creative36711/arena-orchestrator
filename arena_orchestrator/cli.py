@@ -118,6 +118,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     _allow_project(commands.add_parser("status", help="состояние проекта и миссии"))
 
+    _require_project(commands.add_parser(
+        "inventory", help="сводка открытых критичных проблем и наблюдений проекта (только чтение)"))
+
     command = commands.add_parser("history", help="события и принятые ответы, новые сверху; один шаг или проблема")
     _allow_project(command)
     what = command.add_mutually_exclusive_group()
@@ -348,6 +351,8 @@ def _run(args: argparse.Namespace) -> Any:
         return store.get_project(project_id)
     if args.command == "status":
         return store.status(project_id)
+    if args.command == "inventory":
+        return _inventory(store.inventory(project_id))
     if args.command == "label-show":
         return store.session_labels(project_id, step_id=args.step, label=args.label)
     if args.command == "history":
@@ -538,6 +543,38 @@ def _move_without_overwrite(source: Path, destination: Path) -> None:
         return
     # Жёстких ссылок на этом диске нет: destination только что проверен свободным.
     os.replace(source, destination)
+
+
+def _inventory(data: dict[str, Any]) -> str:
+    """Компактная сводка inventory: запись — одна строка, без вложенного JSON."""
+    project, issues, feedback = data["project"], data["security_issues"], data["tool_feedback"]
+    if not issues and not feedback:
+        return f"Открытых критичных проблем и наблюдений нет: проект {project['id']}."
+    lines = [f"Открытые критичные проблемы и наблюдения: проект {project['id']}"]
+    if issues:
+        lines.append(f"Проблемы ({len(issues)}):")
+        for issue in issues:
+            opened = f"открыто шагом {issue['opened_step_id']}, миссия {issue['mission_id']}"
+            if issue["card_id"]:
+                opened += f", карточка {issue['card_id']}"
+            line = (f"- {issue['id']} [{issue['status']}] concerns={issue['concerns']}; {opened}: "
+                    f"{issue['description']}")
+            if issue["basis"]:
+                line += f"; основание: {issue['basis']}"
+            lines.append(line + f"; закроет: {issue['closes']}")
+    else:
+        lines.append("Проблемы: открытых нет.")
+    if feedback:
+        lines.append(f"Наблюдения ({len(feedback)}):")
+        for record in feedback:
+            line = (f"- {record['id']} [{record['status']}] {record['severity']}; "
+                    f"инструмент: {record['tool']}; ожидание: {record['expected']}; факт: {record['actual']}")
+            if record["basis"]:
+                line += f"; основание: {record['basis']}"
+            lines.append(line + f"; закроет: {record['closes']}; следующий шаг: {record['next_action']}")
+    else:
+        lines.append("Наблюдения: открытых критичных нет.")
+    return "\n".join(lines)
 
 
 def _history(store: Store, project_id: str, args: argparse.Namespace) -> Any:

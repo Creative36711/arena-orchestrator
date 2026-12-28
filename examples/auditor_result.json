@@ -9,11 +9,11 @@
   "unavailable_commits": [
     "<<ЗАПОЛНИ: a rejected SHA that could not be obtained; if all were compared — an empty list []>>"
   ],
-  "verdict": "<<ЗАПОЛНИ: pass, rework or clarification>>",
+  "verdict": "pass",
   "criteria_results": [
     {
       "criterion": 1,
-      "result": "<<ЗАПОЛНИ: met, not_met or not_checked>>",
+      "result": "met",
       "basis": "<<ЗАПОЛНИ: which check was run and what it showed>>"
     }
   ],
@@ -26,11 +26,11 @@
       "basis": "<<ЗАПОЛНИ: on pass — how it was confirmed; on rework and clarification replace the whole list with []>>"
     }
   ],
-  "clarification_question": "<<ЗАПОЛНИ: the Reviewer question for clarification, otherwise null>>",
+  "clarification_question": null,
   "critical_security_issues": [
     {
       "description": "<<ЗАПОЛНИ: a new critical issue and where it is; if there are none, replace the whole list with []>>",
-      "concerns": "<<ЗАПОЛНИ: what it affects: code, text or unclear>>"
+      "concerns": "code"
     }
   ],
   "resolved_security_issues": [

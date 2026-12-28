@@ -52,6 +52,40 @@ class TestTemplates(StoreTestCase):
                     with self.subTest(kind=kind, field=field):
                         self.assert_answer_refused({**answer, field: value}, field, ValidationError)
 
+    def test_choice_and_boolean_fields_hold_real_values(self):
+        """T1.3: поля выбора и булевы поля шаблона — настоящие значения, а не
+        строки-подсказки внутри значения; подсказка остаётся текстом рядом."""
+        for kind, prompt in self.walk():
+            with self.subTest(kind=kind):
+                template = template_of(prompt)
+                if kind == "mission_proposal":
+                    self.assertIs(template["cards"][0]["code_change"], True)
+                elif kind == "executor_result":
+                    if "pushed" in template:
+                        self.assertIs(template["pushed"], True)
+                elif kind == "auditor_result":
+                    self.assertEqual(template["verdict"], "pass")
+                    self.assertTrue(all(item["result"] == "met" for item in template["criteria_results"]))
+                    self.assertIsNone(template["clarification_question"])
+                    for issue in template["critical_security_issues"]:
+                        self.assertIn(issue["concerns"], ("code", "text", "unclear"))
+                elif kind == "final_acceptance":
+                    self.assertEqual(template["decision"], "accept")
+                    self.assertTrue(all(item["result"] == "confirmed" for item in template["card_reviews"]))
+                    for issue in template["critical_security_issues"]:
+                        self.assertIn(issue["concerns"], ("code", "text", "unclear"))
+                # Вокруг шаблона прямо сказано, что значение по умолчанию — не вывод:
+                self.assertIn("pre-filled with a valid default", prompt)
+                self.assertIn("Booleans are JSON true/false", prompt)
+
+    def test_filled_template_is_applied_but_unfilled_is_still_refused(self):
+        """T1.3 (п.4): проверка заглушек не ослаблена — шаблон как есть отклоняется,
+        а заполненный по образцу ответ принимается."""
+        self.start()
+        self.assertTrue(self.apply()["applied"])
+        next_template = template_of(self.store.next_prompt("proj-a"))
+        self.assert_answer_refused(next_template, "незаполненные заглушки", ValidationError)
+
     def test_examples_have_the_real_format_and_are_refused(self):
         templates = {}
         for kind, prompt in self.walk():

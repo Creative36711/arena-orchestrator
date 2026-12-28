@@ -15,11 +15,14 @@ FINAL_ISSUE = "Дыра в финальной проверке"
 
 
 class TestRecoveryPrompt(StoreTestCase):
-    def _reject_final(self):
+    def _reject_final(self, *, feedback: bool = True):
         """Довести первую миссию до final_rejected с замечанием финала, открытой
-        проблемой из финала и неразобранным критичным tool_feedback."""
+        проблемой из финала и (по умолчанию) неразобранным критичным tool_feedback."""
         self.start()  # миссия mission-a принята, открыт Executor
-        self.apply(tool_feedback=[CRITICAL_FEEDBACK])
+        if feedback:
+            self.apply(tool_feedback=[CRITICAL_FEEDBACK])
+        else:
+            self.apply()
         self.apply(verdict="rework", remarks=["Нет теста"], critical_security_issues=[new_issue("Утечка токена")])
         self.apply()  # executor, попытка 2
         self.apply()  # auditor pass закрывает открытые проблемы
@@ -47,6 +50,25 @@ class TestRecoveryPrompt(StoreTestCase):
         # Обычная команда prompt открывает тот же текст.
         self.assertIn("Recovery after a rejected final acceptance",
                       run_cli(self.db, "prompt", "--project", "proj-a").stdout)
+
+    def test_recovery_disappears_after_recovery_mission_completes(self):
+        # Без критичного feedback миссии A: его отдельное подтверждение владельцем
+        # (issue-type) — своя механика, здесь проверяем только жизненный цикл recovery.
+        self._reject_final(feedback=False)
+        # Миссия B — сама recovery-миссия: её промпт ещё содержит причины.
+        self.store.new_mission("proj-a", "Исправить причины отклонения финала", BASE, "mission-b")
+        self.assertIn("Recovery after a rejected final acceptance", self.store.next_prompt("proj-a"))
+        self.apply()  # proposal принят
+        self.apply()  # executor
+        self.apply()  # auditor pass
+        done = self.apply()  # final accept по шаблону
+        self.assertEqual(done["status"], "completed")
+        # Миссия C: причины уже учтены в B — recovery-раздела больше нет.
+        self.store.new_mission("proj-a", "Следующая обычная миссия", BASE, "mission-c")
+        prompt = self.store.next_prompt("proj-a")
+        self.assertNotIn("Recovery after a rejected final acceptance", prompt)
+        self.assertNotIn(FINAL_REMARK, prompt)
+        self.assertNotIn("Mission mission-a was stopped", prompt)
 
     def test_status_after_final_rejected_points_to_recovery_mission(self):
         rejected = self._reject_final()

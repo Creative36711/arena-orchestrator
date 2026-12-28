@@ -1694,11 +1694,18 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
 
 
 def _previous_final_rejection(conn: sqlite3.Connection, mission: sqlite3.Row) -> dict[str, Any] | None:
-    """Последняя прежняя миссия проекта, отклонённая при итоговой приёмке, — для
-    промпта восстановления следующей миссии (T3.2). Нет такой — ``None``."""
+    """Последняя прежняя миссия проекта, отклонённая при итоговой приёмке и с тех
+    пор ещё не «закрытая» завершённой миссией, — для промпта восстановления
+    следующей миссии (T3.2). Нет такой — ``None``, и промпт байт-в-байт прежний.
+    Как только после отклонённой миссии принимается хотя бы одна миссия
+    (``completed``), причины учтены и recovery больше не показывается."""
     row = conn.execute(
-        "SELECT * FROM missions WHERE project_id = ? AND id != ? AND stop_kind = 'final_rejected'"
-        " AND rowid < (SELECT rowid FROM missions WHERE id = ?) ORDER BY rowid DESC LIMIT 1",
+        "SELECT r.* FROM missions r WHERE r.project_id = ? AND r.id != ?"
+        " AND r.stop_kind = 'final_rejected'"
+        " AND r.rowid < (SELECT rowid FROM missions WHERE id = ?)"
+        " AND NOT EXISTS (SELECT 1 FROM missions c WHERE c.project_id = r.project_id"
+        " AND c.status = 'completed' AND c.rowid > r.rowid)"
+        " ORDER BY r.rowid DESC LIMIT 1",
         (mission["project_id"], mission["id"], mission["id"])).fetchone()
     if row is None:
         return None

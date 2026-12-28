@@ -689,6 +689,69 @@ class TestValidate(CliTestCase):
         self.assertTrue(self.ok_json("apply", "--json", raw)["applied"])
 
 
+class TestHandoff(CliTestCase):
+    """T2.1: handoff печатает короткую карточку владельцу, техпромпт — файлом в outbox."""
+
+    def _step_id(self):
+        prompt = self.ok("prompt", "--project", "proj-a")
+        return re.search(r"Step \(step_id\): (\S+)", prompt).group(1)
+
+    def _prompt_file(self, step_id):
+        return Path(self.db).absolute().parent / "outbox" / f"prompt-{step_id}.txt"
+
+    def test_card_is_short_and_tech_prompt_file_is_created(self):
+        self.prepare()
+        self.ok("apply", "--file", self.answer_file("предложение"))  # открытый шаг — Executor
+        tech = self.ok("prompt", "--project", "proj-a")
+        step_id = re.search(r"Step \(step_id\): (\S+)", tech).group(1)
+        before = Path(self.db).read_bytes()
+        card = self.ok("handoff", "--project", "proj-a")
+        # Карточка короткая и не содержит технический промпт целиком.
+        self.assertLess(len(card), len(tech))
+        self.assertNotIn('"files_changed"', card)
+        self.assertIn("Executor", card)
+        self.assertIn("card-1", card)
+        self.assertIn("попытка 1", card)
+        self.assertIn(step_id, card)
+        self.assertRegex(card, r"AO-EXECUTOR-\d+")
+        self.assertIn("Стартовая фраза", card)
+        self.assertIn("Больше ничего делать не нужно", card)
+        # Полный техпромпт лежит файлом в outbox рядом с базой, путь — в карточке.
+        file = self._prompt_file(step_id)
+        self.assertTrue(file.is_file())
+        self.assertIn(str(file), card)
+        self.assertEqual(" ".join(file.read_text(encoding="utf-8-sig").split()), " ".join(tech.split()))
+        # База не изменилась.
+        self.assertEqual(Path(self.db).read_bytes(), before)
+
+    def test_step_label_is_substituted_instead_of_suggested_name(self):
+        self.prepare()  # открыт шаг Reviewer
+        self.ok("label-set", "--project", "proj-a", "--role", "reviewer", "--label", "AO-REV-01")
+        self.ok("project-select", "proj-a")
+        card = self.ok("handoff")  # проект — выбранный, как у prompt
+        self.assertIn("AO-REV-01", card)
+        self.assertIn("переиспользуйте чат с этой меткой", card)
+        self.assertNotIn("AO-REVIEWER-", card)
+
+    def test_repeat_handoff_reuses_file_and_refuses_foreign_content(self):
+        self.prepare()
+        file = self._prompt_file(self._step_id())
+        self.ok("handoff", "--project", "proj-a")
+        created = file.read_bytes()
+        again = self.ok("handoff", "--project", "proj-a")
+        self.assertIn("не перезаписывался", again)
+        self.assertEqual(file.read_bytes(), created)
+        file.write_text("чужие данные", encoding="utf-8")
+        self.refused("handoff", "--project", "proj-a", text="уже существует")
+        self.assertEqual(file.read_text(encoding="utf-8"), "чужие данные")
+
+    def test_tech_prompt_mentions_optional_bridge(self):
+        self.prepare()
+        tech = self.ok("prompt", "--project", "proj-a")
+        self.assertIn("https://github.com/Creative36711/supabase-local-bridge", tech)
+        self.assertIn("it is optional", " ".join(tech.split()))
+
+
 class TestDocumentation(unittest.TestCase):
     def test_readme_mentions_every_command(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")

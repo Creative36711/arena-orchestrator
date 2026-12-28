@@ -77,12 +77,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     command = commands.add_parser("prompt", help="показать промпт текущего или выбранного шага")
     _allow_project(command)
-    which = command.add_mutually_exclusive_group()
-    which.add_argument("--step", metavar="ID",
-                       help="id открытого шага; в параллельной миссии выбирает, чей промпт показать")
-    which.add_argument("--card", metavar="ID",
-                       help="id карточки; в параллельной миссии выбирает её открытый шаг")
+    _add_step_selector(command)
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить промпт в новый файл UTF-8")
+
+    command = commands.add_parser(
+        "handoff",
+        help="короткая карточка владельцу; полный промпт агента кладётся в outbox рядом с базой (база не изменяется)")
+    _allow_project(command)
+    _add_step_selector(command)
 
     command = commands.add_parser("apply", help="применить JSON-ответ агента; проект и шаг указаны в самом ответе")
     _add_answer_source(command)
@@ -178,6 +180,15 @@ def _add_answer_source(command: argparse.ArgumentParser) -> None:
     source.add_argument("--json", help="ответ одной строкой")
 
 
+def _add_step_selector(command: argparse.ArgumentParser) -> None:
+    """Выбор открытого шага для prompt/handoff: сам шаг или его карточка."""
+    which = command.add_mutually_exclusive_group()
+    which.add_argument("--step", metavar="ID",
+                       help="id открытого шага; в параллельной миссии выбирает, чей промпт показать")
+    which.add_argument("--card", metavar="ID",
+                       help="id карточки; в параллельной миссии выбирает её открытый шаг")
+
+
 def _require_issue(command: argparse.ArgumentParser) -> None:
     _require_project(command)
     command.add_argument("--issue", required=True, metavar="sec-N", help="id проблемы из вывода status")
@@ -262,6 +273,8 @@ def _run(args: argparse.Namespace) -> Any:
         except ValidationError as exc:
             raise add_error_context(raw, exc) from exc
         return "OK"
+    if args.command == "handoff":
+        return _handoff(store, args, path)
     if args.command == "pause":
         return store.pause(args.project)
     if args.command == "resume":
@@ -307,6 +320,77 @@ def _run(args: argparse.Namespace) -> Any:
     return result if args.out is None else _save(_as_text(result), args.out)
 
 
+def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
+    """Карточка владельцу и файл полного промпта в outbox рядом с базой.
+
+    Файл не перезаписывается молча: совпадение по содержимому переиспользуется
+    (повторный показ карточки), любое другое содержимое — явный отказ.
+    """
+    project_id = store.get_selected_project_id() if args.project is None else args.project
+    if project_id is None:
+        raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
+    data = store.handoff_prompt(project_id, step_id=args.step, card_id=args.card)
+    outbox = db_path.absolute().parent / "outbox"
+    target = outbox / f"prompt-{data['step_id']}.txt"
+    try:
+        outbox.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось создать папку {outbox}: {exc.strerror or exc}.") from exc
+    reused = False
+    warning = ""
+    if target.exists():
+        try:
+            existing = target.read_bytes()
+        except OSError as exc:
+            raise ValidationError(f"Не удалось прочитать файл {target}: {exc.strerror or exc}.") from exc
+        if existing != _saved_bytes(data["prompt"]):
+            raise ValidationError(
+                f"Файл {target} уже существует и не совпадает с промптом этого шага: он не будет "
+                "перезаписан. Переименуйте или удалите его вручную и повторите handoff."
+            )
+        reused = True
+    else:
+        warning = _save(data["prompt"], str(target), prefix="prompt").get("warning", "")
+    return _handoff_card(data, target, reused=reused, warning=warning)
+
+
+def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str) -> str:
+    """Короткая карточка для владельца — не технический промпт."""
+    role = data["role"].capitalize()
+    if data["session_label"]:
+        chat = (f"Чат: «{data['session_label']}» — переиспользуйте чат с этой меткой "
+                "или создайте новый чат с этим названием.")
+    else:
+        suggested = f"AO-{data['role'].upper()}-{data['step_number']:02d}"
+        chat = (f"Чат: назовите новый чат «{suggested}» "
+                "(или переиспользуйте чат с таким названием, если он уже есть).")
+    lines = [
+        f"Агент: {role} (этап {data['stage']})",
+        f"Проект: {data['project_name']} ({data['project_id']}); миссия: {data['mission_id']}",
+        f"Шаг: {data['step_id']}",
+    ]
+    if data["card_id"]:
+        work = f"Карточка: {data['card_id']}"
+        if data["card_title"]:
+            work += f" — {data['card_title']}"
+        if data["attempt"] is not None:
+            work += f"; попытка {data['attempt']}"
+        lines.append(work)
+    lines += [
+        chat,
+        "Стартовая фраза для чата:",
+        f"Ты — {role} у оркестратора, шаг {data['step_id']}. Открой файл «{target}» — там полный технический промпт для тебя.",
+        "Выполни его точно и верни один JSON-объект ответа.",
+        f"Полный технический промпт: {target}",
+        "Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.",
+    ]
+    if reused:
+        lines.append("Файл техпромпта уже создан раньше с этим же содержимым и не перезаписывался.")
+    if warning:
+        lines.append(warning)
+    return "\n".join(lines)
+
+
 def _history(store: Store, project_id: str, args: argparse.Namespace) -> Any:
     if args.step is not None:
         return store.step_history(project_id, args.step, for_auditor=args.for_auditor)
@@ -338,15 +422,20 @@ def _read_file(name: str) -> str:
     return decode_text(raw, name)
 
 
+def _saved_bytes(text: str) -> bytes:
+    """Текст файла так, как его пишет _save: с BOM кириллицу в файле правильно
+    узнаёт и Windows PowerShell 5.1."""
+    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
+    return f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding)
+
+
 def _save(text: str, name: str, *, prefix: str = "prompt") -> dict[str, str]:
     """Создать новый файл целиком: прерванная запись не оставит под этим именем обрывок.
 
     Данные пишутся в черновик рядом. О черновике, который остался, владелец узнаёт при любом исходе —
     кроме одного: если процесс убьют, сказать об этом будет некому.
     """
-    # С BOM кириллицу в файле правильно узнаёт и Windows PowerShell 5.1.
-    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
-    data = f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding)
+    data = _saved_bytes(text)
     draft = os.path.join(os.path.dirname(name), f"{prefix}-{uuid.uuid4().hex}.partial")
     try:
         file = open(draft, "xb")

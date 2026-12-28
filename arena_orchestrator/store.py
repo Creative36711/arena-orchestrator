@@ -568,46 +568,79 @@ class Store:
         владелец называет шаг (``--step``) или карточку (``--card``), а отказ
         перечисляет готовые шаги, чтобы решение было из чего принять.
         """
+        with self._read() as conn:
+            mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
+
+    def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
+                       card_id: str | None = None) -> dict[str, Any]:
+        """Промпт открытого шага и его приметы — для карточки владельца (``handoff``).
+
+        Только чтение: тот же отбор шага и тот же ``build_prompt``, что у
+        ``next_prompt``. Публикацию файла техпромпта и показ карточки делает
+        командная строка; база здесь не меняется.
+        """
+        with self._read() as conn:
+            mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            view = _view(conn, mission, step, lang=PROMPT_LANG)
+            label = view.get("session_label")
+            return {
+                "prompt": build_prompt(view),
+                "project_id": project_id,
+                "project_name": view["project"]["name"],
+                "mission_id": mission["id"],
+                "step_id": step["id"],
+                "step_number": step["number"],
+                "stage": step["stage"],
+                "role": process.role_of(step["stage"]),
+                "card_id": _step_card_id(mission, step),
+                "card_title": view["current"]["card"]["title"] if view["current"] else None,
+                "attempt": step["attempt"],
+                "session_label": label["label"] if label else None,
+            }
+
+    def _resolve_open_step(self, conn: sqlite3.Connection, project_id: str,
+                           step_id: str | None, card_id: str | None) -> tuple[sqlite3.Row, sqlite3.Row]:
+        """Активная миссия и выбранный открытый шаг: общая часть prompt и handoff."""
         if step_id is not None and card_id is not None:
             raise ValidationError("Укажите только один параметр: step_id или card_id.")
-        with self._read() as conn:
-            mission = _require_active_mission(conn, project_id)
-            if mission["paused"]:
-                raise StateError("Процесс приостановлен. Продолжите его командой resume.")
-            if step_id is not None:
-                step = _require_step(conn, project_id, step_id)
-                if step["mission_id"] != mission["id"]:
-                    raise StateError(
-                        f"Шаг {step_id} принадлежит миссии {step['mission_id']}, а активна {mission['id']}. "
-                        "Промпт выдаётся только открытому шагу активной миссии."
-                    )
-                if step["status"] != "open":
-                    raise StateError(
-                        f"Шаг {step_id} уже закрыт ({step['status']}): промпт для закрытого шага не выдаётся. "
-                        "Его ответ и событие покажет history --step."
-                    )
-                return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
-            open_steps = conn.execute(
-                "SELECT * FROM steps WHERE mission_id = ? AND status = 'open' ORDER BY number",
-                (mission["id"],)).fetchall()
-            if card_id is not None:
-                index = _card_index_by_id(mission, card_id)
-                step = next((row for row in open_steps if row["card_index"] == index), None)
-                if step is None:
-                    raise StateError(_card_not_ready_reason(conn, mission, index, card_id))
-                return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
-            if not open_steps:
+        mission = _require_active_mission(conn, project_id)
+        if mission["paused"]:
+            raise StateError("Процесс приостановлен. Продолжите его командой resume.")
+        if step_id is not None:
+            step = _require_step(conn, project_id, step_id)
+            if step["mission_id"] != mission["id"]:
                 raise StateError(
-                    f"У миссии {mission['id']} нет открытого шага: вероятно, после migrate базу изменяла "
-                    "версия 0.1.0. Остановите миссию командой stop и начните новую."
+                    f"Шаг {step_id} принадлежит миссии {step['mission_id']}, а активна {mission['id']}. "
+                    "Промпт выдаётся только открытому шагу активной миссии."
                 )
-            if len(open_steps) > 1:
-                listed = "; ".join(_open_step_ref(row, mission) for row in open_steps)
+            if step["status"] != "open":
                 raise StateError(
-                    f"В параллельной миссии открыто шагов: {listed}. Промпт каждого выдаёт prompt "
-                    "с --step <id> или --card <id>; без выбора программа его не угадывает."
+                    f"Шаг {step_id} уже закрыт ({step['status']}): промпт для закрытого шага не выдаётся. "
+                    "Его ответ и событие покажет history --step."
                 )
-            return build_prompt(_view(conn, mission, open_steps[0], lang=PROMPT_LANG))
+            return mission, step
+        open_steps = conn.execute(
+            "SELECT * FROM steps WHERE mission_id = ? AND status = 'open' ORDER BY number",
+            (mission["id"],)).fetchall()
+        if card_id is not None:
+            index = _card_index_by_id(mission, card_id)
+            step = next((row for row in open_steps if row["card_index"] == index), None)
+            if step is None:
+                raise StateError(_card_not_ready_reason(conn, mission, index, card_id))
+            return mission, step
+        if not open_steps:
+            raise StateError(
+                f"У миссии {mission['id']} нет открытого шага: вероятно, после migrate базу изменяла "
+                "версия 0.1.0. Остановите миссию командой stop и начните новую."
+            )
+        if len(open_steps) > 1:
+            listed = "; ".join(_open_step_ref(row, mission) for row in open_steps)
+            raise StateError(
+                f"В параллельной миссии открыто шагов: {listed}. Промпт каждого выдаёт prompt "
+                "с --step <id> или --card <id>; без выбора программа его не угадывает."
+            )
+        return mission, open_steps[0]
 
     def apply_result(self, payload: Any) -> dict[str, Any]:
         """Принять ответ агента на открытый шаг.

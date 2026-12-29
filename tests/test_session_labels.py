@@ -479,10 +479,11 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                 report = database.migrate(db)
                 self.assertTrue(report["migrated"])
                 self.assertEqual(dump(report["backup"]), before_dump)
-                before_tables["missions"] = [{**row, "execution_mode": "sequential"}
+                before_tables["missions"] = [{**row, "execution_mode": "sequential", "phase_id": None}
                                              for row in before_tables["missions"]]
                 before_tables["projects"] = [{**row, "repo_folder": None, "host_name": None,
-                                               "access_mode": None} for row in before_tables["projects"]]
+                                               "access_mode": None, "operator_note": None}
+                                              for row in before_tables["projects"]]
 
                 store = Store(db)
                 before_status = store.status(project)
@@ -565,12 +566,13 @@ class TestExistingDatabasesAndHistoryPreservation(TempDirTestCase):
                         self.assertEqual([{k: v for k, v in row.items() if k not in ("concerns", "concerns_reason")}
                                           for row in current], old_rows)
                     elif table == "missions":
-                        self.assertEqual([{k: v for k, v in row.items() if k != "execution_mode"}
+                        self.assertEqual([{k: v for k, v in row.items()
+                                           if k not in ("execution_mode", "phase_id")}
                                           for row in current], old_rows)
                     elif table == "projects":
-                        # Контекст ПК (схема 5) после миграции пуст у всех прежних проектов.
+                        # Контекст ПК (схема 5) и примечание оператора пусты у прежних проектов.
                         self.assertEqual([{k: v for k, v in row.items()
-                                           if k not in ("repo_folder", "host_name", "access_mode")}
+                                           if k not in ("repo_folder", "host_name", "access_mode", "operator_note")}
                                           for row in current], old_rows)
                     else:
                         self.assertEqual(current, old_rows)

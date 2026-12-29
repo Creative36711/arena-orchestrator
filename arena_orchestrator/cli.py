@@ -25,7 +25,7 @@ from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, 
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
 from .files import publish
 from .store import Store
-from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer
+from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer, parse_json
 
 EXIT_REFUSED = 2      # отказ: состояние не изменено
 EXIT_BUSY = 3         # база занята: состояние не изменено, можно повторить
@@ -69,6 +69,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("project-list", help="список проектов")
 
+    command = commands.add_parser(
+        "phase-create", help="создать фазу проекта из JSON-гейтов; гейты версии нельзя перезаписать")
+    _require_project(command)
+    command.add_argument(
+        "--file", required=True, metavar="JSON",
+        help="JSON-объект с gates, gates_version и необязательными id/name; можно передать список гейтов")
+
+    command = commands.add_parser("phase-status", help="показать фазу проекта и число её миссий")
+    _allow_project(command)
+
+    command = commands.add_parser(
+        "phase-gate-status", help="записать результаты гейтов фазы без изменения их спецификации")
+    _require_project(command)
+    command.add_argument("--phase-id", "--phase", dest="phase_id", required=True, metavar="ID",
+                         help="id открытой фазы")
+    command.add_argument("--file", required=True, metavar="JSON",
+                         help="список результатов: id, status (green/blocked/red) и basis")
+
+    command = commands.add_parser("phase-close", help="закрыть фазу после подтверждения владельца")
+    _require_project(command)
+    command.add_argument("--phase-id", "--phase", dest="phase_id", required=True, metavar="ID",
+                         help="id открытой фазы; все её миссии должны быть completed")
+    command.add_argument("--confirm", action="store_true",
+                         help="явно подтвердить закрытие фазы владельцем")
+    command.add_argument("--reason", help="необязательное основание закрытия для history")
+
     command = commands.add_parser("project-select", help="выбрать проект по умолчанию для команд чтения")
     command.add_argument("project_id")
 
@@ -85,6 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="явно включить параллельный режим: независимые карточки выполняются "
                               "одновременно, зависимые открываются после pass своих зависимостей")
     command.add_argument("--id", help="id миссии; без него создаётся случайный")
+    command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
+                         help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
 
     command = commands.add_parser("prompt", help="показать промпт текущего или выбранного шага")
     _allow_project(command)
@@ -219,6 +247,8 @@ def _add_pc_context_arguments(command: argparse.ArgumentParser, *, clearing: boo
                          help=f"имя ПК владельца, например DESKTOP-XXXX{suffix}.{warning}")
     command.add_argument("--access-mode", metavar="СПОСОБ",
                          help=f"способ доступа к ПК: direct или through the bridge{suffix}.{warning}")
+    command.add_argument("--operator-note", metavar="ТЕКСТ",
+                         help=f"необязательное примечание оператора, в том числе многострочное{suffix}.{warning}")
 
 
 def _require_issue(command: argparse.ArgumentParser) -> None:
@@ -289,21 +319,35 @@ def _run(args: argparse.Namespace) -> Any:
     store = Store(path)
     if args.command == "project-create":
         return store.create_project(args.name, args.repo, args.id, repo_folder=args.repo_folder,
-                                    host_name=args.host_name, access_mode=args.access_mode)
+                                    host_name=args.host_name, access_mode=args.access_mode,
+                                    operator_note=args.operator_note)
     if args.command == "project-set":
-        updates = {field: value for field in ("repo_folder", "host_name", "access_mode")
+        updates = {field: value for field in ("repo_folder", "host_name", "access_mode", "operator_note")
                    if (value := getattr(args, field)) is not None}
         if not updates:
             raise ValidationError(
-                "Укажите хотя бы одно поле контекста ПК: --repo-folder, --host-name или --access-mode.")
+                "Укажите хотя бы одно поле контекста ПК: --repo-folder, --host-name, --access-mode или --operator-note.")
         return store.set_project_pc_context(args.project, updates)
     if args.command == "project-list":
         return store.list_projects()
+    if args.command == "phase-create":
+        return store.create_phase(args.project, parse_json(_read_file(args.file)))
+    if args.command == "phase-status":
+        project_id = store.get_selected_project_id() if args.project is None else args.project
+        if project_id is None:
+            raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
+        return store.phase_status(project_id)
+    if args.command == "phase-gate-status":
+        return store.record_phase_gate_status(
+            args.project, args.phase_id, parse_json(_read_file(args.file)))
+    if args.command == "phase-close":
+        return store.close_phase(args.project, args.phase_id, confirm=args.confirm, reason=args.reason)
     if args.command == "project-select":
         return store.select_project(args.project_id)
     if args.command == "new-mission":
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
-        return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel)
+        return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel,
+                                 phase_id=args.phase_id)
     if args.command == "apply":
         return store.apply_result(parse_agent_answer(_read_answer(args)))
     if args.command == "validate":
@@ -433,10 +477,18 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         chat,
         "Стартовая фраза для чата:",
         starter,
+    ]
+    if data.get("operator_note"):
+        lines.append(f"Примечание оператора: {data['operator_note']}")
+    lines += [
         "Выполни его точно и верни один JSON-объект ответа.",
         f"Полный технический промпт: {target}",
-        "Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.",
     ]
+    # Direct сохраняет прежнюю карточку дословно; остальным режимам нужен путь
+    # для ответа, вычисленный от уже созданного файла промпта.
+    if str(data.get("access_mode") or "").strip().casefold() != "direct":
+        lines.append(f"Inbox для JSON-ответов: {target.parent.with_name('inbox')}")
+    lines.append("Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.")
     if reused:
         lines.append("Файл техпромпта уже создан раньше с этим же содержимым и не перезаписывался.")
     if warning:

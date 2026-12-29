@@ -58,6 +58,8 @@ _FILES = (
     "  https://github.com/Creative36711/supabase-local-bridge — it is optional: an agent\n"
     "  local to the owner's PC (for example Claude or Antigravity running there directly)\n"
     "  does not need it.\n"
+    "- Full test runs only in CI (GitHub Actions); targeted checks on the PC are allowed only when\n"
+    "  the card explicitly permits them. Do not run full test suites on the owner's PC.\n"
     "- Do not carry file bytes through the model's chat text, answer fields, logs or\n"
     "  file names, and do not hand-build base64 for them. Move a file through a\n"
     "  documented channel, and take that channel's size limit and integrity checks from\n"
@@ -79,6 +81,15 @@ _FILES = (
     f"  base64 belong in them. The answer is limited to {_MIB} MiB, and the program\n"
     f"  rejects a continuous base64-like run of {MAX_INLINE_BASE64} characters: shorten the\n"
     "  text or move the data through a channel."
+)
+
+_PHASE_PROPOSAL = (
+    "Optional phase block: leave \"phase\": null (or omit it) when you do not want to register a new phase;\n"
+    "this keeps an existing phase_id and leaves a legacy mission without one unchanged.\n"
+    "To register a phase, replace null with an object containing \"gates\" (a list or an object),\n"
+    "and optionally \"id\", \"name\" and \"gates_version\" (an integer of at least 1; default 1).\n"
+    "The phase and the mission's cards are registered in one transaction. A new phase supersedes\n"
+    "the project's open phase; gates for an existing phase and version cannot be changed silently.\n"
 )
 
 _ASK_FOR_DETAILS = (
@@ -130,6 +141,7 @@ def _proposal(view: dict[str, Any]) -> list[str]:
                 f"Mission base SHA: {view['mission']['base_sha']} — work starts from it"),
         _DATA_NOTE,
         _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"]),
+        _PHASE_PROPOSAL,
         ("Split this request into cards and state the dependencies between them. Independent cards run\n"
          "at the same time by different agents. Do not invent another task and do not widen the request.\n"
          "If it is unclear or impossible, do not return JSON: ask the owner a question in plain text."
@@ -441,7 +453,7 @@ def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     """Необязательный контекст ПК владельца (UI-PILOT-04): ни одного заданного
     поля — ни одной лишней строки, промпт байт-в-байт как раньше."""
     labels = (("host_name", "PC host"), ("repo_folder", "Repository folder on the PC"),
-              ("access_mode", "Access mode"))
+              ("access_mode", "Access mode"), ("operator_note", "Operator note"))
     shown = [(label, project.get(field)) for field, label in labels if project.get(field)]
     if not shown:
         return []

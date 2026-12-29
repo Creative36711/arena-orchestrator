@@ -22,8 +22,8 @@ from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAG
                        feedback_owner_action, read_tool_feedback)
 from .process import Transition
 from .prompts import build_prompt
-from .validation import (require_choice, require_id, require_line, require_optional_line, require_session_label,
-                       require_sha, require_text)
+from .validation import (canonical_json, phase_specification, require_choice, require_id, require_line,
+                       require_optional_line, require_optional_text, require_session_label, require_sha, require_text)
 
 # Язык сгенерированных инструкций в промптах. Тексты владельцу (status, ошибки, справка)
 # остаются русскими: язык промпта — не язык программы. Данные процесса не переводятся.
@@ -33,6 +33,73 @@ MAX_HISTORY_LIMIT = 100_000
 _CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION)
 # Поля, в которых исполнитель объясняет свою работу. Аудитору их не показывает ни промпт, ни history.
 _EXPLANATIONS = ("summary", "files_changed")
+
+
+def _apply_phase(conn: sqlite3.Connection, project_id: str, phase: dict[str, Any]) -> dict[str, Any]:
+    """Применить спецификацию фазы в уже открытой транзакции.
+
+    Общая функция используется и командой ``phase-create``, и применением
+    proposal. Поэтому проверка идентификатора, конфликт версии гейтов,
+    повторная идентичность и вытеснение открытых фаз остаются одинаковыми.
+    """
+    rows = conn.execute(
+        "SELECT * FROM phases WHERE project_id = ? ORDER BY rowid", (project_id,)).fetchall()
+    if phase["id"] is not None:
+        owner = conn.execute("SELECT project_id FROM phases WHERE id = ?", (phase["id"],)).fetchone()
+        if owner is not None and owner["project_id"] != project_id:
+            raise StateError(f"id: фаза {phase['id']} принадлежит другому проекту.")
+    # id — явная идентичность фазы; без него её имя служит ключом повтора.
+    # Если идентичности нет вообще, повтор относят к текущей фазе, а не
+    # создают молча новый phase с теми же гейтами версии.
+    if phase["id"] is not None or phase["name_explicit"]:
+        identity_rows = [
+            row for row in rows
+            if row["name"] == phase["name"] or (phase["id"] is not None and row["id"] == phase["id"])
+        ]
+    else:
+        current = next((row for row in reversed(rows) if row["status"] == "open"),
+                       rows[-1] if rows else None)
+        identity_rows = [current] if current is not None else []
+    # Отдельные фазы могут начинаться с версии 1, но одна фаза не может
+    # незаметно получить другие гейты той же версии.
+    same_version = [row for row in identity_rows if row["gates_version"] == phase["gates_version"]]
+    if same_version:
+        for row in same_version:
+            if _canonical_json(_stored_gates(row["gates"])) != phase["gates_json"]:
+                raise StateError(
+                    f"gates_version {phase['gates_version']}: для этой фазы уже зафиксированы другие гейты. "
+                    "Используйте новый gates_version или новую фазу; существующие гейты не изменены.")
+        if phase["id"] is not None:
+            matches = [row for row in same_version if row["id"] == phase["id"]]
+            if not matches:
+                raise StateError(f"id: фаза {phase['id']} уже существует с другой версией или гейтами.")
+            row = matches[0]
+        else:
+            row = same_version[-1]
+        if phase["name_explicit"] and row["name"] != phase["name"]:
+            raise StateError(f"name: для этой версии уже задано название {row['name']!r}.")
+        return _phase_record(conn, row)
+
+    if phase["id"] is not None and any(row["id"] == phase["id"] for row in rows):
+        raise StateError(
+            f"id: фаза {phase['id']} уже существует. Для новой версии гейтов укажите новый id фазы; "
+            "существующая запись не перезаписана.")
+    phase_id = phase["id"] or uuid.uuid4().hex
+    superseded = [row["id"] for row in rows if row["status"] == "open"]
+    if superseded:
+        conn.execute("UPDATE phases SET status = 'superseded' WHERE project_id = ? AND status = 'open'",
+                     (project_id,))
+    conn.execute(
+        "INSERT INTO phases (id, project_id, name, gates, gates_version, status)"
+        " VALUES (?, ?, ?, ?, ?, 'open')",
+        (phase_id, project_id, phase["name"], phase["gates_json"], phase["gates_version"]))
+    _add_event(conn, project_id, None, "phase_created", details={
+        "phase_id": phase_id, "name": phase["name"], "gates": phase["gates"],
+        "gates_version": phase["gates_version"], "superseded_phase_ids": superseded,
+    })
+    row = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+    return _phase_record(conn, row)
+
 
 
 class Store:
@@ -52,7 +119,7 @@ class Store:
 
     def create_project(self, name: str, repo_url: str, project_id: str | None = None, *,
                        repo_folder: str | None = None, host_name: str | None = None,
-                       access_mode: str | None = None) -> dict[str, Any]:
+                       access_mode: str | None = None, operator_note: str | None = None) -> dict[str, Any]:
         # Контекст ПК владельца (UI-PILOT-04) необязателен: пустое значение —
         # поле не задано, и промпты проекта остаются байт-в-байт прежними.
         project = {
@@ -62,14 +129,15 @@ class Store:
             "repo_folder": require_optional_line(repo_folder, "repo_folder"),
             "host_name": require_optional_line(host_name, "host_name"),
             "access_mode": require_optional_line(access_mode, "access_mode"),
+            "operator_note": require_optional_text(operator_note, "operator_note"),
         }
         with self._write() as conn:
             others = conn.execute("SELECT id, repo_url FROM projects ORDER BY created_at, id").fetchall()
             if any(other["id"] == project["id"] for other in others):
                 raise ValidationError(f"Проект с id {project['id']} уже существует.")
             conn.execute(
-                "INSERT INTO projects (id, name, repo_url, repo_folder, host_name, access_mode, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO projects (id, name, repo_url, repo_folder, host_name, access_mode, operator_note, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (*project.values(), now()))
             _add_event(conn, project["id"], None, "project_created",
                        details={"name": project["name"], "repo_url": project["repo_url"]})
@@ -88,13 +156,18 @@ class Store:
         задаёт значение, ``None`` или пустая строка снимает его. Поля, которых
         в updates нет, не трогаются; ничего не происходит молча.
         """
-        allowed = ("repo_folder", "host_name", "access_mode")
+        allowed = ("repo_folder", "host_name", "access_mode", "operator_note")
         unknown = sorted(set(updates) - set(allowed))
         if unknown:
             raise ValidationError(f"Неизвестные поля контекста ПК: {', '.join(unknown)}")
         if not updates:
-            raise ValidationError("Укажите хотя бы одно поле контекста ПК: repo_folder, host_name или access_mode.")
-        normalized = {field: require_optional_line(updates[field], field) for field in allowed if field in updates}
+            raise ValidationError(
+                "Укажите хотя бы одно поле контекста ПК: repo_folder, host_name, access_mode или operator_note.")
+        normalized = {
+            field: (require_optional_text(updates[field], field) if field == "operator_note"
+                    else require_optional_line(updates[field], field))
+            for field in allowed if field in updates
+        }
         with self._write() as conn:
             _project(conn, project_id)
             assignments = ", ".join(f"{field} = ?" for field in normalized)  # имена полей — только из allowlist
@@ -110,6 +183,146 @@ class Store:
     def get_project(self, project_id: str) -> dict[str, Any]:
         with self._read() as conn:
             return _project(conn, project_id)
+
+    def create_phase(self, project_id: str, specification: Any) -> dict[str, Any]:
+        """Создать неизменяемую версию гейтов фазы и записать событие.
+
+        Файл может содержать список гейтов (первая версия) или объект с полями
+        ``gates``, ``gates_version`` и необязательными ``id``/``name``. Одна
+        версия фазы не может молча получить другие гейты: повтор с теми же
+        данными возвращает существующую фазу, а конфликт отклоняется.
+        """
+        phase = phase_specification(specification)
+        with self._write() as conn:
+            _project(conn, project_id)
+            return _apply_phase(conn, project_id, phase)
+
+    def phase_status(self, project_id: str) -> dict[str, Any]:
+        """Показать текущую фазу и количество миссий, привязанных к ней."""
+        with self._read() as conn:
+            _project(conn, project_id)
+            row = conn.execute(
+                "SELECT * FROM phases WHERE project_id = ? AND status = 'open' ORDER BY rowid DESC LIMIT 1",
+                (project_id,)).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM phases WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (project_id,)).fetchone()
+            if row is None:
+                return {"project_id": project_id, "phase": None}
+            return _phase_record(conn, row)
+
+    def record_phase_gate_status(self, project_id: str, phase_id: str,
+                                 specification: Any) -> dict[str, Any]:
+        """Записать результаты гейтов отдельным событием, не меняя их спецификацию.
+
+        Файл содержит полный список результатов для текущей ``gates_version``:
+        ``[{"id": "G1", "status": "green", "basis": "..."}]``. Повторная
+        запись добавляет новое событие; ``phase-close`` использует последнее.
+        """
+        phase_id = require_id(phase_id, "phase_id")
+        results = _parse_gate_results(specification)
+        with self._write() as conn:
+            _project(conn, project_id)
+            phase_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+            if phase_table is None:
+                raise StateError("phase-gate-status: для записи результатов нужна схема БД 6; выполните migrate.")
+            phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            if phase is None:
+                raise ValidationError(f"phase_id: фаза {phase_id} не найдена.")
+            if phase["project_id"] != project_id:
+                raise ValidationError(
+                    f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+            if phase["status"] != "open":
+                raise StateError(f"Фазу {phase_id} нельзя изменить: её статус {phase['status']}, а не open.")
+            gate_ids = _phase_gate_ids(_stored_gates(phase["gates"]))
+            if not gate_ids:
+                raise StateError("phase-gate-status: в фазе нет гейтов; результат записать некуда.")
+            _check_gate_result_coverage(gate_ids, results)
+            _add_event(conn, project_id, None, "phase_gate_status_recorded", details={
+                "phase_id": phase_id, "gates_version": phase["gates_version"], "results": results,
+            })
+            row = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            return {**_phase_record(conn, row), "recorded": True}
+
+    def close_phase(self, project_id: str, phase_id: str, *, confirm: bool = False,
+                    reason: str | None = None) -> dict[str, Any]:
+        """Закрыть фазу только с completed миссиями и зелёными гейтами.
+
+        Результаты гейтов читаются из append-only журнала событий для той же
+        ``gates_version``; спецификация ``phases.gates`` при закрытии не меняется.
+        Отказ и успешно закрытие записываются в одной транзакции.
+        """
+        phase_id = require_id(phase_id, "phase_id")
+        if reason is not None:
+            reason = require_text(reason, "reason")
+        with self._write() as conn:
+            _project(conn, project_id)
+            mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
+            phase_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+            if "phase_id" not in mission_columns or phase_table is None:
+                raise StateError("phase-close: для проверки миссий фазы нужна схема БД 6; выполните migrate.")
+            if not confirm:
+                raise StateError("phase-close требует явного --confirm владельца: закрытие фазы фиксирует её гейты.")
+            phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            if phase is None:
+                raise ValidationError(f"phase_id: фаза {phase_id} не найдена.")
+            if phase["project_id"] != project_id:
+                raise ValidationError(
+                    f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+            if phase["status"] != "open":
+                raise StateError(f"Фазу {phase_id} нельзя закрыть: её статус {phase['status']}, а не open.")
+            missions = conn.execute(
+                "SELECT id, status FROM missions WHERE project_id = ? AND phase_id = ? "
+                "ORDER BY created_at, id", (project_id, phase_id)).fetchall()
+            blocking = next((row for row in missions if row["status"] != "completed"), None)
+            if blocking is not None:
+                if blocking["status"] == "active":
+                    detail = f"у неё активна миссия {blocking['id']}"
+                else:
+                    detail = f"миссия {blocking['id']} имеет статус {blocking['status']}, а не completed"
+                raise StateError(
+                    f"Нельзя закрыть фазу {phase_id}: {detail}. "
+                    "Сначала завершите все миссии этой фазы со статусом completed.")
+
+            gate_ids = _phase_gate_ids(_stored_gates(phase["gates"]))
+            if not gate_ids:
+                raise StateError(
+                    f"Нельзя закрыть фазу {phase_id}: в ней нет гейтов. "
+                    "Создайте фазу с непустым набором гейтов и новым gates_version.")
+            results = _gate_results_for_close(conn, phase)
+            by_id = {item["id"]: item for item in results or []}
+            problems = []
+            for gate_id in gate_ids:
+                result = by_id.get(gate_id)
+                if result is None:
+                    problems.append(f"{gate_id}: результат отсутствует")
+                elif result["status"] != "green":
+                    problems.append(f"{gate_id}: статус {result['status']}, нужен green")
+                elif not result["basis"].strip():
+                    problems.append(f"{gate_id}: основание пустое")
+            extra = sorted(set(by_id) - set(gate_ids))
+            if extra:
+                problems.append(f"неизвестные гейты: {', '.join(extra)}")
+            if problems:
+                raise StateError(
+                    f"Нельзя закрыть фазу {phase_id}: " + "; ".join(problems) +
+                    ". Запишите результаты командой phase-gate-status для gates_version "
+                    f"{phase['gates_version']}; каждый гейт должен быть green с непустым basis.")
+
+            report = _phase_exit_report(phase, missions, gate_ids, by_id, reason)
+            conn.execute("UPDATE phases SET status = 'closed' WHERE id = ? AND project_id = ?",
+                         (phase_id, project_id))
+            _add_event(conn, project_id, None, "phase_closed", details={
+                "phase_id": phase_id, "gates_version": phase["gates_version"], "reason": reason,
+                "mission_ids": [row["id"] for row in missions], "gate_results": [by_id[g] for g in gate_ids],
+                "phase_exit": report,
+            })
+            row = conn.execute("SELECT * FROM phases WHERE id = ? AND project_id = ?",
+                               (phase_id, project_id)).fetchone()
+            return {**_phase_record(conn, row), "phase_exit": report}
 
     def select_project(self, project_id: str) -> dict[str, Any]:
         """Выбрать проект по умолчанию — только для команд чтения."""
@@ -127,12 +340,15 @@ class Store:
     # --- миссии ---------------------------------------------------------------------------
 
     def new_mission(self, project_id: str, goal: str, base_sha: str,
-                    mission_id: str | None = None, *, parallel: bool = False) -> dict[str, Any]:
+                    mission_id: str | None = None, *, parallel: bool = False,
+                    phase_id: str | None = None) -> dict[str, Any]:
         """Начать миссию. ``parallel`` включает параллельный режим явно; по умолчанию его нет,
-        и прежние вызовы ведут себя ровно как раньше."""
+        и прежние вызовы ведут себя ровно как раньше. ``phase_id`` необязательно:
+        он привязывает новую миссию к существующей открытой фазе того же проекта."""
         goal = require_text(goal, "goal")
         base_sha = require_sha(base_sha, "base-sha")
         mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
+        phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
         mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
         with self._write() as conn:
             _project(conn, project_id)
@@ -144,12 +360,35 @@ class Store:
                 )
             if conn.execute("SELECT 1 FROM missions WHERE id = ?", (mission_id,)).fetchone():
                 raise ValidationError(f"Миссия с id {mission_id} уже существует.")
+            if phase_id is not None:
+                mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
+                phase_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+                if "phase_id" not in mission_columns or phase_table is None:
+                    raise StateError("phase_id: для привязки фазы нужна схема БД 6; выполните migrate.")
+                phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+                if phase is None:
+                    raise ValidationError(f"phase_id: фаза {phase_id} не найдена. Создайте её командой phase-create.")
+                if phase["project_id"] != project_id:
+                    raise ValidationError(
+                        f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+                if phase["status"] != "open":
+                    raise StateError(
+                        f"phase_id: фаза {phase_id} имеет статус {phase['status']}; "
+                        "миссию можно начать только в открытой фазе.")
+            phase_column = ", phase_id" if phase_id is not None else ""
+            phase_value = ", ?" if phase_id is not None else ""
+            params = (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now())
+            if phase_id is not None:
+                params += (phase_id,)
             conn.execute(
                 "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
-                (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now()))
+                f" created_at, updated_at{phase_column}) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?{phase_value})",
+                params)
             step_id = _open_step(conn, project_id, mission_id, process.PROPOSAL)
             details = {"goal": goal, "base_sha": base_sha, "next_step_id": step_id}
+            if phase_id is not None:
+                details["phase_id"] = phase_id
             if parallel:
                 details["execution_mode"] = mode
             _add_event(conn, project_id, mission_id, "mission_started", stage_to=process.PROPOSAL,
@@ -676,6 +915,7 @@ class Store:
                 "project_name": view["project"]["name"],
                 "access_mode": view["project"].get("access_mode"),
                 "host_name": view["project"].get("host_name"),
+                "operator_note": view["project"].get("operator_note"),
                 "mission_id": mission["id"],
                 "step_id": step["id"],
                 "step_number": step["number"],
@@ -840,6 +1080,12 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     """Записать ответ, его feedback и все переходы в одну транзакцию."""
     feedback = feedback or []
     project_id, mission_id, step = view["project"]["id"], view["mission"]["id"], view["step"]
+    # Регистрация фазы находится в той же транзакции, что ответ, миссия и
+    # карточки. Любая ошибка гейтов откатывает и phase_created, и proposal.
+    phase = None
+    if (transition.event == "mission_proposal_applied" and transition.proposal
+            and transition.proposal.get("phase") is not None):
+        phase = _apply_phase(conn, project_id, transition.proposal["phase"])
     conn.execute("INSERT INTO answers (step_id, fingerprint, payload_json, created_at) VALUES (?, ?, ?, ?)",
                  (step["id"], fingerprint(payload), json.dumps(payload, ensure_ascii=False), now()))
     conn.execute("UPDATE steps SET status = 'answered', closed_at = ? WHERE id = ?", (now(), step["id"]))
@@ -867,7 +1113,7 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
 
     if process.is_parallel(view):
         return _advance_parallel(conn, view, transition, opened, actually_closed, already_closed,
-                                 feedback_links, feedback)
+                                 feedback_links, feedback, phase=phase)
 
     changes: dict[str, Any] = {
         "stage": transition.stage,
@@ -881,7 +1127,15 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     if transition.proposal:
         changes["goal"] = transition.proposal["goal"]
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
-    _update_mission(conn, mission_id, **{name: value for name, value in changes.items() if value is not None})
+        # Объект phase связывает миссию с новой/существующей фазой. Отсутствующий
+        # или null блок не меняет привязку: у legacy-миссии она остаётся NULL,
+        # а у миссии, созданной с phase_id, привязка не теряется. У несхемы 6
+        # колонки нет, и прежний ответ без фазы всё равно должен применяться.
+        if phase is not None and "phase_id" in view["mission"].keys():
+            changes["phase_id"] = phase["id"]
+    _update_mission(conn, mission_id, **{
+        name: value for name, value in changes.items() if value is not None or name == "phase_id"
+    })
 
     next_step_id = None
     if transition.stage in process.EXPECTED_ANSWER:
@@ -895,6 +1149,8 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
 
     details = {**transition.details, "opened_security_issues": opened,
                "closed_security_issues": list(transition.closed_issues), "next_step_id": next_step_id}
+    if phase is not None:
+        details["phase_id"] = phase["id"]
     if feedback:
         details["tool_feedback"] = [link["id"] for link in feedback_links]
         details["tool_feedback_links"] = feedback_links
@@ -923,7 +1179,7 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
 def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
                         opened: list[str], actually_closed: list[str], already_closed: list[str],
                         feedback_links: list[dict[str, str | None]],
-                        feedback: list[dict[str, str]]) -> dict[str, Any]:
+                        feedback: list[dict[str, str]], *, phase: dict[str, Any] | None = None) -> dict[str, Any]:
     """Параллельный переход: следующий шаг открывается карточке-субъекту, а pass —
     ещё и карточкам, чьи зависимости выполнены. Счётчики миссии не трогаются:
     попытка и разъяснения у каждой карточки свои и выводятся из её шагов."""
@@ -939,7 +1195,11 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
     if transition.proposal:
         changes["goal"] = transition.proposal["goal"]
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
-    _update_mission(conn, mission_id, **{name: value for name, value in changes.items() if value is not None})
+        if phase is not None and "phase_id" in view["mission"].keys():
+            changes["phase_id"] = phase["id"]
+    _update_mission(conn, mission_id, **{
+        name: value for name, value in changes.items() if value is not None or name == "phase_id"
+    })
 
     next_step_ids: list[str] = []
     cancelled_ids: list[str] = []
@@ -974,6 +1234,8 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
                "opened_security_issues": opened, "closed_security_issues": actually_closed,
                "next_step_id": next_step_ids[0] if next_step_ids else None,
                "next_step_ids": next_step_ids}
+    if phase is not None:
+        details["phase_id"] = phase["id"]
     if already_closed:
         details["already_closed_security_issues"] = already_closed
     if cancelled_ids:
@@ -1347,6 +1609,173 @@ def _find_feedback(conn: sqlite3.Connection, project_id: str, identifier: str) -
     raise ValidationError(f"feedback: такого отзыва {identifier} в проекте нет. Список — команда feedback-list.")
 
 
+
+
+def _stored_gates(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise StateError(f"gates: сохранённое значение не является JSON ({exc}); база требует проверки") from exc
+
+
+def _canonical_json(value: Any) -> str:
+    return canonical_json(value)
+
+
+_GATE_RESULT_STATUSES = ("green", "blocked", "red")
+
+
+def _phase_gate_ids(gates: Any) -> list[str]:
+    """Идентификаторы гейтов из списка или карты ``{id: описание}``."""
+    if isinstance(gates, dict) and isinstance(gates.get("id"), str):
+        gates = [gates]
+    if isinstance(gates, list):
+        raw_ids = []
+        for index, gate in enumerate(gates):
+            if not isinstance(gate, dict) or not isinstance(gate.get("id"), str):
+                raise StateError(f"gates[{index}]: ожидается объект с строковым id")
+            raw_ids.append(gate["id"])
+    elif isinstance(gates, dict):
+        raw_ids = list(gates)
+    else:
+        raise StateError("gates: сохранённый набор должен быть списком или картой гейтов")
+    ids = []
+    for raw_id in raw_ids:
+        try:
+            ids.append(require_id(raw_id, "gates.id"))
+        except ValidationError as exc:
+            raise StateError(f"gates: недопустимый id гейта {raw_id!r}") from exc
+    if len(set(ids)) != len(ids):
+        raise StateError("gates: идентификаторы гейтов должны быть уникальными")
+    return ids
+
+
+def _parse_gate_results(specification: Any) -> list[dict[str, str]]:
+    """Разобрать полный список результатов гейтов без побочных эффектов."""
+    if isinstance(specification, dict) and "results" in specification:
+        specification = specification["results"]
+    if not isinstance(specification, list):
+        raise ValidationError("gate results: ожидается список объектов {id, status, basis}")
+    results = []
+    seen = set()
+    for index, item in enumerate(specification):
+        where = f"gate results[{index}]"
+        if not isinstance(item, dict):
+            raise ValidationError(f"{where}: ожидается JSON-объект")
+        missing = {"id", "status", "basis"} - item.keys()
+        unknown = item.keys() - {"id", "status", "basis"}
+        if missing:
+            raise ValidationError(f"{where}: отсутствуют поля: {', '.join(sorted(missing))}")
+        if unknown:
+            raise ValidationError(f"{where}: неизвестные поля: {', '.join(sorted(unknown))}")
+        gate_id = require_id(item["id"], f"{where}.id")
+        if gate_id in seen:
+            raise ValidationError(f"{where}.id: дубликат гейта {gate_id}")
+        seen.add(gate_id)
+        status = require_choice(item["status"], f"{where}.status", _GATE_RESULT_STATUSES)
+        basis = require_text(item["basis"], f"{where}.basis")
+        results.append({"id": gate_id, "status": status, "basis": basis})
+    return results
+
+
+def _check_gate_result_coverage(gate_ids: list[str], results: list[dict[str, str]]) -> None:
+    actual = {item["id"] for item in results}
+    expected = set(gate_ids)
+    missing = [gate_id for gate_id in gate_ids if gate_id not in actual]
+    extra = sorted(actual - expected)
+    if missing or extra:
+        details = []
+        if missing:
+            details.append(f"отсутствуют: {', '.join(missing)}")
+        if extra:
+            details.append(f"неизвестные гейты: {', '.join(extra)}")
+        raise ValidationError("gate results: набор не соответствует гейтам фазы (" + "; ".join(details) + ")")
+
+
+def _latest_gate_results(conn: sqlite3.Connection, phase: sqlite3.Row) -> list[dict[str, str]] | None:
+    rows = conn.execute(
+        "SELECT details_json FROM events WHERE project_id = ? AND event_type = ? ORDER BY id",
+        (phase["project_id"], "phase_gate_status_recorded")).fetchall()
+    for event in reversed(rows):
+        try:
+            details = json.loads(event["details_json"])
+        except (TypeError, ValueError) as exc:
+            raise StateError("phase gate results: повреждён details_json события") from exc
+        if not isinstance(details, dict):
+            raise StateError("phase gate results: details_json события должен быть объектом")
+        if (details.get("phase_id") != phase["id"]
+                or details.get("gates_version") != phase["gates_version"]):
+            continue
+        raw = details.get("results", details.get("gate_results"))
+        try:
+            return _parse_gate_results(raw)
+        except ValidationError as exc:
+            raise StateError(f"phase gate results: повреждён результат события: {exc}") from exc
+    return None
+
+
+def _embedded_gate_results(gates: Any) -> list[dict[str, str]] | None:
+    """Поддержать результат, уже записанный в неизменяемом JSON гейтов.
+
+    Это начальная evidence, а не способ тихо изменить спецификацию: последующая
+    команда phase-gate-status записывает новый результат отдельным событием.
+    """
+    if isinstance(gates, dict) and isinstance(gates.get("id"), str):
+        gates = [gates]
+    if not isinstance(gates, list) or not gates:
+        return None
+    if not all(isinstance(gate, dict) and ("status" in gate or "basis" in gate) for gate in gates):
+        return None
+    try:
+        return _parse_gate_results([
+            {"id": gate.get("id"), "status": gate.get("status"), "basis": gate.get("basis")}
+            for gate in gates
+        ])
+    except ValidationError:
+        return None
+
+
+def _gate_results_for_close(conn: sqlite3.Connection, phase: sqlite3.Row) -> list[dict[str, str]] | None:
+    results = _latest_gate_results(conn, phase)
+    if results is not None:
+        return results
+    return _embedded_gate_results(_stored_gates(phase["gates"]))
+
+
+def _phase_exit_report(phase: sqlite3.Row, missions: list[sqlite3.Row], gate_ids: list[str],
+                       by_id: dict[str, dict[str, str]], reason: str | None) -> str:
+    lines = [
+        f"PHASE-EXIT: {phase['id']}",
+        f"Phase: {phase['name']}",
+        "Status: closed",
+        f"Gates version: {phase['gates_version']}",
+        "Missions:",
+    ]
+    lines.extend(f"- {row['id']}: completed" for row in missions)
+    lines.append("Gates:")
+    lines.extend(f"- {gate_id}: green — {by_id[gate_id]['basis']}" for gate_id in gate_ids)
+    lines.append("Owner confirmation: --confirm")
+    if reason is not None:
+        lines.append(f"Reason: {reason}")
+    lines.append("External phase auditor: not invoked before Stage 3.")
+    return "\n".join(lines)
+
+
+def _phase_record(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    mission_count = conn.execute(
+        "SELECT COUNT(*) FROM missions WHERE phase_id = ? AND project_id = ?",
+        (row["id"], row["project_id"])).fetchone()[0]
+    gates = _stored_gates(row["gates"])
+    results = _latest_gate_results(conn, row)
+    if results is None:
+        results = _embedded_gate_results(gates)
+    return {
+        "id": row["id"], "status": row["status"], "gates_version": row["gates_version"],
+        "mission_count": mission_count, "project_id": row["project_id"], "name": row["name"],
+        "gates": gates, "gate_results": results or [],
+    }
+
+
 def _project(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     if row is None:
@@ -1566,6 +1995,7 @@ def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
         "mission_id": mission_id,
         "status": mission["status"],
         "stage": mission["stage"],
+        "phase_id": mission["phase_id"] if "phase_id" in mission.keys() else None,
         "role": process.role_of(step["stage"]) if step else None,
         "paused": paused,
         "step_id": step["id"] if step else None,
@@ -1731,6 +2161,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "project": _project(conn, mission["project_id"]),
         "mission": {**{name: mission[name] for name in
                        ("id", "owner_goal", "goal", "base_sha", "clarifications_used")},
+                    **({"phase_id": mission["phase_id"]} if "phase_id" in mission.keys() else {}),
                     "execution_mode": (mission["execution_mode"]
                                        if "execution_mode" in mission.keys() else process.SEQUENTIAL),
                     "result_sha": result_sha},

@@ -473,6 +473,11 @@ def require_session_label(value: Any, field: str) -> str:
     return value
 
 
+def _looks_like_secret_context(text: str) -> bool:
+    lowered = text.casefold()
+    return bool(_URL_CREDENTIAL_RE.search(text)) or any(word in lowered for word in _SECRET_WORDS)
+
+
 def require_optional_line(value: Any, field: str) -> str | None:
     """Необязательный однострочный текст контекста ПК проекта; пустое значит «не задано».
 
@@ -488,14 +493,36 @@ def require_optional_line(value: Any, field: str) -> str | None:
     if not text:
         return None
     require_line(text, field)
-    lowered = text.casefold()
-    if _URL_CREDENTIAL_RE.search(text) or any(word in lowered for word in _SECRET_WORDS):
+    if _looks_like_secret_context(text):
         raise ValidationError(
             f"{field}: похоже на секрет (пароль, токен или ключ). Значения контекста ПК "
             "попадают в промпт агента открытым текстом: не записывайте туда пароли, "
             "токены, ключи и другие секреты — только имя ПК, папку и способ доступа."
         )
     return text
+
+
+def require_optional_text(value: Any, field: str) -> str | None:
+    """Необязательный текст, в том числе длинный и многострочный; пустое снимает значение.
+
+    Как и контекст ПК, примечание оператора попадает в промпт агента, поэтому
+    проверяются управляющие символы и признаки секретов, но переносы строк
+    разрешены и исходный текст сохраняется без перекодировки.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{field}: ожидается строка")
+    if not value.strip():
+        return None
+    require_text(value, field)
+    if _looks_like_secret_context(value):
+        raise ValidationError(
+            f"{field}: похоже на секрет (пароль, токен или ключ). Значение попадёт "
+            "в промпт агента открытым текстом: не записывайте туда пароли, токены, "
+            "ключи и другие секреты."
+        )
+    return value
 
 
 def require_sha(value: Any, field: str) -> str:
@@ -511,3 +538,47 @@ def require_branch(value: Any, field: str) -> str:
     if not isinstance(value, str) or not _BRANCH_RE.fullmatch(value) or ".." in value:
         raise ValidationError(f"{field}: ожидается имя ветки из латинских букв, цифр и символов . _ / + -")
     return value
+
+
+def canonical_json(value: Any) -> str:
+    """Канонический JSON для сравнения неизменяемых гейтов."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def phase_specification(value: Any, *, source: str = "gates file", field_prefix: str = "") -> dict[str, Any]:
+    """Разобрать описание фазы без обращения к базе.
+
+    ``source`` и ``field_prefix`` позволяют сохранить прежние сообщения CLI
+    и дать ответу Reviewer точный контекст ``phase.*``.
+    """
+    def field(name: str) -> str:
+        return f"{field_prefix}{name}"
+
+    if isinstance(value, list):
+        value = {"gates": value}
+    if not isinstance(value, dict):
+        raise ValidationError(f"{source}: ожидается JSON-объект с полем gates или список гейтов")
+    allowed = {"id", "name", "gates", "gates_version"}
+    unknown = value.keys() - allowed
+    if unknown:
+        raise ValidationError(
+            f"{source}: неизвестные поля: {', '.join(sorted(unknown))}. "
+            f"Допустимые поля: {', '.join(sorted(allowed))}.")
+    if "gates" not in value:
+        raise ValidationError(f"{field('gates')}: обязательное поле отсутствует; ожидался JSON-объект с gates")
+    gates = value["gates"]
+    if not isinstance(gates, (list, dict)):
+        raise ValidationError(f"{field('gates')}: ожидается список гейтов или JSON-объект")
+    try:
+        gates_json = canonical_json(gates)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field('gates')}: значение нельзя представить как JSON ({exc})") from exc
+    version = require_int(value.get("gates_version", 1), field("gates_version"))
+    if version < 1:
+        raise ValidationError(f"{field('gates_version')}: ожидается целое число не меньше 1")
+    phase_id = value.get("id")
+    if phase_id is not None:
+        phase_id = require_id(phase_id, field("id"))
+    name = require_line(value.get("name", phase_id or f"Phase {version}"), field("name"))
+    return {"id": phase_id, "name": name, "name_explicit": "name" in value, "gates": gates,
+            "gates_json": gates_json, "gates_version": version}

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from . import process
-from .answers import BOTH, CODE, TEXT
+from .answers import BOTH, CODE, TEXT, answer_file_name
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
@@ -224,7 +224,9 @@ def build_parser() -> argparse.ArgumentParser:
 def _add_answer_source(command: argparse.ArgumentParser) -> None:
     """Источник ответа: файл, строка или stdin (одинаково для apply и validate)."""
     source = command.add_mutually_exclusive_group()
-    source.add_argument("--file", metavar="ФАЙЛ", help="файл с ответом; без --file и --json — stdin")
+    source.add_argument("--file", metavar="ФАЙЛ",
+                        help="файл с ответом; для bridge-проекта — только каноническое имя "
+                             "answer-<step_id>.json (D-010); без --file и --json — stdin")
     source.add_argument("--json", help="ответ одной строкой")
 
 
@@ -349,11 +351,15 @@ def _run(args: argparse.Namespace) -> Any:
         return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel,
                                  phase_id=args.phase_id)
     if args.command == "apply":
-        return store.apply_result(parse_agent_answer(_read_answer(args)))
+        # Прямой --file bridge-проекта обязан называться канонически (D-010);
+        # stdin и --json имени файла не имеют, watch по inbox имя не проверяет.
+        return store.apply_result(parse_agent_answer(_read_answer(args)),
+                                  answer_filename=Path(args.file).name if args.file else None)
     if args.command == "validate":
         raw = _read_answer(args)
         try:
-            store.validate_result(parse_agent_answer(raw))
+            store.validate_result(parse_agent_answer(raw),
+                                  answer_filename=Path(args.file).name if args.file else None)
         except ValidationError as exc:
             raise add_error_context(raw, exc) from exc
         return "OK"
@@ -485,9 +491,12 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         f"Полный технический промпт: {target}",
     ]
     # Direct сохраняет прежнюю карточку дословно; остальным режимам нужен путь
-    # для ответа, вычисленный от уже созданного файла промпта.
+    # для ответа, вычисленный от уже созданного файла промпта. Ожидаемый файл
+    # ответа (D-010) печатается сразу за путём техпромпта в outbox.
     if str(data.get("access_mode") or "").strip().casefold() != "direct":
-        lines.append(f"Inbox для JSON-ответов: {target.parent.with_name('inbox')}")
+        inbox = target.parent.with_name("inbox")
+        lines.append(f"Ожидаемый файл ответа: {inbox / answer_file_name(data['step_id'])}")
+        lines.append(f"Inbox для JSON-ответов: {inbox}")
     lines.append("Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.")
     if reused:
         lines.append("Файл техпромпта уже создан раньше с этим же содержимым и не перезаписывался.")

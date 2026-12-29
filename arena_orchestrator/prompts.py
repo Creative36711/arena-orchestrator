@@ -805,8 +805,23 @@ def _tool_feedback(view: dict[str, Any]) -> str:
 
 def _answer_section(view: dict[str, Any]) -> str:
     template = json.dumps(process.answer_template(view), ensure_ascii=False, indent=2)
+    # D-010: bridge-проект получает точный ожидаемый путь файла ответа и правило
+    # «в чат — только подтверждение одной строкой». Прочие промпты прежние байт-в-байт.
+    answer_path = view.get("answer_file_path")
+    project = view.get("project") or {}
+    if answer_path and str(project.get("access_mode") or "").strip().casefold() == "through the bridge":
+        intro = (
+            "Write the answer as a single JSON object into the file\n"
+            f"{answer_path}\n"
+            "— the exact expected path; the file name is the canonical answer-<step_id>.json derived\n"
+            "from this step's id, with no variations by role or mission. Do not put the JSON in the\n"
+            "chat: in the chat return only a one-line confirmation that the file has been written.\n"
+            "Replace every\n"
+        )
+    else:
+        intro = "Answer with a single JSON object only, without any text around it. Replace every\n"
     return (
-        "Answer with a single JSON object only, without any text around it. Replace every\n"
+        f"{intro}"
         "«<<ЗАПОЛНИ: …>>» placeholder — it is a fixed program token, not a word to translate —\n"
         "because an answer with an unfilled placeholder is refused. Do not change the identifying\n"
         "values (project_id, mission_id, step_id, card_id, attempt): step_id binds the answer to\n"

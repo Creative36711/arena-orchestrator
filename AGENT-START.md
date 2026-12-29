@@ -32,9 +32,14 @@
 Для локального агента основной путь — папка входящих:
 
 1. Запиши ответ одним JSON-объектом по шаблону из промпта в файл рядом с базой,
-   в папку `inbox/` (имя файла любое, например `answer.json`; лучше сначала собрать
-   файл целиком вне `inbox` и затем переместить его в `inbox` под финальным именем —
-   watch берёт файлы сразу).
+   в папку `inbox/`. Каноническое имя файла — `answer-<step_id>.json` (`step_id` —
+   из промпта этого шага, без вариаций по ролям и миссиям); для bridge-проекта
+   точный ожидаемый путь напечатан в самом промпте и в карточке `handoff`, а в
+   чат возвращается только подтверждение одной строкой. Лучше сначала собрать
+   файл целиком вне `inbox` и затем переместить его в `inbox` под финальным
+   именем — watch берёт файлы сразу. Уже лежащие в `inbox` файлы со старыми
+   именами watch продолжает разбирать, но прямой `validate --file`/`apply --file`
+   для bridge-проекта принимает только каноническое имя.
 2. Дежурная программа `watch` сама применит ответ, когда он адресован текущему
    открытому шагу. Владельцу ничего сдавать не нужно.
 3. Результат смотри в соседних папках рядом с базой:
@@ -48,12 +53,12 @@
 Перед сдачей ответ можно проверить самому, без применения и без изменения базы:
 
 ```console
-python -m arena_orchestrator validate --file answer.json
+python -m arena_orchestrator validate --file answer-<step_id>.json
 ```
 
 `validate` печатает `OK` и завершается кодом 0, если ответ примет `apply`, либо
 первую ошибку — кодом 2. Источник ответа у `validate` тот же, что у `apply`
-(`--file`, `--json` или stdin). Ручная сдача `apply --file answer.json` остаётся
+(`--file`, `--json` или stdin). Ручная сдача `apply --file answer-<step_id>.json` остаётся
 запасным путём, если watch не запущен.
 
 ## 3. Если ответ отклонён — читай ошибку и чини сам
@@ -113,9 +118,9 @@ python -m arena_orchestrator validate --file answer.json
 ```console
 python -m arena_orchestrator handoff                    # владелец: карточка + техпромпт в outbox/
 python -m arena_orchestrator prompt                     # тот же техпромпт в stdout (запасной путь)
-python -m arena_orchestrator validate --file answer.json  # проверить без применения: OK или первая ошибка
+python -m arena_orchestrator validate --file answer-<step_id>.json  # проверить без применения: OK или первая ошибка
 python -m arena_orchestrator watch                      # приёмка из inbox/; Ctrl+C — остановка, в паузе останавливается сам
-python -m arena_orchestrator apply --file answer.json   # ручная сдача, если watch не запущен
+python -m arena_orchestrator apply --file answer-<step_id>.json   # ручная сдача, если watch не запущен
 ```
 
 Все команды запускаются с той же базой (`--db` или `ORCHESTRATOR_DB`), что и `handoff`:

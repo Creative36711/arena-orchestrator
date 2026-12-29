@@ -55,6 +55,19 @@ def audit_checks(code_change: bool, concerns: str) -> bool:
     return code_change == (concerns != TEXT)
 
 
+def answer_file_name(step_id: str) -> str:
+    """Каноническое имя файла ответа шага (D-010): ``answer-<step_id>.json``.
+
+    Имя выводится только из ``step_id`` — без вариаций по ролям и миссиям, —
+    поэтому коллизии имён между шагами и миссиями невозможны. Точный ожидаемый
+    путь этого файла для bridge-проекта печатается в промпте шага и в карточке
+    ``handoff``; прямой ``validate``/``apply --file`` такого проекта принимает
+    ответ только под этим именем. Приёмка ``watch`` по папке ``inbox`` имя не
+    проверяет: файлы со старыми именами продолжают разбираться.
+    """
+    return f"answer-{step_id}.json"
+
+
 def fingerprint(payload: dict[str, Any]) -> str:
     """Отпечаток ответа: порядок полей и пробелы в JSON значения не имеют."""
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

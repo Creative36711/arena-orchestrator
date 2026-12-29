@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import process
-from .answers import BOTH, CODE, TEXT, UNCLEAR, audit_checks, fingerprint, read_envelope
+from .answers import (BOTH, CODE, TEXT, UNCLEAR, answer_file_name, audit_checks, fingerprint,
+                      read_envelope)
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
 from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
@@ -884,6 +885,17 @@ class Store:
 
     # --- промпт и ответ ---------------------------------------------------------------------
 
+    def _answer_file_path(self, project: dict[str, Any], step_id: str) -> str | None:
+        """Точный ожидаемый путь файла ответа шага (D-010) — только bridge-проекту.
+
+        Папка ``inbox`` лежит рядом с файлом базы, как ``outbox`` у ``handoff``;
+        имя каноническое и выводится из ``step_id``. Остальным проектам путь не
+        нужен: их промпты остаются байт-в-байт прежними.
+        """
+        if not _is_bridge_project(project):
+            return None
+        return str(self.path.absolute().parent / "inbox" / answer_file_name(step_id))
+
     def next_prompt(self, project_id: str, *, step_id: str | None = None,
                     card_id: str | None = None) -> str:
         """Промпт открытого шага: текущего (последовательно) или выбранного явно.
@@ -895,7 +907,9 @@ class Store:
         """
         with self._read() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
-            return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
+            view = _view(conn, mission, step, lang=PROMPT_LANG)
+            view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+            return build_prompt(view)
 
     def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
                        card_id: str | None = None) -> dict[str, Any]:
@@ -908,6 +922,7 @@ class Store:
         with self._read() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
             view = _view(conn, mission, step, lang=PROMPT_LANG)
+            view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
             label = view.get("session_label")
             return {
                 "prompt": build_prompt(view),
@@ -970,11 +985,15 @@ class Store:
             )
         return mission, open_steps[0]
 
-    def apply_result(self, payload: Any) -> dict[str, Any]:
+    def apply_result(self, payload: Any, *, answer_filename: str | None = None) -> dict[str, Any]:
         """Принять ответ агента на открытый шаг.
 
         Проверка шага и переход выполняются в одной транзакции, поэтому из двух
         одновременных ответов на один шаг принят будет ровно один.
+        ``answer_filename`` — имя файла прямого ``apply --file``: для
+        bridge-проекта новый ответ принимается только под каноническим именем
+        ``answer-<step_id>.json`` (D-010); без файла (stdin, ``--json``, UI)
+        проверки имени нет.
         """
         envelope = read_envelope(payload)
         with self._write() as conn:
@@ -988,6 +1007,7 @@ class Store:
                 if envelope[field] != step[field]:
                     raise ValidationError(f"{field}: не совпадает с шагом {step['id']}; ожидается {step[field]}")
             mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+            _check_answer_filename(conn, step, answer_filename)
             if step["status"] != "open":
                 return _repeat_of_closed_step(conn, step, payload)
             if mission["paused"]:
@@ -1004,7 +1024,7 @@ class Store:
             _check_feedback_transition(conn, view, transition, feedback)
             return _advance(conn, view, transition, payload, feedback)
 
-    def validate_result(self, payload: Any) -> dict[str, Any]:
+    def validate_result(self, payload: Any, *, answer_filename: str | None = None) -> dict[str, Any]:
         """Проверить ответ на открытый шаг, ничего не применяя и не записывая.
 
         Проверки те же, что в ``apply_result`` до перехода: конверт, шаг,
@@ -1026,6 +1046,7 @@ class Store:
                 if envelope[field] != step[field]:
                     raise ValidationError(f"{field}: не совпадает с шагом {step['id']}; ожидается {step[field]}")
             mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+            _check_answer_filename(conn, step, answer_filename)
             if step["status"] != "open":
                 _repeat_of_closed_step(conn, step, payload)
                 return {"valid": True, "duplicate": True, "type": envelope["type"], "step_id": step["id"]}
@@ -1781,6 +1802,34 @@ def _project(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     if row is None:
         raise ValidationError("Проект с таким id не найден. Список проектов: команда project-list.")
     return dict(row)
+
+
+def _is_bridge_project(project: dict[str, Any]) -> bool:
+    """Bridge-режим проекта (D-010): доступ к ПК владельца — только через мост."""
+    return str(project.get("access_mode") or "").strip().casefold() == "through the bridge"
+
+
+def _check_answer_filename(conn: sqlite3.Connection, step: sqlite3.Row, answer_filename: str | None) -> None:
+    """Каноническое имя файла ответа для bridge-проекта (D-010).
+
+    Проверяется только прямой путь ``validate``/``apply --file`` (имя передаёт
+    командная строка): новый ответ bridge-проекта принимается лишь под именем
+    ``answer-<step_id>.json``. Проекты без bridge-режима и ответы из stdin или
+    ``--json`` (имени файла нет) проверку не проходят — их промпты и прежний
+    приём ответов остаются прежними. Дежурная приёмка ``watch`` имя не проверяет
+    и продолжает разбирать файлы ``inbox`` со старыми именами.
+    """
+    if answer_filename is None:
+        return
+    project = _project(conn, step["project_id"])
+    if not _is_bridge_project(project):
+        return
+    expected = answer_file_name(step["id"])
+    if answer_filename != expected:
+        raise ValidationError(
+            f"Имя файла ответа: для этого проекта ожидается {expected} — каноническое имя шага "
+            f"{step['id']}, а получено {answer_filename}. Переименуйте файл в {expected} и повторите."
+        )
 
 
 def _step(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:

@@ -415,8 +415,9 @@ class TestMigrationFrom021(AnyMigration, TempDirTestCase):
         self.assertEqual(sorted(files_in(self.dir)), sorted([self.db.name, os.path.basename(self.report["backup"])]))
         old["security_issues"] = [{**row, "concerns": "unclear", "concerns_reason": None}
                                   for row in old["security_issues"]]
-        old["missions"] = [{**row, "execution_mode": "sequential"} for row in old["missions"]]
-        old["projects"] = [{**row, "repo_folder": None, "host_name": None, "access_mode": None}
+        old["missions"] = [{**row, "execution_mode": "sequential", "phase_id": None} for row in old["missions"]]
+        old["projects"] = [{**row, "repo_folder": None, "host_name": None, "access_mode": None,
+                            "operator_note": None}
                            for row in old["projects"]]  # контекст ПК (схема 5) пуст, пока не задан
         self.assertEqual({table: self.rows(self.db, table) for table in tables}, old)
         # Открыты и те, что 0.2.1 закрыла проверкой текста: кода она не видела. migrate называет ровно их.

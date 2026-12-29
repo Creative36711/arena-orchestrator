@@ -22,7 +22,7 @@ from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, Unco
 from .files import can_publish, publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 BUSY_TIMEOUT_MS = 5000
 
 MISSING = "missing"
@@ -31,9 +31,10 @@ LEGACY = "legacy"    # база версии 0.1.0: без метки, расп�
 PREVIOUS = "previous"  # база версий 0.2.0 и 0.2.1: схема 2
 PREVIOUS3 = "previous3"  # база версий 0.3.x: схема 3
 PREVIOUS4 = "previous4"  # база версии 0.4.x: схема 4
+PREVIOUS5 = "previous5"  # база схемы 5: контекст ПК проекта
 CURRENT = "current"
 
-_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3", PREVIOUS4: "0.4"}
+_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3", PREVIOUS4: "0.4", PREVIOUS5: "0.4"}
 
 _LEGACY_COLUMNS = {
     "projects": {"id", "name", "repo_url", "created_at"},
@@ -188,6 +189,23 @@ _PC_COLUMNS = (
     "ALTER TABLE projects ADD COLUMN access_mode TEXT",
 )
 
+# Всё, что добавила версия 6: фазы проекта и необязательные связи/заметки.
+# Новые колонки nullable, поэтому старые миссии и проекты остаются валидными.
+_PHASE_SCHEMA = (
+    """
+    CREATE TABLE phases (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        name TEXT NOT NULL,
+        gates TEXT NOT NULL,
+        gates_version INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed', 'blocked', 'superseded'))
+    )
+    """,
+    "ALTER TABLE missions ADD COLUMN phase_id TEXT REFERENCES phases(id)",
+    "ALTER TABLE projects ADD COLUMN operator_note TEXT",
+)
+
 
 def default_db_path() -> Path:
     """Путь по умолчанию — вне репозитория программы.
@@ -250,6 +268,8 @@ def _identify(conn: sqlite3.Connection, path: Path) -> str:
             return PREVIOUS3
         if version == 4:
             return PREVIOUS4
+        if version == 5:
+            return PREVIOUS5
         raise DatabaseFileError(
             f"{path}: база создана другой версией программы (схема {version}, поддерживается "
             f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
@@ -307,7 +327,8 @@ def initialize(path: Path) -> bool:
         # Пока ждали блокировку, базу по этому пути мог создать другой процесс.
         created = not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
         if created:
-            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS, *_PC_COLUMNS):
+            for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS, *_PC_COLUMNS,
+                              *_PHASE_SCHEMA):
                 conn.execute(statement)
             _mark(conn)
     if not created:
@@ -348,19 +369,23 @@ def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
             ready.append(_back_up(path, state))
             if state == LEGACY:
                 stopped = _upgrade_from_0_1_0(conn)
-                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS):
+                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS:
                 stopped = []
-                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS, *_PC_COLUMNS):
+                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS3:  # типы проблем уже записаны, неясных задним числом не появляется
                 stopped = []
-                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS):
+                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA):
                     conn.execute(statement)
-            else:  # PREVIOUS4: не хватает только контекста ПК проекта
+            elif state == PREVIOUS4:  # не хватает контекста ПК проекта и схемы фаз
                 stopped = []
-                for statement in _PC_COLUMNS:
+                for statement in (*_PC_COLUMNS, *_PHASE_SCHEMA):
+                    conn.execute(statement)
+            else:  # PREVIOUS5: не хватает только фаз и примечания оператора
+                stopped = []
+                for statement in _PHASE_SCHEMA:
                     conn.execute(statement)
             _mark(conn)
             unclear = _unclear_issues(conn) if state in (LEGACY, PREVIOUS) else {}

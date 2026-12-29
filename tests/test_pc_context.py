@@ -113,6 +113,10 @@ class TestPcContext(StoreTestCase):
         path = self.dir / "old.db"
         database.initialize(path)
         with closing(sqlite3.connect(path)) as conn:
+            # Сначала убрать объекты схемы 6, затем контекст ПК (схема 5).
+            conn.execute("ALTER TABLE missions DROP COLUMN phase_id")
+            conn.execute("DROP TABLE phases")
+            conn.execute("ALTER TABLE projects DROP COLUMN operator_note")
             for column in ("repo_folder", "host_name", "access_mode"):
                 conn.execute(f"ALTER TABLE projects DROP COLUMN {column}")
             conn.execute("PRAGMA user_version = 4")

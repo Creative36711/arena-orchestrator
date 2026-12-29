@@ -35,6 +35,16 @@ from .validation import (
 
 KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification_answer",
          "final_acceptance")
+# Feedback-канал (D-6, этап 2): executor_feedback принимается на шаге Executor
+# вместо executor_result, feedback_resolution — ответ Reviewer на блокирующий
+# feedback. KINDS выше остаётся набором исходных шаблонов промптов (его
+# использует тест обхода всех стадий); конверт принимает все семь типов.
+ANSWER_TYPES = KINDS + ("executor_feedback", "feedback_resolution")
+FEEDBACK_KINDS = ("question", "blocker", "scope_request", "spec_conflict", "proposal", "dispute")
+RESOLUTIONS = ("answer", "revise_card", "physical_blocker")
+# Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
+# попыток (revision считается по принятым ответам в replay, а не по попыткам).
+MAX_CARD_REVISIONS = 1
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
 _CARD_ENVELOPE = _ENVELOPE | {"card_id", "attempt"}
 _IF_NOT_PASS = "on pass — how it was confirmed; on rework and clarification replace the whole list with []"
@@ -204,10 +214,32 @@ def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
     }]
 
 
+def executor_feedback_template(envelope: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "executor_feedback",
+        **envelope,
+        "kind": placeholder("question | blocker | scope_request | spec_conflict | proposal | dispute"),
+        "message": placeholder("the question or problem for the Reviewer"),
+        "blocking": True,
+        "requested_paths": [placeholder("paths this card needs; required for scope_request")],
+        "finding_ids": [],
+    }
+
+
+def feedback_resolution_template(envelope: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "feedback_resolution",
+        **envelope,
+        "resolution": "answer",
+        "answer": placeholder("the answer, the revision explanation, or the physical blocker reason"),
+    }
+
+
 def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "clarification_answer",
         **envelope,
+        "resolution": "answer",
         "answer": placeholder("the answer to the auditor's question"),
         "tool_feedback": [],
     }
@@ -255,7 +287,7 @@ def read_envelope(payload: Any) -> dict[str, str]:
         )
     check_payload(payload)
     return {
-        "type": require_choice(payload.get("type"), "type", KINDS),
+        "type": require_choice(payload.get("type"), "type", ANSWER_TYPES),
         "project_id": require_text(payload.get("project_id"), "project_id"),
         "mission_id": require_text(payload.get("mission_id"), "mission_id"),
         "step_id": require_id(payload["step_id"], "step_id"),
@@ -657,10 +689,159 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             "unavailable_commits": unavailable}
 
 
-def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> None:
-    require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback"}, "clarification_answer")
+def read_executor_feedback(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
+    """Feedback исполнителя вместо результата (D-6).
+
+    Неблокирующий feedback не открывает шаг Reviewer и не сжигает попытку:
+    исполнитель продолжает работу с тем же номером попытки. Scope-запрос
+    обязан назвать пути и относится к карточкам v2 (allowed_paths есть только
+    у них); расширение оформит Reviewer новой версией карточки.
+    """
+    require_keys(payload, _CARD_ENVELOPE | {"kind", "message", "blocking"},
+                 {"tool_feedback", "requested_paths", "finding_ids"}, "executor_feedback")
     _check_card(payload, card, attempt)
-    require_text(payload["answer"], "answer")
+    kind = require_choice(payload["kind"], "kind", FEEDBACK_KINDS)
+    feedback: dict[str, Any] = {
+        "kind": kind,
+        "message": require_text(payload["message"], "message"),
+        "blocking": require_bool(payload["blocking"], "blocking"),
+    }
+    if "requested_paths" in payload:
+        feedback["requested_paths"] = _read_requested_paths(payload["requested_paths"])
+    if "finding_ids" in payload:
+        feedback["finding_ids"] = require_texts(payload["finding_ids"], "finding_ids", allow_empty=True)
+    if kind == "scope_request":
+        if not feedback.get("requested_paths"):
+            raise ValidationError(
+                "requested_paths: scope_request обязан назвать пути, которые нужны карточке: "
+                "укажите непустой список путей")
+        if "allowed_paths" not in card:
+            raise ValidationError(
+                "kind: scope_request расширяет allowed_paths, а он объявлен только у карточек "
+                "proposal v2; у этой карточки scope расширять нечего")
+    return feedback
+
+
+def _read_requested_paths(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ValidationError("requested_paths: ожидается список путей")
+    paths = []
+    for index, item in enumerate(value):
+        normalized = _normalize_repo_path(require_line(item, f"requested_paths[{index}]"))
+        if not normalized or normalized.startswith("../") or normalized == "..":
+            raise ValidationError(
+                f"requested_paths[{index}]: путь выходит за корень репозитория: {item!r}")
+        paths.append(normalized)
+    _require_unique(paths, "requested_paths")
+    return paths
+
+
+def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
+    """Новая версия карточки от Reviewer (resolution revise_card).
+
+    Проверяется как карточка proposal (v2 — если исходная карточка v2), но id
+    и code_change менять нельзя, а depends_on по умолчанию наследуется:
+    ревизия меняет спеку/скоуп, а не место карточки в DAG. Версию ставит
+    программа: старая версия + 1; поле version в ответе не допускается.
+    """
+    v2 = "covers" in old_card
+    required = _CARD_BASE_FIELDS | (_CARD_V2_REQUIRED if v2 else set())
+    optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
+    require_keys(value, required, optional, "card")
+    parsed = {
+        "id": require_id(value["id"], "card.id"),
+        "title": require_line(value["title"], "card.title"),
+        "description": require_text(value["description"], "card.description"),
+        "criteria": require_texts(value["criteria"], "card.criteria", allow_empty=False),
+        "code_change": require_bool(value["code_change"], "card.code_change"),
+    }
+    if parsed["id"] != old_card["id"]:
+        raise ValidationError(f"card.id: ревизия обязана сохранять id карточки {old_card['id']}")
+    if parsed["code_change"] != old_card["code_change"]:
+        raise ValidationError(
+            f"card.code_change: ревизия не меняет тип карточки {old_card['id']}: "
+            f"было {old_card['code_change']}, стало {parsed['code_change']}")
+    if "depends_on" in value:
+        parsed["depends_on"] = _read_depends_on(value["depends_on"], "card", parsed["id"])
+        if parsed["depends_on"] != list(old_card.get("depends_on") or []):
+            raise ValidationError(
+                "card.depends_on: ревизия не меняет зависимости карточки "
+                f"{old_card['id']}: было {list(old_card.get('depends_on') or [])}, "
+                f"стало {parsed['depends_on']}")
+    elif old_card.get("depends_on"):
+        parsed["depends_on"] = list(old_card["depends_on"])
+    if v2:
+        parsed["covers"] = _read_covers(value["covers"], "card.covers")
+        parsed["negative_case"] = require_text(value["negative_case"], "card.negative_case")
+        parsed["allowed_paths"] = _read_paths(value["allowed_paths"], "card.allowed_paths",
+                                              allow_empty=not parsed["code_change"])
+        parsed["context_files"] = _read_paths(value["context_files"], "card.context_files",
+                                              allow_empty=True)
+        if "commands" in value:
+            parsed["commands"] = require_texts(value["commands"], "card.commands", allow_empty=True)
+        if "cost" in value:
+            parsed["cost"] = require_text(value["cost"], "card.cost")
+        if "risk" in value:
+            parsed["risk"] = require_text(value["risk"], "card.risk")
+    parsed["version"] = int(old_card.get("version", 1)) + 1
+    return parsed
+
+
+def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
+                     pending_feedback: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Общий resolution Reviewer: feedback_resolution и clarification_answer.
+
+    Отсутствующий resolution — прежний ответ «answer» (старые clarification
+    без поля остаются валидны). Revise допускается один раз на карточку;
+    scope-запрос обязан получить запрошенные пути в новой версии.
+    """
+    resolution = require_choice(payload.get("resolution", "answer"), "resolution", RESOLUTIONS)
+    resolved: dict[str, Any] = {
+        "resolution": resolution,
+        "answer": require_text(payload["answer"], "answer"),
+    }
+    if resolution == "revise_card":
+        if revisions_used >= MAX_CARD_REVISIONS:
+            raise ValidationError(
+                f"resolution: карточка {card['id']} уже ревизилась "
+                f"({revisions_used} из {MAX_CARD_REVISIONS}); вторая ревизия спеки запрещена — "
+                "ответьте answer или остановите работу как physical_blocker")
+        if payload.get("card") is None:
+            raise ValidationError(
+                "card: resolution revise_card обязан вернуть полную новую версию карточки")
+        revised = _read_revised_card(payload["card"], card)
+        if pending_feedback and pending_feedback.get("kind") == "scope_request":
+            allowed = {_normalize_repo_path(path) for path in revised.get("allowed_paths") or []}
+            missing = [path for path in pending_feedback.get("requested_paths") or []
+                       if _normalize_repo_path(path) not in allowed]
+            if missing:
+                raise ValidationError(
+                    "card.allowed_paths: scope_request просил пути "
+                    f"{pending_feedback.get('requested_paths')}, но новая версия их не расширила "
+                    f"до требуемых: отсутствуют {missing}")
+        resolved["card"] = revised
+    elif payload.get("card") is not None:
+        raise ValidationError(
+            "card: полное тело карточки допустимо только при resolution revise_card")
+    return resolved
+
+
+def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
+                             revisions_used: int = 0,
+                             pending_feedback: dict[str, Any] | None = None) -> dict[str, Any]:
+    require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback", "resolution", "card"},
+                 "feedback_resolution")
+    _check_card(payload, card, attempt)
+    return _read_resolution(payload, card, revisions_used=revisions_used,
+                            pending_feedback=pending_feedback)
+
+
+def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
+                              revisions_used: int = 0) -> dict[str, Any]:
+    require_keys(payload, _CARD_ENVELOPE | {"answer"},
+                 {"tool_feedback", "resolution", "card"}, "clarification_answer")
+    _check_card(payload, card, attempt)
+    return _read_resolution(payload, card, revisions_used=revisions_used)
 
 
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],

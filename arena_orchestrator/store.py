@@ -31,7 +31,7 @@ from .validation import (canonical_json, phase_specification, require_choice, re
 PROMPT_LANG = "en"
 
 MAX_HISTORY_LIMIT = 100_000
-_CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION)
+_CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION, process.FEEDBACK)
 # Поля, в которых исполнитель объясняет свою работу. Аудитору их не показывает ни промпт, ни history.
 _EXPLANATIONS = ("summary", "files_changed")
 
@@ -1068,7 +1068,9 @@ class Store:
                     "шаг остаётся открытым."
                 )
             expected = process.EXPECTED_ANSWER[step["stage"]]
-            if envelope["type"] != expected:
+            # D-6: шаг Executor принимает feedback вместо результата.
+            if envelope["type"] != expected and not (
+                    step["stage"] == process.EXECUTOR and envelope["type"] == "executor_feedback"):
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
             feedback = read_tool_feedback(payload)
@@ -1108,7 +1110,9 @@ class Store:
                     "применить: шаг остаётся открытым."
                 )
             expected = process.EXPECTED_ANSWER[step["stage"]]
-            if envelope["type"] != expected:
+            # D-6: шаг Executor принимает feedback вместо результата.
+            if envelope["type"] != expected and not (
+                    step["stage"] == process.EXECUTOR and envelope["type"] == "executor_feedback"):
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
             feedback = read_tool_feedback(payload)
@@ -1146,6 +1150,12 @@ def _repeat_of_closed_step(conn: sqlite3.Connection, step: sqlite3.Row, payload:
     else:
         now_at = "Открытых шагов у миссии нет."
     raise StateError(f"Ответ устарел и не применён: шаг {step['id']} {how}. {now_at} {current['next_action']}")
+
+
+def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> list[dict[str, Any]]:
+    """cards_json с одной заменённой карточкой (resolution revise_card)."""
+    return [revised_card if record["card"]["id"] == revised_card["id"] else record["card"]
+            for record in view["cards"]]
 
 
 def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
@@ -1206,6 +1216,11 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         # колонки нет, и прежний ответ без фазы всё равно должен применяться.
         if phase is not None and "phase_id" in view["mission"].keys():
             changes["phase_id"] = phase["id"]
+    elif transition.revised_card:
+        # Resolution revise_card: заменяется только эта карточка (новая версия
+        # уже несёт version+1); остальные и цель миссии не трогаются.
+        changes["cards_json"] = json.dumps(
+            _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1270,6 +1285,9 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
         if phase is not None and "phase_id" in view["mission"].keys():
             changes["phase_id"] = phase["id"]
+    elif transition.revised_card:
+        changes["cards_json"] = json.dumps(
+            _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1298,7 +1316,7 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
             next_step_ids = [_open_step(conn, project_id, mission_id, transition.stage,
                                         card_index=subject, attempt=step["attempt"],
                                         audited_step_id=transition.audited_step_id)]
-        else:  # CLARIFICATION
+        else:  # CLARIFICATION и FEEDBACK: шаг Reviewer по карточке-субъекту
             next_step_ids = [_open_step(conn, project_id, mission_id, transition.stage,
                                         card_index=subject, attempt=step["attempt"],
                                         audited_step_id=transition.audited_step_id)]
@@ -2605,19 +2623,42 @@ def _replay(conn: sqlite3.Connection,
     """
     cards = json.loads(mission["cards_json"]) if mission["cards_json"] else []
     records = [{"card": card, "number": number, "total": len(cards), "remarks": [], "rejected": [],
-                "clarifications": [], "accepted": None,
+                "clarifications": [], "feedbacks": [], "revisions": 0, "accepted": None,
                 "depends_on": list(card.get("depends_on") or [])}
                for number, card in enumerate(cards, start=1)]
     results: dict[str, dict[str, Any]] = {}
     for step in _answered_card_steps(conn, mission["id"]):
         record, payload = records[step["card_index"]], json.loads(step["payload_json"])
-        if step["stage"] == process.EXECUTOR:
+        if step["stage"] == process.EXECUTOR and payload.get("type") == "executor_feedback":
+            # Feedback вместо результата: результата у шага нет, запись уходит в
+            # историю карточки; блокирующий ждёт resolution Reviewer.
+            record["feedbacks"].append({
+                "step_id": step["id"], "attempt": step["attempt"],
+                "kind": payload.get("kind"), "message": payload.get("message"),
+                "blocking": bool(payload.get("blocking")),
+                "requested_paths": payload.get("requested_paths") or [],
+                "finding_ids": payload.get("finding_ids") or [],
+                "status": "pending" if payload.get("blocking") else "noted",
+                "resolution": None, "answer": None,
+            })
+        elif step["stage"] == process.EXECUTOR:
             sha = payload.get("sha")
             results[step["id"]] = {"attempt": step["attempt"], "sha": sha.lower() if sha else None,
                                    "branch": payload.get("branch"), "pushed": payload.get("pushed"),
                                    "text": payload.get("result_text")}
         elif step["stage"] == process.CLARIFICATION:
             record["clarifications"][-1]["answer"] = payload["answer"]
+            record["clarifications"][-1]["resolution"] = payload.get("resolution", "answer")
+            if payload.get("resolution") == "revise_card":
+                record["revisions"] += 1
+        elif step["stage"] == process.FEEDBACK:
+            pending = next((item for item in reversed(record["feedbacks"])
+                            if item["status"] == "pending"), None)
+            if pending is not None:
+                pending.update(status="resolved", resolution=payload.get("resolution", "answer"),
+                               answer=payload.get("answer"))
+            if payload.get("resolution") == "revise_card":
+                record["revisions"] += 1
         else:
             _replay_audit(record, results[step["audited_step_id"]], step, payload)
 

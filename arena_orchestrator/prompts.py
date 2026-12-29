@@ -20,7 +20,7 @@ import json
 from typing import Any, Callable, Iterable
 
 from . import process
-from .answers import CODE, TEXT, UNCLEAR
+from .answers import CODE, TEXT, UNCLEAR, executor_feedback_template
 from .feedback import CRITICAL, FEEDBACK_DATA_WARNING_EN, feedback_owner_action
 from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
@@ -297,6 +297,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         _remarks("Auditor remarks to resolve:", record["remarks"]),
         _quoted_items("Criteria not confirmed by the last check:", failed),
         _clarifications(record),
+        _feedbacks(record),
         _issues("Open critical security issues:", here,
                 "Fix them in this same step even if the card description does not mention them: without\n"
                 "a confirmed closure the auditor cannot give pass.\n"
@@ -314,6 +315,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         _check_types(view["open_issues"]),
         delivery,
         _allowed_paths_note(record),
+        _executor_feedback_note(view),
         _parallel_executor_note(view),
         'The "summary" field is kept in history, but the auditor does not see it: it checks the\n'
         "result itself, not explanations.",
@@ -399,7 +401,53 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         "Answer the question substantively, relying on the goal and the criteria. You do not give\n"
         "the verdict: the auditor gets the question and your answer and continues checking the same\n"
         "result. If the answer implies that the result must be fixed, say so directly — the auditor\n"
-        "will issue rework. Only the auditor can close a critical issue.",
+        "will issue rework. Only the auditor can close a critical issue.\n"
+        "Set \"resolution\" to the outcome: \"answer\" (default) keeps checking the same result;\n"
+        "\"revise_card\" replaces the card with a new version — add the full card object to \"card\"\n"
+        "(same id and code_change, the same fields as in the proposal, no \"version\" field: the\n"
+        "program increments it) and the executor redoes the card as a new attempt; a card can be\n"
+        "revised once. \"physical_blocker\" stops the mission with your \"answer\" as the reason.",
+    ]
+
+
+def _feedback(view: dict[str, Any]) -> list[str]:
+    record = view["current"]
+    card = record["card"]
+    pending = next((item for item in reversed(record.get("feedbacks") or [])
+                    if item.get("status") == "pending"), None)
+    lines = [f"- Card {card['id']} (version {int(card.get('version', 1))}, "
+             f"revisions used: {record.get('revisions', 0)} of 1): {card['title']}"]
+    if card.get("allowed_paths") is not None:
+        lines.append(f"- Card allowed_paths: {', '.join(card['allowed_paths']) or '(none)'}")
+    feedback_lines: list[str] = []
+    if pending is not None:
+        feedback_lines.append(f"Kind: {pending['kind']}")
+        if pending.get("requested_paths"):
+            feedback_lines.append(f"Requested paths: {', '.join(pending['requested_paths'])}")
+        if pending.get("finding_ids"):
+            feedback_lines.append(f"Finding ids: {', '.join(pending['finding_ids'])}")
+    return [
+        _header(view, "Reviewer — executor feedback", _READ_ONLY),
+        _DATA_NOTE,
+        _quoted("Executor's feedback (blocking):",
+                ((pending["message"] if pending else "(no pending feedback)"))),
+        *([f"| {' | '.join(feedback_lines)}"] if feedback_lines else []),
+        *_task(view),
+        "\n".join(lines),
+        _quoted("Card description:", card["description"]),
+        _criteria("Card criteria:", card["criteria"]),
+        _remarks("Auditor remarks on this card:", record["remarks"]),
+        _clarifications(record, answered_only=True),
+        "Resolve the executor's feedback with \"resolution\":\n"
+        "- \"answer\" — respond in \"answer\"; the executor continues the same attempt with the\n"
+        "  card unchanged.\n"
+        "- \"revise_card\" — add the full revised card object to \"card\" (same id, code_change,\n"
+        "  title/description/criteria and, for a v2 card, covers/negative_case/allowed_paths/\n"
+        "  context_files; no \"version\" field — the program increments it). A scope_request is\n"
+        "  granted only if the new allowed_paths include every requested path. One revision per\n"
+        "  card; the executor continues the same attempt under the new version.\n"
+        "- \"physical_blocker\" — the work cannot proceed for a physical reason: put that reason\n"
+        "  in \"answer\" and the mission stops.",
     ]
 
 
@@ -453,6 +501,7 @@ _BUILDERS: dict[str, Callable[[dict[str, Any]], list[str | None]]] = {
     process.EXECUTOR: _executor,
     process.AUDITOR: _auditor,
     process.CLARIFICATION: _clarification,
+    process.FEEDBACK: _feedback,
     process.FINAL: _final,
 }
 
@@ -897,6 +946,41 @@ def _clarifications(record: dict[str, Any], *, answered_only: bool = False) -> s
         if item["answer"] is not None:
             items += [(f"Question {number}:", item["question"]), (f"Answer {number}:", item["answer"])]
     return _quoted_items(title, items)
+
+
+def _feedbacks(record: dict[str, Any]) -> str:
+    items = []
+    for number, item in enumerate(record.get("feedbacks") or [], start=1):
+        head = (f"Feedback {number} ({item['kind']}, attempt {item['attempt']}, "
+                f"{item['status']}):")
+        items.append((head, item["message"]))
+        if item.get("resolution") and item.get("answer"):
+            items.append((f"Resolution {number} ({item['resolution']}):", item["answer"]))
+    return _quoted_items("Executor feedback on the card:", items)
+
+
+def _executor_feedback_note(view: dict[str, Any]) -> str:
+    """Как задать вопрос Reviewer вместо результата (D-6).
+
+    Пример напечатан со сдвигом: единственный шаблон ответа в начале строки —
+    шаблон результата, его выделяют считыватели промпта.
+    """
+    step, record = view["step"], view["current"]
+    envelope = {"project_id": view["project"]["id"], "mission_id": view["mission"]["id"],
+                "step_id": step["id"], "card_id": record["card"]["id"], "attempt": step["attempt"]}
+    example = json.dumps(executor_feedback_template(envelope), ensure_ascii=False, indent=2)
+    indented = "\n".join(f"  {line}" for line in example.splitlines())
+    return (
+        "Feedback instead of a result:\n"
+        "If you cannot start or continue without the Reviewer — an unclear spec, a needed path\n"
+        "outside the card, a conflict with another instruction — return an executor_feedback\n"
+        "object instead of the result (same envelope fields): \"kind\" is one of question,\n"
+        "blocker, scope_request, spec_conflict, proposal, dispute; \"message\" states the problem;\n"
+        "\"blocking\": true opens a Reviewer step and does not consume the attempt; false only\n"
+        "records the note and you continue this attempt. scope_request must list\n"
+        "\"requested_paths\"; \"finding_ids\" may name remark ids it concerns. Example:\n"
+        f"{indented}"
+    )
 
 
 def _issues(title: str, issues: list[dict[str, Any]], note: str = "") -> str:

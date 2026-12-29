@@ -60,6 +60,7 @@ _STAGE_LABELS = {
     process.EXECUTOR: "Исполнение",
     process.AUDITOR: "Проверка аудитором",
     process.CLARIFICATION: "Разъяснение Reviewer",
+    process.FEEDBACK: "Feedback исполнителя Reviewer",
     process.FINAL: "Итоговая приёмка",
     process.PARALLEL: "Параллельное выполнение карточек",
     process.COMPLETED: "Завершена",

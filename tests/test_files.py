@@ -30,6 +30,8 @@ RULES = (
     "what matters is that it is documented, that access is restricted, and that its result is checked",
     "The program neither provides such a channel nor forbids it as a class",
     "no service is the expected one",
+    "Full test runs only in CI (GitHub Actions)",
+    "targeted checks on the PC are allowed only when the card explicitly permits them",
     "compare size and SHA-256 on the sending and the receiving side",
     "If they differ, stop and tell the owner",
     "first check the actual state: the job, the file, the log",

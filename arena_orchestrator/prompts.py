@@ -58,6 +58,8 @@ _FILES = (
     "  https://github.com/Creative36711/supabase-local-bridge — it is optional: an agent\n"
     "  local to the owner's PC (for example Claude or Antigravity running there directly)\n"
     "  does not need it.\n"
+    "- Full test runs only in CI (GitHub Actions); targeted checks on the PC are allowed only when\n"
+    "  the card explicitly permits them. Do not run full test suites on the owner's PC.\n"
     "- Do not carry file bytes through the model's chat text, answer fields, logs or\n"
     "  file names, and do not hand-build base64 for them. Move a file through a\n"
     "  documented channel, and take that channel's size limit and integrity checks from\n"

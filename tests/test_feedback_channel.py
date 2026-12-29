@@ -30,7 +30,7 @@ class FeedbackCase(StoreTestCase):
         super().setUp()
         self.store.create_project("Проект", REPO, "proj-a")
 
-    def start_v2(self, allowed_paths=("widget.py",)):
+    def start_v2(self, allowed_paths=("widget.py",), issue=True):
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
         self.store.apply_result(fill(
             self.store.next_prompt("proj-a"),
@@ -38,6 +38,10 @@ class FeedbackCase(StoreTestCase):
             criteria=[{"id": "c1", "text": "Scope расширен только ревизией"}],
         ))
         self.assertEqual(self.stage(), "awaiting_executor")
+        if issue:
+            # Выдача первого промпта Executor фиксируется в журнале
+            # (prompt_issued): граница переиздания плана проходит именно здесь.
+            self.store.next_prompt("proj-a")
 
     def feedback_payload(self, kind="question", message="Какой формат выхода нужен?", blocking=True,
                          **extra):

@@ -187,14 +187,20 @@ class TestSafetyAndReadOnly(UiTestCase):
         before = dump(self.db)
         self.get_ok("/?project=proj-a")
         self.get_ok("/history?project=proj-a")
-        self.get_ok("/prompt?project=proj-a")
-        self.get_ok("/answer?project=proj-a")
         for method in ("POST", "PUT", "DELETE"):
             status, body, headers = self.get("/?project=proj-a", method=method)
             self.assertEqual(status, 405, method)
             self.assertIn("Такой команды у интерфейса нет", body)
             self.assertIn("GET", headers.get("Allow", ""))
         self.assertEqual(dump(self.db), before)
+        # Показ страницы промпта — выдача того же next_prompt, поэтому именно
+        # она (и только она) пишет журнал prompt_issued; остальные страницы
+        # выше базу не меняли (проверено сравнением до POST-блока).
+        self.get_ok("/prompt?project=proj-a")
+        after_prompt = dump(self.db)
+        self.assertNotEqual(after_prompt, before)
+        self.get_ok("/answer?project=proj-a")
+        self.assertEqual(dump(self.db), after_prompt)  # повторная выдача запись не плодит
 
     def test_post_without_token_is_refused_and_changes_nothing(self):
         self.start()

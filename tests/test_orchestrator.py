@@ -551,13 +551,14 @@ class TestHistoryStopAndPause(StoreTestCase):
         events = self.store.history("proj-a")[::-1]
         self.assertEqual([event["answer"] for event in events if event["answer"]], sent)
         self.assertEqual([event["event_type"] for event in events], [
-            "project_created", "mission_started", "mission_proposal_applied", "executor_result_applied",
-            "auditor_rework", "executor_result_applied", "auditor_clarification", "clarification_answer_applied",
-            "auditor_pass", "final_acceptance_applied"])
+            "project_created", "mission_started", "mission_proposal_applied", "prompt_issued",
+            "executor_result_applied", "auditor_rework", "executor_result_applied", "auditor_clarification",
+            "clarification_answer_applied", "auditor_pass", "final_acceptance_applied"])
         self.assertEqual(events[1]["details"]["goal"], "Исходный запрос")
-        self.assertEqual(events[4]["details"]["opened_security_issues"], ["sec-1"])
-        self.assertEqual(events[8]["details"]["closed_security_issues"], ["sec-1"])
-        self.assertEqual(events[4]["stage_to"], "awaiting_executor")
+        by_type = {event["event_type"]: event for event in events}
+        self.assertEqual(by_type["auditor_rework"]["details"]["opened_security_issues"], ["sec-1"])
+        self.assertEqual(by_type["auditor_rework"]["stage_to"], "awaiting_executor")
+        self.assertEqual(by_type["auditor_pass"]["details"]["closed_security_issues"], ["sec-1"])
 
     def test_owner_stops_mission_and_starts_another(self):
         self.start()

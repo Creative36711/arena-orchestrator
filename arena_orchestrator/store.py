@@ -978,27 +978,31 @@ class Store:
         владелец называет шаг (``--step``) или карточку (``--card``), а отказ
         перечисляет готовые шаги, чтобы решение было из чего принять.
         """
-        with self._read() as conn:
+        with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
             view = _view(conn, mission, step, lang=PROMPT_LANG)
             view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
-            return build_prompt(view)
+            text = build_prompt(view)
+            _record_prompt_issued(conn, step)
+            return text
 
     def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
                        card_id: str | None = None) -> dict[str, Any]:
         """Промпт открытого шага и его приметы — для карточки владельца (``handoff``).
 
-        Только чтение: тот же отбор шага и тот же ``build_prompt``, что у
-        ``next_prompt``. Публикацию файла техпромпта и показ карточки делает
-        командная строка; база здесь не меняется.
+        Тот же отбор шага и ``build_prompt``, что у ``next_prompt``, и та же
+        запись о выдаче: карточка владельца тоже выдаёт промпт. Публикацию
+        файла техпромпта и показ карточки делает командная строка.
         """
-        with self._read() as conn:
+        with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
             view = _view(conn, mission, step, lang=PROMPT_LANG)
             view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+            text = build_prompt(view)
+            _record_prompt_issued(conn, step)
             label = view.get("session_label")
             return {
-                "prompt": build_prompt(view),
+                "prompt": text,
                 "project_id": project_id,
                 "project_name": view["project"]["name"],
                 "access_mode": view["project"].get("access_mode"),
@@ -1098,11 +1102,11 @@ class Store:
                 )
             expected = process.EXPECTED_ANSWER[step["stage"]]
             # D-6/D-7: шаг Executor принимает feedback вместо результата, а до
-            # первого ответа Executor — ещё и перевыдачу плана (mission_proposal).
+            # первого промпта Executor — ещё и перевыдачу плана (mission_proposal).
             if envelope["type"] != expected and not (
                     step["stage"] == process.EXECUTOR and envelope["type"] in ("executor_feedback", "mission_proposal")
                     and (envelope["type"] == "executor_feedback"
-                         or not _has_executor_answer(conn, mission["id"]))):
+                         or not _executor_prompt_issued(conn, mission["id"]))):
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
             feedback = read_tool_feedback(payload)
@@ -1147,11 +1151,11 @@ class Store:
                 )
             expected = process.EXPECTED_ANSWER[step["stage"]]
             # D-6/D-7: шаг Executor принимает feedback вместо результата, а до
-            # первого ответа Executor — ещё и перевыдачу плана (mission_proposal).
+            # первого промпта Executor — ещё и перевыдачу плана (mission_proposal).
             if envelope["type"] != expected and not (
                     step["stage"] == process.EXECUTOR and envelope["type"] in ("executor_feedback", "mission_proposal")
                     and (envelope["type"] == "executor_feedback"
-                         or not _has_executor_answer(conn, mission["id"]))):
+                         or not _executor_prompt_issued(conn, mission["id"]))):
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
             feedback = read_tool_feedback(payload)
@@ -1190,6 +1194,19 @@ def _repeat_of_closed_step(conn: sqlite3.Connection, step: sqlite3.Row, payload:
     else:
         now_at = "Открытых шагов у миссии нет."
     raise StateError(f"Ответ устарел и не применён: шаг {step['id']} {how}. {now_at} {current['next_action']}")
+
+
+def _executor_prompt_issued(conn: sqlite3.Connection, mission_id: str) -> bool:
+    """Выдан ли первый промпт Executor этой миссии (журнал ``prompt_issued``).
+
+    Граница переиздания плана по критерию 5: пока записи нет, план ещё не у
+    исполнителя и ``mission_proposal`` допустим; как только запись появилась,
+    перевыдача запрещена — в том числе в окне «промпт выдан, ответ ещё не принят».
+    """
+    return conn.execute(
+        "SELECT 1 FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+        (mission_id,),
+    ).fetchone() is not None
 
 
 def _has_executor_answer(conn: sqlite3.Connection, mission_id: str) -> bool:
@@ -1361,7 +1378,7 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         next_step_ids = [_open_step(conn, project_id, mission_id, process.FINAL)]
     elif transition.event in ("mission_proposal_applied", "auditor_pass"):
         if transition.event == "mission_proposal_applied":
-            # Перевыдача плана до первого ответа Executor: прежние открытые
+            # Перевыдача плана до первого промпта Executor: прежние открытые
             # executor-шаги закрываются отменой, карточки откроются заново.
             cancelled_ids = _cancel_open_steps(conn, mission_id)
         fresh = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
@@ -1985,6 +2002,34 @@ def _step(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
 
 
+
+def _record_prompt_issued(conn: sqlite3.Connection, step: sqlite3.Row) -> None:
+    """Журнал выдачи промпта шагу: одна запись при первой выдаче Executor-промпта.
+
+    Идёт внутри уже начатой транзакции вызывающего кода. Назначение — зафиксировать
+    границу переиздания плана по критерию 5 (первый выданный, а не первый принятый
+    ответ Executor): ``_require_reproposal_allowed`` проверяет именно этот журнал
+    (событие ``prompt_issued``). Повторная выдача того же шага запись не плодит:
+    проверка EXISTS под записью-блокировкой IMMEDIATE отсекает гонки.
+    """
+    if process.role_of(step["stage"]) != "executor":
+        return
+    already = conn.execute(
+        "SELECT 1 FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+        (step["mission_id"],),
+    ).fetchone()
+    if already is not None:
+        return
+    # answer_step_id здесь пуст намеренно: он ссылается на принятый ответ
+    # (FK на answers), а на выданном шаге ответа ещё нет. Шаг называет
+    # details_json — по нему запись читается в истории/аудите.
+    conn.execute(
+        "INSERT INTO events (project_id, mission_id, event_type, details_json, created_at)"
+        " VALUES (?, ?, 'prompt_issued', ?, ?)",
+        (step["project_id"], step["mission_id"],
+         json.dumps({"step_id": step["id"], "stage": step["stage"]}, ensure_ascii=False), now()),
+    )
+
 def _require_step(conn: sqlite3.Connection, project_id: str, step_id: str) -> sqlite3.Row:
     step = _step(conn, step_id)
     if step is None or step["project_id"] != project_id:
@@ -2393,6 +2438,11 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "executor_answers": conn.execute(
             "SELECT COUNT(*) FROM steps JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ?", (mission["id"], process.EXECUTOR)).fetchone()[0],
+        # Журнал выдачи: сколько промптов Executor уже выдано этой миссии (0 или 1 —
+        # пишется только первая выдача). Граница переиздания плана (критерий 5).
+        "executor_prompts": conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+            (mission["id"],)).fetchone()[0],
         "prompt_rejected_shas": _prompt_rejected_shas(conn, mission["id"], step),
         "session_label": label,
         "cards": records,

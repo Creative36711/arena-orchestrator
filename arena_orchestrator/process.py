@@ -267,15 +267,17 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
 
 
 def _require_reproposal_allowed(view: dict[str, Any]) -> None:
-    """Перевыдача плана допустима только до первого ответа Executor (D-7/item 7):
+    """Перевыдача плана допустима только до первого промпта Executor (D-D7/критерий 5):
 
-    журнал выдачи промптов программа не ведёт, поэтому границей служит первый
-    принятый executor-ответ (результат или feedback). Дальше план трогает
-    только revise_card по правилам feedback-канала.
+    границей служит выданный (а не принятый) промпт: выдача записывается в журнал
+    (событие ``prompt_issued`` в ``next_prompt``/``handoff_prompt``), и пока такой
+    записи нет, план ещё не у исполнителя — перевыдать можно. Как только промпт
+    выдан (хоть ответ ещё и не принят), работу уже начали: дальше изменения только
+    через revise_card (feedback-канал) или stop с новой миссией.
     """
-    if view.get("executor_answers", 0):
+    if view.get("executor_prompts", 0) or view.get("executor_answers", 0):
         raise ValidationError(
-            "mission_proposal: план можно перевыдать только до первого ответа Executor; "
+            "mission_proposal: план можно перевыдать только до первого промпта Executor; "
             "работа уже начата — дальше изменения только через revise_card (feedback-канал) "
             "или stop с новой миссией")
 

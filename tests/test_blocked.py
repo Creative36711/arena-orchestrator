@@ -3,7 +3,9 @@
 physical_blocker переводит миссию в blocked с причиной: ответы не принимаются,
 промпты не выдаются, открытый шаг и счётчики заморожены. Resume владельца
 продолжает тот же шаг. Исчерпание лимита разъяснений — тоже blocked, а не stop.
-Новый proposal допустим только до первого ответа Executor.
+Новый proposal допустим только до первого промпта Executor: выдача первого
+промпта записывается в журнал (``prompt_issued``), и с этого момента — даже
+если ответ Executor ещё не принят — план перевыдать уже нельзя.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import hashlib
 import unittest
 
 from arena_orchestrator.errors import StateError
-from support import BASE, REPO, StoreTestCase, card, fill, template_of
+from support import BASE, REPO, StoreTestCase, card, dump, fill, template_of
 from test_feedback_channel import FeedbackCase
 
 
@@ -108,8 +110,11 @@ class TestReproposal(FeedbackCase):
             "cards": [{**card(), "description": description}],
         }
 
-    def test_reproposal_before_first_executor_answer_replaces_plan(self):
-        self.start_v2()
+    def test_reproposal_before_first_executor_prompt_replaces_plan(self):
+        # Граница переиздания — выданный промпт, а не принятый ответ: пока
+        # start_v2() ещё не вызвал выдачу, план перевыдать можно (принятие
+        # proposal само выдаёт первый executor-промпт нового плана).
+        self.start_v2(issue=False)
         step_id = self.store.status("proj-a")["mission"]["step_id"]
         applied = self.store.apply_result(self.proposal_payload(step_id))
         self.assertTrue(applied["applied"])
@@ -118,6 +123,20 @@ class TestReproposal(FeedbackCase):
         self.assertIn("| Перевыданное описание", prompt)
         self.assertIn("| Новая цель", prompt)
         self.assertEqual(template_of(prompt)["attempt"], 1)
+
+    def test_reproposal_after_first_prompt_issued_is_refused_and_preserves_state(self):
+        # Регрессия по замечанию аудитора (критерий 5): окно «промпт выдан,
+        # ответ ещё не принят» — proposal отказывается в apply и validate,
+        # состояние базы без изменений. start_v2() уже выдала промпт всем
+        # карточкам плана; шаг всё ещё открыт с прежним планом.
+        self.start_v2()
+        step_id = self.store.status("proj-a")["mission"]["step_id"]
+        payload = self.proposal_payload(step_id)
+        before = dump(self.db)
+        self.assert_answer_refused(payload, "mission_proposal", StateError)
+        self.assert_refused(lambda: self.store.validate_result(payload), "mission_proposal", StateError)
+        self.assertEqual(dump(self.db), before)
+        self.assertEqual(self.stage(), "awaiting_executor")
 
     def test_reproposal_after_executor_result_is_refused(self):
         self.start_v2()

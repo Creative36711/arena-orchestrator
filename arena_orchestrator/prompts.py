@@ -316,10 +316,10 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         delivery,
         _allowed_paths_note(record),
         _executor_feedback_note(view),
-        "Plan revision before the first answer: until you return the first executor answer\n"
-        "(result or feedback), the Reviewer may still replace the whole plan by returning a\n"
-        "new mission_proposal against this step. After your first answer the plan changes only\n"
-        "through revise_card resolutions.",
+        "Plan revision: this prompt has been issued to you, so the whole-plan revision window\n"
+        "is already closed — the Reviewer can no longer replace the plan by returning a new\n"
+        "mission_proposal against this step (that was possible only before the first Executor\n"
+        "prompt was issued). From now on the plan changes only through revise_card resolutions.",
         _parallel_executor_note(view),
         'The "summary" field is kept in history, but the auditor does not see it: it checks the\n'
         "result itself, not explanations.",
@@ -373,8 +373,8 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         "  the executor and the next auditor get them verbatim.\n"
         '- "clarification" — the verdict cannot be given without a Reviewer answer. Ask the question\n'
         '  in "clarification_question"; this same result comes back for checking as a new step.\n'
-        f"  Clarifications used: {used} of {process.MAX_CLARIFICATIONS}; a request beyond the limit stops\n"
-        "  the mission.\n"
+        f"  Clarifications used: {used} of {process.MAX_CLARIFICATIONS}; a request beyond the limit blocks\n"
+        "  the mission instead of stopping it — the same step resumes after the owner unblocks it.\n"
         '- Record a new critical security issue in "critical_security_issues".\n'
         f"{_new_issue_rules(view)}\n"
         f'  Return a "{CODE if sha else TEXT}" or "{UNCLEAR}" problem together with rework or\n'

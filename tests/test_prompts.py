@@ -138,6 +138,25 @@ class TestTemplates(StoreTestCase):
                         continue
                     self.assertIsNone(re.search("[А-Яа-яЁё]", line), line)
 
+    def test_plan_revision_boundary_and_clarification_limit_match_blocked_rules(self):
+        # Граница переиздания — выданный промпт (D-7, критерий 5): Executor
+        # видит уже закрытое окно; исчерпание разъяснений блокирует миссию,
+        # а не останавливает её.
+        for kind, prompt in self.walk():
+            collapsed = " ".join(prompt.split())
+            with self.subTest(kind=kind):
+                if kind == "executor_result":
+                    self.assertIn("the whole-plan revision window is already closed", collapsed)
+                    self.assertIn("only before the first Executor prompt was issued", collapsed)
+                    self.assertIn("From now on the plan changes only through revise_card resolutions.",
+                                  collapsed)
+                    self.assertNotIn("until you return the first executor answer", collapsed)
+                    self.assertNotIn("Plan revision before the first answer", collapsed)
+                elif kind == "auditor_result":
+                    self.assertIn("a request beyond the limit blocks the mission instead of stopping it",
+                                  collapsed)
+                    self.assertNotIn("a request beyond the limit stops the mission", collapsed)
+
 
 class TestContent(StoreTestCase):
     def test_audit_is_bound_to_exact_commits(self):

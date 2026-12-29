@@ -138,6 +138,19 @@ class TestReproposal(FeedbackCase):
         self.assertEqual(dump(self.db), before)
         self.assertEqual(self.stage(), "awaiting_executor")
 
+    def test_reproposal_after_handoff_issuance_is_refused(self):
+        # Выдача через карточку владельца (handoff_prompt) — та же граница:
+        # первый выданный промпт фиксируется в журнале и без next_prompt.
+        self.start_v2(issue=False)
+        handoff = self.store.handoff_prompt("proj-a")
+        self.assertEqual(template_of(handoff["prompt"])["type"], "executor_result")
+        step_id = self.store.status("proj-a")["mission"]["step_id"]
+        payload = self.proposal_payload(step_id)
+        before = dump(self.db)
+        self.assert_answer_refused(payload, "mission_proposal", StateError)
+        self.assert_refused(lambda: self.store.validate_result(payload), "mission_proposal", StateError)
+        self.assertEqual(dump(self.db), before)
+
     def test_reproposal_after_executor_result_is_refused(self):
         self.start_v2()
         self.assertTrue(self.apply()["applied"])  # первый ответ Executor принят

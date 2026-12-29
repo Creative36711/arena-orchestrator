@@ -114,6 +114,17 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
                          help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
 
+    command = commands.add_parser(
+        "next-mission",
+        help="начать следующую миссию без цели владельца: база — принятый результат "
+             "последней completed-миссии, цель выбирает Reviewer в proposal")
+    _require_project(command)
+    command.add_argument("--parallel", action="store_true",
+                         help="явно включить параллельный режим, как у new-mission")
+    command.add_argument("--id", help="id миссии; без него создаётся случайный")
+    command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
+                         help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
+
     command = commands.add_parser("prompt", help="показать промпт текущего или выбранного шага")
     _allow_project(command)
     _add_step_selector(command)
@@ -350,6 +361,9 @@ def _run(args: argparse.Namespace) -> Any:
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
         return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel,
                                  phase_id=args.phase_id)
+    if args.command == "next-mission":
+        return store.next_mission(args.project, args.id, parallel=args.parallel,
+                                  phase_id=args.phase_id)
     if args.command == "apply":
         # Прямой --file bridge-проекта обязан называться канонически (D-010);
         # stdin и --json имени файла не имеют, watch по inbox имя не проверяет.

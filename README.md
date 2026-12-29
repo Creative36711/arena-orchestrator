@@ -261,7 +261,7 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 есть: ответ с незаполненной заглушкой `<<ЗАПОЛНИ…>>` отклоняется.
 
 Команды: `init`, `migrate`, `project-create`, `project-set`, `project-list`, `project-select`,
-`project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
+`project-show`, `new-mission`, `next-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `inventory`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`,
 `phase-gate-status`, `phase-close`.
@@ -283,6 +283,13 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 проекта. Неизвестная или чужая фаза отклоняется без создания миссии. Отсутствующий блок или `null` в
 `mission_proposal` не меняет уже заданную привязку; у legacy-миссии без фазы `missions.phase_id` остаётся
 `NULL`, и прежние правила завершения не меняются.
+
+`next-mission` начинает следующую миссию без цели владельца и без явного `--base-sha`: база берётся из
+принятого итогового SHA (`result_sha`) последней завершённой миссии проекта, а первый шаг такой миссии —
+`mission_proposal` Reviewer, который предлагает следующую миссию активной фазы либо регистрирует новую
+фазу. Если принятой миссии у проекта ещё нет, `next-mission` отказывает и ничего не создаёт: первую
+миссию по-прежнему начинает `new-mission` с целью владельца и явным `--base-sha`. Аргументы `--id`,
+`--parallel` и `--phase-id` у `next-mission` те же, что у `new-mission`.
 
 `phase-gate-status --project <id> --phase-id <id> --file <JSON>` записывает полный набор результатов
 для текущей `gates_version`: список объектов `{"id", "status", "basis"}`, где `status` — `green`,

@@ -151,7 +151,11 @@ def _proposal(view: dict[str, Any]) -> list[str]:
         _header(view, "Reviewer — mission planning", _READ_ONLY,
                 f"Mission base SHA: {view['mission']['base_sha']} — work starts from it"),
         _DATA_NOTE,
-        _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"]),
+        _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"] or ""),
+        ("" if view["mission"]["owner_goal"] and view["mission"]["owner_goal"].strip() else
+         "No owner goal: this mission was started with next-mission from the last accepted result. "
+         "Propose the next mission of the project's active phase; if none fits, register a new phase "
+         "with the optional phase block below and plan that phase's next mission."),
         _PHASE_PROPOSAL,
         _PROPOSAL_V2,
         ("Split this request into cards and state the dependencies between them. Independent cards run\n"

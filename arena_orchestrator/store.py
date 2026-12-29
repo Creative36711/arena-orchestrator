@@ -349,52 +349,95 @@ class Store:
         goal = require_text(goal, "goal")
         base_sha = require_sha(base_sha, "base-sha")
         mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
-        phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
-        mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
+        with self._write() as conn:
+            return self._start_mission(conn, project_id, goal, base_sha, mission_id,
+                                       parallel=parallel, phase_id=phase_id)
+
+    def next_mission(self, project_id: str, mission_id: str | None = None, *,
+                     parallel: bool = False, phase_id: str | None = None) -> dict[str, Any]:
+        """Начать миссию без цели владельца (команда ``next-mission``).
+
+        Цель и базовый SHA не задаются: базовый SHA — принятый итоговый
+        (integrated) SHA последней завершённой миссии проекта, а цель выбирает
+        Reviewer в своём proposal (следующая миссия активной фазы или новая
+        фаза). Если принятой миссии ещё нет, команда отказывает и ничего не
+        создаёт: первую миссию по-прежнему начинает ``new-mission``.
+        """
+        mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
         with self._write() as conn:
             _project(conn, project_id)
-            active = _active_mission(conn, project_id)
-            if active is not None:
+            previous = conn.execute(
+                "SELECT * FROM missions WHERE project_id = ? AND status = 'completed'"
+                " ORDER BY rowid DESC LIMIT 1", (project_id,)).fetchone()
+            if previous is None:
                 raise StateError(
-                    f"У проекта уже есть активная миссия {active['id']}. Завершите её или остановите "
-                    "командой stop с причиной: история сохранится."
+                    "next-mission: у проекта нет принятой (completed) миссии, поэтому базовый SHA "
+                    "брать неоткуда. Первую миссию начните командой new-mission с целью владельца "
+                    "и явным --base-sha."
                 )
-            if conn.execute("SELECT 1 FROM missions WHERE id = ?", (mission_id,)).fetchone():
-                raise ValidationError(f"Миссия с id {mission_id} уже существует.")
-            if phase_id is not None:
-                mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
-                phase_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
-                if "phase_id" not in mission_columns or phase_table is None:
-                    raise StateError("phase_id: для привязки фазы нужна схема БД 6; выполните migrate.")
-                phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
-                if phase is None:
-                    raise ValidationError(f"phase_id: фаза {phase_id} не найдена. Создайте её командой phase-create.")
-                if phase["project_id"] != project_id:
-                    raise ValidationError(
-                        f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
-                if phase["status"] != "open":
-                    raise StateError(
-                        f"phase_id: фаза {phase_id} имеет статус {phase['status']}; "
-                        "миссию можно начать только в открытой фазе.")
-            phase_column = ", phase_id" if phase_id is not None else ""
-            phase_value = ", ?" if phase_id is not None else ""
-            params = (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now())
-            if phase_id is not None:
-                params += (phase_id,)
-            conn.execute(
-                "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
-                f" created_at, updated_at{phase_column}) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?{phase_value})",
-                params)
-            step_id = _open_step(conn, project_id, mission_id, process.PROPOSAL)
-            details = {"goal": goal, "base_sha": base_sha, "next_step_id": step_id}
-            if phase_id is not None:
-                details["phase_id"] = phase_id
-            if parallel:
-                details["execution_mode"] = mode
-            _add_event(conn, project_id, mission_id, "mission_started", stage_to=process.PROPOSAL,
-                       details=details)
-            return _position(conn, mission_id)
+            _, _, result_sha = _replay(conn, previous)
+            base_sha = result_sha or previous["base_sha"]
+            if base_sha is None:
+                raise StateError(
+                    f"next-mission: у последней принятой миссии {previous['id']} нет итогового SHA. "
+                    "Начните следующую миссию командой new-mission с явным --base-sha."
+                )
+            return self._start_mission(
+                conn, project_id, "", base_sha, mission_id, parallel=parallel, phase_id=phase_id,
+                details_extra={"next_mission": True, "from_mission_id": previous["id"],
+                               "from_result_sha": base_sha})
+
+    def _start_mission(self, conn: sqlite3.Connection, project_id: str, goal: str, base_sha: str,
+                       mission_id: str, *, parallel: bool = False, phase_id: str | None = None,
+                       details_extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Вставить миссию и её первый шаг proposal в открытой транзакции вызывающего."""
+        phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
+        mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
+        _project(conn, project_id)
+        active = _active_mission(conn, project_id)
+        if active is not None:
+            raise StateError(
+                f"У проекта уже есть активная миссия {active['id']}. Завершите её или остановите "
+                "командой stop с причиной: история сохранится."
+            )
+        if conn.execute("SELECT 1 FROM missions WHERE id = ?", (mission_id,)).fetchone():
+            raise ValidationError(f"Миссия с id {mission_id} уже существует.")
+        if phase_id is not None:
+            mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
+            phase_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+            if "phase_id" not in mission_columns or phase_table is None:
+                raise StateError("phase_id: для привязки фазы нужна схема БД 6; выполните migrate.")
+            phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            if phase is None:
+                raise ValidationError(f"phase_id: фаза {phase_id} не найдена. Создайте её командой phase-create.")
+            if phase["project_id"] != project_id:
+                raise ValidationError(
+                    f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+            if phase["status"] != "open":
+                raise StateError(
+                    f"phase_id: фаза {phase_id} имеет статус {phase['status']}; "
+                    "миссию можно начать только в открытой фазе.")
+        phase_column = ", phase_id" if phase_id is not None else ""
+        phase_value = ", ?" if phase_id is not None else ""
+        params = (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now())
+        if phase_id is not None:
+            params += (phase_id,)
+        conn.execute(
+            "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
+            f" created_at, updated_at{phase_column}) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?{phase_value})",
+            params)
+        step_id = _open_step(conn, project_id, mission_id, process.PROPOSAL)
+        details = {"goal": goal, "base_sha": base_sha, "next_step_id": step_id}
+        if phase_id is not None:
+            details["phase_id"] = phase_id
+        if parallel:
+            details["execution_mode"] = mode
+        if details_extra:
+            details.update(details_extra)
+        _add_event(conn, project_id, mission_id, "mission_started", stage_to=process.PROPOSAL,
+                   details=details)
+        return _position(conn, mission_id)
 
     def stop_mission(self, project_id: str, reason: str) -> dict[str, Any]:
         """Остановить активную миссию по решению владельца. История сохраняется."""

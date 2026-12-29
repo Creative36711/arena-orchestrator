@@ -451,7 +451,7 @@ def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     """Необязательный контекст ПК владельца (UI-PILOT-04): ни одного заданного
     поля — ни одной лишней строки, промпт байт-в-байт как раньше."""
     labels = (("host_name", "PC host"), ("repo_folder", "Repository folder on the PC"),
-              ("access_mode", "Access mode"))
+              ("access_mode", "Access mode"), ("operator_note", "Operator note"))
     shown = [(label, project.get(field)) for field, label in labels if project.get(field)]
     if not shown:
         return []

@@ -473,6 +473,11 @@ def require_session_label(value: Any, field: str) -> str:
     return value
 
 
+def _looks_like_secret_context(text: str) -> bool:
+    lowered = text.casefold()
+    return bool(_URL_CREDENTIAL_RE.search(text)) or any(word in lowered for word in _SECRET_WORDS)
+
+
 def require_optional_line(value: Any, field: str) -> str | None:
     """Необязательный однострочный текст контекста ПК проекта; пустое значит «не задано».
 
@@ -488,14 +493,36 @@ def require_optional_line(value: Any, field: str) -> str | None:
     if not text:
         return None
     require_line(text, field)
-    lowered = text.casefold()
-    if _URL_CREDENTIAL_RE.search(text) or any(word in lowered for word in _SECRET_WORDS):
+    if _looks_like_secret_context(text):
         raise ValidationError(
             f"{field}: похоже на секрет (пароль, токен или ключ). Значения контекста ПК "
             "попадают в промпт агента открытым текстом: не записывайте туда пароли, "
             "токены, ключи и другие секреты — только имя ПК, папку и способ доступа."
         )
     return text
+
+
+def require_optional_text(value: Any, field: str) -> str | None:
+    """Необязательный текст, в том числе длинный и многострочный; пустое снимает значение.
+
+    Как и контекст ПК, примечание оператора попадает в промпт агента, поэтому
+    проверяются управляющие символы и признаки секретов, но переносы строк
+    разрешены и исходный текст сохраняется без перекодировки.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{field}: ожидается строка")
+    if not value.strip():
+        return None
+    require_text(value, field)
+    if _looks_like_secret_context(value):
+        raise ValidationError(
+            f"{field}: похоже на секрет (пароль, токен или ключ). Значение попадёт "
+            "в промпт агента открытым текстом: не записывайте туда пароли, токены, "
+            "ключи и другие секреты."
+        )
+    return value
 
 
 def require_sha(value: Any, field: str) -> str:

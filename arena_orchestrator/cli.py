@@ -247,6 +247,8 @@ def _add_pc_context_arguments(command: argparse.ArgumentParser, *, clearing: boo
                          help=f"имя ПК владельца, например DESKTOP-XXXX{suffix}.{warning}")
     command.add_argument("--access-mode", metavar="СПОСОБ",
                          help=f"способ доступа к ПК: direct или through the bridge{suffix}.{warning}")
+    command.add_argument("--operator-note", metavar="ТЕКСТ",
+                         help=f"необязательное примечание оператора, в том числе многострочное{suffix}.{warning}")
 
 
 def _require_issue(command: argparse.ArgumentParser) -> None:
@@ -317,13 +319,14 @@ def _run(args: argparse.Namespace) -> Any:
     store = Store(path)
     if args.command == "project-create":
         return store.create_project(args.name, args.repo, args.id, repo_folder=args.repo_folder,
-                                    host_name=args.host_name, access_mode=args.access_mode)
+                                    host_name=args.host_name, access_mode=args.access_mode,
+                                    operator_note=args.operator_note)
     if args.command == "project-set":
-        updates = {field: value for field in ("repo_folder", "host_name", "access_mode")
+        updates = {field: value for field in ("repo_folder", "host_name", "access_mode", "operator_note")
                    if (value := getattr(args, field)) is not None}
         if not updates:
             raise ValidationError(
-                "Укажите хотя бы одно поле контекста ПК: --repo-folder, --host-name или --access-mode.")
+                "Укажите хотя бы одно поле контекста ПК: --repo-folder, --host-name, --access-mode или --operator-note.")
         return store.set_project_pc_context(args.project, updates)
     if args.command == "project-list":
         return store.list_projects()
@@ -474,6 +477,10 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         chat,
         "Стартовая фраза для чата:",
         starter,
+    ]
+    if data.get("operator_note"):
+        lines.append(f"Примечание оператора: {data['operator_note']}")
+    lines += [
         "Выполни его точно и верни один JSON-объект ответа.",
         f"Полный технический промпт: {target}",
     ]

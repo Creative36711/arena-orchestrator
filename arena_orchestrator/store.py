@@ -23,7 +23,7 @@ from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAG
 from .process import Transition
 from .prompts import build_prompt
 from .validation import (canonical_json, phase_specification, require_choice, require_id, require_line,
-                       require_optional_line, require_session_label, require_sha, require_text)
+                       require_optional_line, require_optional_text, require_session_label, require_sha, require_text)
 
 # Язык сгенерированных инструкций в промптах. Тексты владельцу (status, ошибки, справка)
 # остаются русскими: язык промпта — не язык программы. Данные процесса не переводятся.
@@ -119,7 +119,7 @@ class Store:
 
     def create_project(self, name: str, repo_url: str, project_id: str | None = None, *,
                        repo_folder: str | None = None, host_name: str | None = None,
-                       access_mode: str | None = None) -> dict[str, Any]:
+                       access_mode: str | None = None, operator_note: str | None = None) -> dict[str, Any]:
         # Контекст ПК владельца (UI-PILOT-04) необязателен: пустое значение —
         # поле не задано, и промпты проекта остаются байт-в-байт прежними.
         project = {
@@ -129,14 +129,15 @@ class Store:
             "repo_folder": require_optional_line(repo_folder, "repo_folder"),
             "host_name": require_optional_line(host_name, "host_name"),
             "access_mode": require_optional_line(access_mode, "access_mode"),
+            "operator_note": require_optional_text(operator_note, "operator_note"),
         }
         with self._write() as conn:
             others = conn.execute("SELECT id, repo_url FROM projects ORDER BY created_at, id").fetchall()
             if any(other["id"] == project["id"] for other in others):
                 raise ValidationError(f"Проект с id {project['id']} уже существует.")
             conn.execute(
-                "INSERT INTO projects (id, name, repo_url, repo_folder, host_name, access_mode, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO projects (id, name, repo_url, repo_folder, host_name, access_mode, operator_note, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (*project.values(), now()))
             _add_event(conn, project["id"], None, "project_created",
                        details={"name": project["name"], "repo_url": project["repo_url"]})
@@ -155,13 +156,18 @@ class Store:
         задаёт значение, ``None`` или пустая строка снимает его. Поля, которых
         в updates нет, не трогаются; ничего не происходит молча.
         """
-        allowed = ("repo_folder", "host_name", "access_mode")
+        allowed = ("repo_folder", "host_name", "access_mode", "operator_note")
         unknown = sorted(set(updates) - set(allowed))
         if unknown:
             raise ValidationError(f"Неизвестные поля контекста ПК: {', '.join(unknown)}")
         if not updates:
-            raise ValidationError("Укажите хотя бы одно поле контекста ПК: repo_folder, host_name или access_mode.")
-        normalized = {field: require_optional_line(updates[field], field) for field in allowed if field in updates}
+            raise ValidationError(
+                "Укажите хотя бы одно поле контекста ПК: repo_folder, host_name, access_mode или operator_note.")
+        normalized = {
+            field: (require_optional_text(updates[field], field) if field == "operator_note"
+                    else require_optional_line(updates[field], field))
+            for field in allowed if field in updates
+        }
         with self._write() as conn:
             _project(conn, project_id)
             assignments = ", ".join(f"{field} = ?" for field in normalized)  # имена полей — только из allowlist
@@ -909,6 +915,7 @@ class Store:
                 "project_name": view["project"]["name"],
                 "access_mode": view["project"].get("access_mode"),
                 "host_name": view["project"].get("host_name"),
+                "operator_note": view["project"].get("operator_note"),
                 "mission_id": mission["id"],
                 "step_id": step["id"],
                 "step_number": step["number"],

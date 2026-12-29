@@ -52,6 +52,19 @@ class TestTemplates(StoreTestCase):
                     with self.subTest(kind=kind, field=field):
                         self.assert_answer_refused({**answer, field: value}, field, ValidationError)
 
+    def test_proposal_prompt_has_one_template_opening_line(self):
+        """Шаблон ответа — единственный JSON, начинающийся с начала строки с «{».
+
+        Контракт держат template_of здесь и regex в PowerShell-сценарии владельца:
+        строка примера вида {"id": ...} в начале строки ломала выделение шаблона.
+        """
+        self.store.create_project("Проект", "https://example.invalid/r", "proj-a")
+        self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a")
+        prompt = self.store.next_prompt("proj-a")
+        openings = [line for line in prompt.splitlines() if line.startswith("{")]
+        self.assertEqual(openings, ["{"])
+        self.assertEqual(template_of(prompt)["type"], "mission_proposal")
+
     def test_choice_and_boolean_fields_hold_real_values(self):
         """T1.3: поля выбора и булевы поля шаблона — настоящие значения, а не
         строки-подсказки внутри значения; подсказка остаётся текстом рядом."""

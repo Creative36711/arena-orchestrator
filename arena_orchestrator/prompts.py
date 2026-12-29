@@ -94,12 +94,13 @@ _PHASE_PROPOSAL = (
 
 _PROPOSAL_V2 = (
     "Optional mission criteria (proposal v2): leave \"criteria\": null (or omit it) for a legacy v1\n"
-    "plan. To use v2, replace null with a non-empty list of mission criteria c1, c2, … as objects\n"
-    "{\"id\": \"c1\", \"text\": \"...\"}. Then every card must also declare \"covers\" (a non-empty list\n"
-    "of those ids), \"negative_case\" (text), \"allowed_paths\" (a list of path strings; non-empty for\n"
-    "a code card) and \"context_files\" (a list, possibly empty); \"commands\" (a list of strings),\n"
-    "\"cost\" and \"risk\" (declared strings) are optional when present. Validation layer 1 refuses a\n"
-    "plan with an uncovered mission criterion by naming it, and leaves the database unchanged.\n"
+    "plan. To use v2, replace null with a non-empty list of mission criteria c1, c2, … — objects\n"
+    "with fields \"id\" and \"text\", for example {\"id\": \"c1\", \"text\": \"...\"}. Then every card must also\n"
+    "declare \"covers\" (a non-empty list of those ids), \"negative_case\" (text), \"allowed_paths\" (a\n"
+    "list of path strings; non-empty for a code card) and \"context_files\" (a list, possibly empty);\n"
+    "\"commands\" (a list of strings), \"cost\" and \"risk\" (declared strings) are optional when present.\n"
+    "Validation layer 1 refuses a plan with an uncovered mission criterion by naming it, and leaves\n"
+    "the database unchanged.\n"
 )
 
 _ASK_FOR_DETAILS = (

@@ -29,6 +29,7 @@ from .validation import (
     require_sha,
     require_text,
     require_texts,
+    phase_specification,
 )
 
 KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification_answer",
@@ -87,6 +88,8 @@ def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> di
         "type": "mission_proposal",
         **envelope,
         "goal": placeholder("mission goal from the owner's request, without widening it"),
+        # null — явный отказ от новой фазы; объект phase создаёт её при применении proposal.
+        "phase": None,
         "cards": [card],
         "tool_feedback": [],
     }
@@ -218,8 +221,13 @@ def read_envelope(payload: Any) -> dict[str, str]:
 
 
 def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
-    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback"}, "mission_proposal")
+    # phase необязателен для старых ответов: отсутствующий блок и null означают,
+    # что миссия остаётся без фазы. Объект проходит те же проверки, что phase-create.
+    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase"}, "mission_proposal")
     goal = require_text(payload["goal"], "goal")
+    phase = None
+    if payload.get("phase") is not None:
+        phase = phase_specification(payload["phase"], source="phase", field_prefix="phase.")
     if not isinstance(payload["cards"], list):
         raise ValidationError("cards: ожидается список объектов")
     raw_cards = payload["cards"]
@@ -244,7 +252,7 @@ def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
         cards.append(parsed)
     _require_unique([card["id"] for card in cards], "cards: id карточек")
     _require_valid_dependencies(cards)
-    return {"goal": goal, "cards": cards}
+    return {"goal": goal, "cards": cards, "phase": phase}
 
 
 def _read_depends_on(value: Any, where: str, own_id: str) -> list[str]:

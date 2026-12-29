@@ -81,6 +81,14 @@ _FILES = (
     "  text or move the data through a channel."
 )
 
+_PHASE_PROPOSAL = (
+    "Optional phase block: leave \"phase\": null (or omit it) when this mission has no phase.\n"
+    "To register a phase, replace null with an object containing \"gates\" (a list or an object),\n"
+    "and optionally \"id\", \"name\" and \"gates_version\" (an integer of at least 1; default 1).\n"
+    "The phase and the mission's cards are registered in one transaction. A new phase supersedes\n"
+    "the project's open phase; gates for an existing phase and version cannot be changed silently.\n"
+)
+
 _ASK_FOR_DETAILS = (
     "If the description of the problem is too thin to check it, do not guess and do not\n"
     "return JSON: ask the owner for the output of `history --issue <id> --for-auditor`. It\n"
@@ -130,6 +138,7 @@ def _proposal(view: dict[str, Any]) -> list[str]:
                 f"Mission base SHA: {view['mission']['base_sha']} — work starts from it"),
         _DATA_NOTE,
         _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"]),
+        _PHASE_PROPOSAL,
         ("Split this request into cards and state the dependencies between them. Independent cards run\n"
          "at the same time by different agents. Do not invent another task and do not widen the request.\n"
          "If it is unclear or impossible, do not return JSON: ask the owner a question in plain text."

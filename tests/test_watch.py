@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import signal
 import time
 import unittest
+from unittest import mock
 
+from arena_orchestrator import cli
 from arena_orchestrator.cli import process_inbox_once, watch_loop
 from support import StoreTestCase, finish, run_cli, start_cli
 
@@ -41,6 +44,99 @@ class TestWatch(StoreTestCase):
         self.assertTrue((applied / "executor.json").is_file())
         result = json.loads((applied / "executor.result.json").read_text(encoding="utf-8-sig"))
         self.assertTrue(result["applied"])
+
+    def test_rename_publication_moves_applied_and_rejected_without_removing_source_again(self):
+        self.start()
+        inbox, applied, rejected = self._dirs()
+        valid = self._drop("executor.json", self.answer()).read_bytes()
+        invalid = self._drop("broken.json", "not JSON").read_bytes()
+
+        # Смоделировать Windows и на Linux: publish уже перенёс исходник через rename.
+        windows_os = mock.Mock(wraps=os)
+        windows_os.name, windows_os.path, windows_os.linesep = "nt", os.path, os.linesep
+
+        def rename_publish(source, destination):
+            os.rename(source, destination)
+            return True
+
+        with mock.patch.object(cli, "os", windows_os), mock.patch.object(cli, "publish", side_effect=rename_publish):
+            messages = process_inbox_once(self.store, inbox)
+
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(any("применён" in message for message in messages), messages)
+        self.assertTrue(any("отклонён" in message for message in messages), messages)
+        self.assertNotIn("ошибка обработки", " ".join(messages))
+        self.assertEqual((applied / "executor.json").read_bytes(), valid)
+        self.assertEqual((rejected / "broken.json").read_bytes(), invalid)
+        self.assertFalse((inbox / "executor.json").exists())
+        self.assertFalse((inbox / "broken.json").exists())
+        self.assertTrue(json.loads((applied / "executor.result.json").read_text(encoding="utf-8-sig"))["applied"])
+        self.assertTrue((rejected / "broken.error.txt").is_file())
+        windows_os.remove.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "на Windows publish использует rename, а не hard link")
+    def test_posix_move_publishes_hard_link_then_removes_source(self):
+        source, destination = self.dir / "source.json", self.dir / "destination.json"
+        source.write_bytes(b"answer")
+        with mock.patch("os.link", wraps=os.link) as link, mock.patch("os.remove", wraps=os.remove) as remove:
+            cli._move_without_overwrite(source, destination)
+        link.assert_called_once_with(source, destination)
+        remove.assert_called_once_with(source)
+        self.assertFalse(source.exists())
+        self.assertEqual(destination.read_bytes(), b"answer")
+
+    def test_existing_applied_and_rejected_files_are_not_overwritten(self):
+        self.start()
+        inbox, applied, rejected = self._dirs()
+        for directory in (applied, rejected):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "answer.json").write_bytes(b"existing answer")
+
+        valid = self._drop("answer.json", self.answer()).read_bytes()
+        messages = process_inbox_once(self.store, inbox)
+        self.assertIn("применён", messages[0])
+        self.assertEqual((applied / "answer.json").read_bytes(), b"existing answer")
+        self.assertEqual((applied / "answer-2.json").read_bytes(), valid)
+        self.assertFalse((inbox / "answer.json").exists())
+
+        invalid = self._drop("answer.json", "not JSON").read_bytes()
+        messages = process_inbox_once(self.store, inbox)
+        self.assertIn("отклонён", messages[0])
+        self.assertEqual((rejected / "answer.json").read_bytes(), b"existing answer")
+        self.assertEqual((rejected / "answer-2.json").read_bytes(), invalid)
+        self.assertFalse((inbox / "answer.json").exists())
+
+    def test_destination_appearing_during_publication_is_not_overwritten(self):
+        source, destination = self.dir / "source.json", self.dir / "destination.json"
+        source.write_bytes(b"our answer")
+        original_publish = cli.publish
+
+        def foreign_first(source, destination):
+            destination.write_bytes(b"foreign answer")
+            return original_publish(source, destination)
+
+        with mock.patch.object(cli, "publish", side_effect=foreign_first):
+            with self.assertRaises(FileExistsError):
+                cli._move_without_overwrite(source, destination)
+        self.assertEqual(source.read_bytes(), b"our answer")
+        self.assertEqual(destination.read_bytes(), b"foreign answer")
+
+    def test_no_hard_links_never_falls_back_to_overwriting_replace(self):
+        for occupied in (False, True):
+            with self.subTest(occupied=occupied):
+                source = self.dir / f"source-{occupied}.json"
+                destination = self.dir / f"destination-{occupied}.json"
+                source.write_bytes(b"our answer")
+                if occupied:
+                    destination.write_bytes(b"foreign answer")
+                with mock.patch.object(cli, "publish", return_value=False):
+                    with self.assertRaisesRegex(OSError, "жёстких ссылок"):
+                        cli._move_without_overwrite(source, destination)
+                self.assertEqual(source.read_bytes(), b"our answer")
+                if occupied:
+                    self.assertEqual(destination.read_bytes(), b"foreign answer")
+                else:
+                    self.assertFalse(destination.exists())
 
     def test_answer_for_foreign_step_is_rejected_with_reason(self):
         self.start()

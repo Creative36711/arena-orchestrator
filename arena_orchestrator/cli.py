@@ -539,10 +539,11 @@ def _unique_path(directory: Path, name: str) -> Path:
 def _move_without_overwrite(source: Path, destination: Path) -> None:
     """Перенести файл, не затирая чужой: publish отказывает занятому имени сам."""
     if publish(source, destination):
-        os.remove(source)
+        if os.name != "nt":  # На Windows rename уже убрал исходное имя; на POSIX осталась ссылка.
+            os.remove(source)
         return
-    # Жёстких ссылок на этом диске нет: destination только что проверен свободным.
-    os.replace(source, destination)
+    # Проверка свободного имени не защищает от гонки: replace мог бы затереть чужой файл.
+    raise OSError("Перенос без перезаписи невозможен: на этом диске нет жёстких ссылок.")
 
 
 def _inventory(data: dict[str, Any]) -> str:

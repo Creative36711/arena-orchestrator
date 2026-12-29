@@ -476,8 +476,12 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         starter,
         "Выполни его точно и верни один JSON-объект ответа.",
         f"Полный технический промпт: {target}",
-        "Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.",
     ]
+    # Direct сохраняет прежнюю карточку дословно; остальным режимам нужен путь
+    # для ответа, вычисленный от уже созданного файла промпта.
+    if str(data.get("access_mode") or "").strip().casefold() != "direct":
+        lines.append(f"Inbox для JSON-ответов: {target.parent.with_name('inbox')}")
+    lines.append("Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.")
     if reused:
         lines.append("Файл техпромпта уже создан раньше с этим же содержимым и не перезаписывался.")
     if warning:

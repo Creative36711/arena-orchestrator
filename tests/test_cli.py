@@ -716,6 +716,7 @@ class TestHandoff(CliTestCase):
         self.assertRegex(card, r"AO-EXECUTOR-\d+")
         self.assertIn("Стартовая фраза", card)
         self.assertIn("Больше ничего делать не нужно", card)
+        self.assertNotIn("supabase-local-bridge", card)  # режим доступа не задан
         # Полный техпромпт лежит файлом в outbox рядом с базой, путь — в карточке.
         file = self._prompt_file(step_id)
         self.assertTrue(file.is_file())
@@ -723,6 +724,79 @@ class TestHandoff(CliTestCase):
         self.assertEqual(" ".join(file.read_text(encoding="utf-8-sig").split()), " ".join(tech.split()))
         # База не изменилась.
         self.assertEqual(Path(self.db).read_bytes(), before)
+
+    def test_direct_handoff_card_is_unchanged(self):
+        self.prepare()
+        self.ok("project-set", "--project", "proj-a", "--access-mode", "direct", "--host-name", "DESKTOP-DIRECT1")
+        step_id = self._step_id()
+        file = self._prompt_file(step_id)
+        card = self.ok("handoff", "--project", "proj-a")
+        # Для direct сохраняется весь прежний текст карточки, а не только путь.
+        self.assertEqual(card, (
+            "Агент: Reviewer (этап mission_proposal)\n"
+            "Проект: Проект (proj-a); миссия: mission-a\n"
+            f"Шаг: {step_id}\n"
+            "Чат: назовите новый чат «AO-REVIEWER-01» "
+            "(или переиспользуйте чат с таким названием, если он уже есть).\n"
+            "Стартовая фраза для чата:\n"
+            f"Ты — Reviewer у оркестратора, шаг {step_id}. Открой файл «{file}» — там полный технический промпт для тебя.\n"
+            "Выполни его точно и верни один JSON-объект ответа.\n"
+            f"Полный технический промпт: {file}\n"
+            "Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.\n"
+        ))
+        self.assertNotIn("supabase-local-bridge", card)
+        self.assertNotIn("через мост", card)
+        self.assertNotIn("DESKTOP-DIRECT1", card)
+        self.assertTrue(file.is_file())
+
+    def test_bridge_handoff_starter_has_link_instructions_and_pc_path(self):
+        self.prepare()
+        # Регистр и внешние пробелы обрабатываются так же, как в техпромпте.
+        self.ok("project-set", "--project", "proj-a", "--host-name", "DESKTOP-TEST1",
+                "--access-mode", "  ThRoUgH ThE BrIdGe  ")
+        self.ok("apply", "--file", self.answer_file("предложение"))  # открытый шаг — Executor
+        tech = self.ok("prompt", "--project", "proj-a")
+        step_id = re.search(r"Step \(step_id\): (\S+)", tech).group(1)
+        file = self._prompt_file(step_id)
+        before = Path(self.db).read_bytes()
+        card = self.ok("handoff", "--project", "proj-a")
+        starter = card.split("Стартовая фраза для чата:\n", 1)[1].split("\nПолный технический промпт:", 1)[0]
+        self.assertEqual(starter.count("\n"), 1)  # стартовая фраза по-прежнему из двух строк
+        self.assertIn("https://github.com/Creative36711/supabase-local-bridge", starter)
+        self.assertIn("DESKTOP-TEST1", starter)
+        self.assertIn("README.md и AGENTS.md", starter)
+        self.assertIn("через мост открой указанный файл промпта из outbox на ПК", starter)
+        self.assertIn("Если мост недоступен, скажи об этом прямо", starter)
+        self.assertIn(str(file), starter)
+        self.assertIn(f"Полный технический промпт: {file}", card)
+        self.assertEqual(" ".join(file.read_text(encoding="utf-8-sig").split()), " ".join(tech.split()))
+        self.assertEqual(Path(self.db).read_bytes(), before)
+        # Повтор использует тот же файл и снова выдаёт полную стартовую фразу.
+        original = file.read_bytes()
+        again = self.ok("handoff", "--project", "proj-a")
+        self.assertIn("не перезаписывался", again)
+        self.assertIn("https://github.com/Creative36711/supabase-local-bridge", again)
+        self.assertIn(str(file), again)
+        self.assertEqual(file.read_bytes(), original)
+        self.assertEqual(Path(self.db).read_bytes(), before)
+
+    def test_bridge_handoff_without_host_still_explains_access(self):
+        self.prepare()
+        self.ok("project-set", "--project", "proj-a", "--access-mode", "through the bridge")
+        step_id = self._step_id()
+        card = self.ok("handoff", "--project", "proj-a")
+        starter = card.split("Стартовая фраза для чата:\n", 1)[1].split("\nПолный технический промпт:", 1)[0]
+        self.assertIn("ПК владельца", starter)
+        self.assertIn("https://github.com/Creative36711/supabase-local-bridge", starter)
+        self.assertIn("outbox", starter)
+        self.assertIn(str(self._prompt_file(step_id)), starter)
+
+    def test_unrecognized_access_mode_does_not_add_bridge(self):
+        self.prepare()
+        self.ok("project-set", "--project", "proj-a", "--access-mode", "not through the bridge")
+        card = self.ok("handoff", "--project", "proj-a")
+        self.assertNotIn("supabase-local-bridge", card)
+        self.assertNotIn("через мост", card)
 
     def test_step_label_is_substituted_instead_of_suggested_name(self):
         self.prepare()  # открыт шаг Reviewer

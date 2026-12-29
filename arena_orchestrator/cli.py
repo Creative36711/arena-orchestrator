@@ -420,10 +420,19 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         if data["attempt"] is not None:
             work += f"; попытка {data['attempt']}"
         lines.append(work)
+    starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. "
+               f"Открой файл «{target}» — там полный технический промпт для тебя.")
+    if str(data.get("access_mode") or "").strip().casefold() == "through the bridge":
+        pc = f"ПК «{data['host_name']}»" if data.get("host_name") else "ПК владельца"
+        starter += (
+            f" Доступ к {pc} — через мост https://github.com/Creative36711/supabase-local-bridge. "
+            "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
+            "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
+        )
     lines += [
         chat,
         "Стартовая фраза для чата:",
-        f"Ты — {role} у оркестратора, шаг {data['step_id']}. Открой файл «{target}» — там полный технический промпт для тебя.",
+        starter,
         "Выполни его точно и верни один JSON-объект ответа.",
         f"Полный технический промпт: {target}",
         "Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.",

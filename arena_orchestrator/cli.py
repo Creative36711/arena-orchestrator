@@ -79,6 +79,14 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("phase-status", help="показать фазу проекта и число её миссий")
     _allow_project(command)
 
+    command = commands.add_parser("phase-close", help="закрыть фазу после подтверждения владельца")
+    _require_project(command)
+    command.add_argument("--phase-id", "--phase", dest="phase_id", required=True, metavar="ID",
+                         help="id открытой фазы; все её миссии должны быть completed")
+    command.add_argument("--confirm", action="store_true",
+                         help="явно подтвердить закрытие фазы владельцем")
+    command.add_argument("--reason", help="необязательное основание закрытия для history")
+
     command = commands.add_parser("project-select", help="выбрать проект по умолчанию для команд чтения")
     command.add_argument("project_id")
 
@@ -95,6 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="явно включить параллельный режим: независимые карточки выполняются "
                               "одновременно, зависимые открываются после pass своих зависимостей")
     command.add_argument("--id", help="id миссии; без него создаётся случайный")
+    command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
+                         help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
 
     command = commands.add_parser("prompt", help="показать промпт текущего или выбранного шага")
     _allow_project(command)
@@ -316,11 +326,14 @@ def _run(args: argparse.Namespace) -> Any:
         if project_id is None:
             raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
         return store.phase_status(project_id)
+    if args.command == "phase-close":
+        return store.close_phase(args.project, args.phase_id, confirm=args.confirm, reason=args.reason)
     if args.command == "project-select":
         return store.select_project(args.project_id)
     if args.command == "new-mission":
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
-        return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel)
+        return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel,
+                                 phase_id=args.phase_id)
     if args.command == "apply":
         return store.apply_result(parse_agent_answer(_read_answer(args)))
     if args.command == "validate":

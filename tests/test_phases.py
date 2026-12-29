@@ -8,6 +8,7 @@ import unittest
 from contextlib import closing
 
 from arena_orchestrator.database import initialize
+from arena_orchestrator.errors import ValidationError
 from arena_orchestrator.store import Store
 from support import BASE, REPO, TempDirTestCase, dump, run_cli
 
@@ -163,6 +164,60 @@ class TestPhaseCommands(TempDirTestCase):
         created = self.ok_json("phase-create", "--project", "proj-a", "--file", path)
         self.assertEqual(created["gates_version"], 1)
         self.assertEqual(created["gates"], [{"id": "G1"}])
+
+    def test_new_mission_binds_phase_and_rejects_unknown_or_foreign_phase(self):
+        self.store.create_phase("proj-a", {
+            "id": "phase-a", "name": "Phase A", "gates_version": 1, "gates": [{"id": "G1"}],
+        })
+        self.store.create_project("Другой проект", REPO, "proj-b")
+        self.store.create_phase("proj-b", {
+            "id": "phase-b", "name": "Phase B", "gates_version": 1, "gates": [{"id": "G2"}],
+        })
+        for phase_id, message in (("missing", "не найдена"), ("phase-b", "принадлежит")):
+            before = dump(self.db)
+            with self.subTest(phase_id=phase_id):
+                with self.assertRaises(ValidationError) as caught:
+                    self.store.new_mission("proj-a", "Цель", BASE, "mission-a", phase_id=phase_id)
+                self.assertIn(message, str(caught.exception))
+                self.assertEqual(dump(self.db), before)
+
+        started = self.ok_json(
+            "new-mission", "--project", "proj-a", "--goal", "Цель", "--base-sha", BASE,
+            "--id", "mission-a", "--phase-id", "phase-a")
+        self.assertEqual(started["phase_id"], "phase-a")
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(
+                conn.execute("SELECT phase_id FROM missions WHERE id = 'mission-a'").fetchone()[0], "phase-a")
+
+    def test_phase_close_refuses_active_mission_and_closes_after_completion(self):
+        self.store.create_phase("proj-a", {
+            "id": "phase-a", "name": "Phase A", "gates_version": 1, "gates": [{"id": "G1"}],
+        })
+        self.ok_json(
+            "new-mission", "--project", "proj-a", "--goal", "Цель", "--base-sha", BASE,
+            "--id", "mission-a", "--phase", "phase-a")
+
+        before = dump(self.db)
+        self.refused(
+            "phase-close", "--project", "proj-a", "--phase-id", "phase-a", "--confirm",
+            text="активна миссия mission-a")
+        self.assertEqual(dump(self.db), before)
+        self.refused(
+            "phase-close", "--project", "proj-a", "--phase-id", "phase-a", text="--confirm")
+        self.assertEqual(dump(self.db), before)
+
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE missions SET status = 'completed' WHERE id = 'mission-a'")
+        closed = self.ok_json(
+            "phase-close", "--project", "proj-a", "--phase-id", "phase-a", "--confirm",
+            "--reason", "Гейты проверены")
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(closed["mission_count"], 1)
+        with closing(sqlite3.connect(self.db)) as conn:
+            event = conn.execute(
+                "SELECT details_json FROM events WHERE event_type = 'phase_closed'").fetchone()
+        self.assertEqual(json.loads(event[0])["phase_id"], "phase-a")
+        self.assertEqual(json.loads(event[0])["reason"], "Гейты проверены")
 
 
 if __name__ == "__main__":

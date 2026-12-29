@@ -82,7 +82,8 @@ _FILES = (
 )
 
 _PHASE_PROPOSAL = (
-    "Optional phase block: leave \"phase\": null (or omit it) when this mission has no phase.\n"
+    "Optional phase block: leave \"phase\": null (or omit it) when you do not want to register a new phase;\n"
+    "this keeps an existing phase_id and leaves a legacy mission without one unchanged.\n"
     "To register a phase, replace null with an object containing \"gates\" (a list or an object),\n"
     "and optionally \"id\", \"name\" and \"gates_version\" (an integer of at least 1; default 1).\n"
     "The phase and the mission's cards are registered in one transaction. A new phase supersedes\n"

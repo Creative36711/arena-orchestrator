@@ -263,7 +263,7 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 Команды: `init`, `migrate`, `project-create`, `project-set`, `project-list`, `project-select`,
 `project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `inventory`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
-`feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`.
+`feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`, `phase-close`.
 Подробности — `--help`, в том числе после имени команды.
 
 `phase-create --project <id> --file <JSON>` создаёт открытую фазу. Файл может быть списком гейтов
@@ -274,10 +274,19 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 её `gates_version` и `mission_count`. Создание фазы записывает событие `phase_created`.
 
 В `mission_proposal` есть необязательный блок `phase` с теми же полями, что у файла `phase-create`:
-`gates`, `gates_version` и необязательные `id` и `name`. Отсутствующий блок или `null` оставляет
-`missions.phase_id` равным `NULL`; объект регистрирует фазу вместе с миссией и карточками в одной
-транзакции и связывает миссию с её `phase_id`. Вторая открытая фаза проекта переводит прежнюю
-в `superseded`, а конфликт гейтов той же версии отменяет весь ответ без частичного изменения базы.
+`gates`, `gates_version` и необязательные `id` и `name`. Объект регистрирует фазу вместе с миссией и
+карточками в одной транзакции и связывает миссию с её `phase_id`. Вторая открытая фаза проекта переводит
+прежнюю в `superseded`, а конфликт гейтов той же версии отменяет весь ответ без частичного изменения базы.
+
+`new-mission --phase-id <id>` (алиас `--phase`) сразу привязывает новую миссию к открытой фазе того же
+проекта. Неизвестная или чужая фаза отклоняется без создания миссии. Отсутствующий блок или `null` в
+`mission_proposal` не меняет уже заданную привязку; у legacy-миссии без фазы `missions.phase_id` остаётся
+`NULL`, и прежние правила завершения не меняются.
+
+`phase-close --project <id> --phase-id <id> --confirm` закрывает открытую фазу только после явного
+подтверждения владельца и когда все миссии этой фазы имеют статус `completed`. Активная или иная
+незавершённая миссия фазы даёт понятный отказ и не меняет базу; миссии без фазы в эту проверку не входят.
+Необязательный `--reason` сохраняется в событии `phase_closed`.
 
 `inventory` — только чтение: одной компактной сводкой показывает открытые критичные
 проблемы и критичные наблюдения проекта (тот же состав, что в `status`), откуда

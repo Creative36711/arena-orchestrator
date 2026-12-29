@@ -206,6 +206,55 @@ class Store:
                 return {"project_id": project_id, "phase": None}
             return _phase_record(conn, row)
 
+    def close_phase(self, project_id: str, phase_id: str, *, confirm: bool = False,
+                    reason: str | None = None) -> dict[str, Any]:
+        """Закрыть открытую фазу после явного подтверждения владельца.
+
+        Закрытие возможно только когда все миссии этой фазы уже completed. Миссии
+        без фазы и миссии других фаз на это решение не влияют. Проверка и событие
+        выполняются в одной транзакции, поэтому отказ не оставляет частичного
+        изменения статуса фазы.
+        """
+        phase_id = require_id(phase_id, "phase_id")
+        if reason is not None:
+            reason = require_text(reason, "reason")
+        with self._write() as conn:
+            _project(conn, project_id)
+            mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
+            phase_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+            if "phase_id" not in mission_columns or phase_table is None:
+                raise StateError("phase-close: для проверки миссий фазы нужна схема БД 6; выполните migrate.")
+            if not confirm:
+                raise StateError("phase-close требует явного --confirm владельца: закрытие фазы фиксирует её гейты.")
+            phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            if phase is None:
+                raise ValidationError(f"phase_id: фаза {phase_id} не найдена.")
+            if phase["project_id"] != project_id:
+                raise ValidationError(
+                    f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+            if phase["status"] != "open":
+                raise StateError(f"Фазу {phase_id} нельзя закрыть: её статус {phase['status']}, а не open.")
+            blocking = conn.execute(
+                "SELECT id, status FROM missions WHERE project_id = ? AND phase_id = ? "
+                "AND status != 'completed' ORDER BY created_at, id LIMIT 1",
+                (project_id, phase_id)).fetchone()
+            if blocking is not None:
+                if blocking["status"] == "active":
+                    detail = f"у неё активна миссия {blocking['id']}"
+                else:
+                    detail = f"миссия {blocking['id']} имеет статус {blocking['status']}, а не completed"
+                raise StateError(
+                    f"Нельзя закрыть фазу {phase_id}: {detail}. "
+                    "Сначала завершите все миссии этой фазы со статусом completed.")
+            conn.execute("UPDATE phases SET status = 'closed' WHERE id = ? AND project_id = ?",
+                         (phase_id, project_id))
+            _add_event(conn, project_id, None, "phase_closed",
+                       details={"phase_id": phase_id, "reason": reason})
+            row = conn.execute("SELECT * FROM phases WHERE id = ? AND project_id = ?",
+                               (phase_id, project_id)).fetchone()
+            return _phase_record(conn, row)
+
     def select_project(self, project_id: str) -> dict[str, Any]:
         """Выбрать проект по умолчанию — только для команд чтения."""
         with self._write() as conn:
@@ -222,12 +271,15 @@ class Store:
     # --- миссии ---------------------------------------------------------------------------
 
     def new_mission(self, project_id: str, goal: str, base_sha: str,
-                    mission_id: str | None = None, *, parallel: bool = False) -> dict[str, Any]:
+                    mission_id: str | None = None, *, parallel: bool = False,
+                    phase_id: str | None = None) -> dict[str, Any]:
         """Начать миссию. ``parallel`` включает параллельный режим явно; по умолчанию его нет,
-        и прежние вызовы ведут себя ровно как раньше."""
+        и прежние вызовы ведут себя ровно как раньше. ``phase_id`` необязательно:
+        он привязывает новую миссию к существующей открытой фазе того же проекта."""
         goal = require_text(goal, "goal")
         base_sha = require_sha(base_sha, "base-sha")
         mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
+        phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
         mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
         with self._write() as conn:
             _project(conn, project_id)
@@ -239,12 +291,35 @@ class Store:
                 )
             if conn.execute("SELECT 1 FROM missions WHERE id = ?", (mission_id,)).fetchone():
                 raise ValidationError(f"Миссия с id {mission_id} уже существует.")
+            if phase_id is not None:
+                mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
+                phase_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+                if "phase_id" not in mission_columns or phase_table is None:
+                    raise StateError("phase_id: для привязки фазы нужна схема БД 6; выполните migrate.")
+                phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+                if phase is None:
+                    raise ValidationError(f"phase_id: фаза {phase_id} не найдена. Создайте её командой phase-create.")
+                if phase["project_id"] != project_id:
+                    raise ValidationError(
+                        f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+                if phase["status"] != "open":
+                    raise StateError(
+                        f"phase_id: фаза {phase_id} имеет статус {phase['status']}; "
+                        "миссию можно начать только в открытой фазе.")
+            phase_column = ", phase_id" if phase_id is not None else ""
+            phase_value = ", ?" if phase_id is not None else ""
+            params = (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now())
+            if phase_id is not None:
+                params += (phase_id,)
             conn.execute(
                 "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
-                (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now()))
+                f" created_at, updated_at{phase_column}) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?{phase_value})",
+                params)
             step_id = _open_step(conn, project_id, mission_id, process.PROPOSAL)
             details = {"goal": goal, "base_sha": base_sha, "next_step_id": step_id}
+            if phase_id is not None:
+                details["phase_id"] = phase_id
             if parallel:
                 details["execution_mode"] = mode
             _add_event(conn, project_id, mission_id, "mission_started", stage_to=process.PROPOSAL,
@@ -982,11 +1057,12 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     if transition.proposal:
         changes["goal"] = transition.proposal["goal"]
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
-        # Отсутствующий/null блок явно оставляет миссию без фазы; это также
-        # сохраняет прежнее поведение старых proposal-ответов. У несхемы 6
+        # Объект phase связывает миссию с новой/существующей фазой. Отсутствующий
+        # или null блок не меняет привязку: у legacy-миссии она остаётся NULL,
+        # а у миссии, созданной с phase_id, привязка не теряется. У несхемы 6
         # колонки нет, и прежний ответ без фазы всё равно должен применяться.
-        if "phase_id" in view["mission"].keys():
-            changes["phase_id"] = phase["id"] if phase is not None else None
+        if phase is not None and "phase_id" in view["mission"].keys():
+            changes["phase_id"] = phase["id"]
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1049,8 +1125,8 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
     if transition.proposal:
         changes["goal"] = transition.proposal["goal"]
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
-        if "phase_id" in view["mission"].keys():
-            changes["phase_id"] = phase["id"] if phase is not None else None
+        if phase is not None and "phase_id" in view["mission"].keys():
+            changes["phase_id"] = phase["id"]
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })

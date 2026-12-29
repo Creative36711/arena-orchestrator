@@ -221,8 +221,9 @@ def read_envelope(payload: Any) -> dict[str, str]:
 
 
 def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
-    # phase необязателен для старых ответов: отсутствующий блок и null означают,
-    # что миссия остаётся без фазы. Объект проходит те же проверки, что phase-create.
+    # phase необязателен для старых ответов: отсутствующий блок и null не создают
+    # новую фазу и не сбрасывают уже заданную привязку; у legacy-миссии она остаётся NULL.
+    # Объект проходит те же проверки, что phase-create.
     require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase"}, "mission_proposal")
     goal = require_text(payload["goal"], "goal")
     phase = None

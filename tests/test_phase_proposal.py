@@ -122,6 +122,15 @@ class TestPhaseProposal(StoreTestCase):
         self.assertEqual(applied["open_steps"][0]["card_id"], "card-1")
         self.assertEqual(self.rows("SELECT phase_id FROM missions"), [("phase-a",)])
 
+    def test_prebound_mission_keeps_phase_when_proposal_has_no_phase(self):
+        self.store.create_phase("proj-a", phase())
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a", phase_id="phase-a")
+        applied = self.store.apply_result(self.answer())
+
+        self.assertTrue(applied["applied"])
+        self.assertEqual(self.rows("SELECT phase_id FROM missions WHERE id = 'mission-a'"), [("phase-a",)])
+        self.assertEqual(applied["phase_id"], "phase-a")
+
 
 if __name__ == "__main__":
     unittest.main()

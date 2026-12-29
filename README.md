@@ -263,7 +263,15 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 Команды: `init`, `migrate`, `project-create`, `project-set`, `project-list`, `project-select`,
 `project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `inventory`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
-`feedback-triage`, `feedback-export`, `label-set`, `label-show`. Подробности — `--help`, в том числе после имени команды.
+`feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`.
+Подробности — `--help`, в том числе после имени команды.
+
+`phase-create --project <id> --file <JSON>` создаёт открытую фазу. Файл может быть списком гейтов
+(первая версия) или объектом с полями `gates`, `gates_version` и необязательными `id` и `name`.
+Гейты одной фазы и версии неизменяемы: повтор с теми же данными ничего не меняет, а другие гейты
+отклоняются. Новая версия создаёт новую запись и заменяет открытую фазу статусом `superseded`;
+существующие гейты не перезаписываются. `phase-status --project <id>` показывает текущую фазу,
+её `gates_version` и `mission_count`. Создание фазы записывает событие `phase_created`.
 
 `inventory` — только чтение: одной компактной сводкой показывает открытые критичные
 проблемы и критичные наблюдения проекта (тот же состав, что в `status`), откуда

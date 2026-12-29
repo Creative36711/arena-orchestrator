@@ -25,7 +25,7 @@ from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, 
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
 from .files import publish
 from .store import Store
-from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer
+from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer, parse_json
 
 EXIT_REFUSED = 2      # отказ: состояние не изменено
 EXIT_BUSY = 3         # база занята: состояние не изменено, можно повторить
@@ -68,6 +68,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_pc_context_arguments(command, clearing=True)
 
     commands.add_parser("project-list", help="список проектов")
+
+    command = commands.add_parser(
+        "phase-create", help="создать фазу проекта из JSON-гейтов; гейты версии нельзя перезаписать")
+    _require_project(command)
+    command.add_argument(
+        "--file", required=True, metavar="JSON",
+        help="JSON-объект с gates, gates_version и необязательными id/name; можно передать список гейтов")
+
+    command = commands.add_parser("phase-status", help="показать фазу проекта и число её миссий")
+    _allow_project(command)
 
     command = commands.add_parser("project-select", help="выбрать проект по умолчанию для команд чтения")
     command.add_argument("project_id")
@@ -299,6 +309,13 @@ def _run(args: argparse.Namespace) -> Any:
         return store.set_project_pc_context(args.project, updates)
     if args.command == "project-list":
         return store.list_projects()
+    if args.command == "phase-create":
+        return store.create_phase(args.project, parse_json(_read_file(args.file)))
+    if args.command == "phase-status":
+        project_id = store.get_selected_project_id() if args.project is None else args.project
+        if project_id is None:
+            raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
+        return store.phase_status(project_id)
     if args.command == "project-select":
         return store.select_project(args.project_id)
     if args.command == "new-mission":

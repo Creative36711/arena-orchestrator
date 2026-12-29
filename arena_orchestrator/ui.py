@@ -75,6 +75,7 @@ _MISSION_STATUS_LABELS = {
     "active": "Активна",
     "completed": "Завершена",
     "stopped": "Остановлена",
+    "blocked": "Заблокирована (resume)",
 }
 _MODE_LABELS = {
     process.SEQUENTIAL: "Последовательный",

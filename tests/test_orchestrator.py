@@ -273,10 +273,17 @@ class TestClarification(StoreTestCase):
         self.assertEqual(self.apply()["stage"], "awaiting_auditor")
         progress = self.store.status("proj-a")["mission"]["current_card"]
         self.assertEqual((progress["attempt"], progress["clarifications"]), ("2 из 3", "3 из 3"))
-        stopped = self.apply(**QUESTION)  # новая попытка не вернула разъяснения
-        self.assertEqual((stopped["status"], stopped["stop_kind"]), ("stopped", "clarifications_exhausted"))
+        blocked = self.apply(**QUESTION)  # новая попытка не вернула разъяснения
+        self.assertEqual((blocked["status"], blocked["stop_kind"]), ("blocked", "clarifications_exhausted"))
+        self.assertEqual(blocked["stage"], "awaiting_clarification")
         self.assertEqual(self.store.history("proj-a")[0]["answer"]["clarification_question"],
                          QUESTION["clarification_question"])
+        # D-7: blocked — не терминальный stop: resume продолжает тот же шаг
+        # разъяснения с сохранёнными счётчиками.
+        self.assertEqual(self.store.resume("proj-a")["status"], "active")
+        progress = self.store.status("proj-a")["mission"]["current_card"]
+        self.assertEqual((progress["attempt"], progress["clarifications"]), ("2 из 3", "3 из 3"))
+        self.assertEqual(self.apply()["stage"], "awaiting_auditor")
 
     def test_next_card_has_its_own_clarifications(self):
         self.start([card("one"), card("two")])

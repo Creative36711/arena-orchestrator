@@ -208,14 +208,23 @@ class TestFeedbackChannel(FeedbackCase):
         payload = self.resolution_payload(resolution="maybe")
         self.assert_answer_refused(payload, "resolution", ValidationError)
 
-    def test_physical_blocker_from_feedback_stops_mission(self):
+    def test_physical_blocker_from_feedback_blocks_mission(self):
         self.start_v2()
         self.apply_blocking_feedback(kind="blocker", message="Нет доступа к репозиторию")
         self.apply_resolution(resolution="physical_blocker", answer="Docker не запущен")
         mission = self.store.status("proj-a")["mission"]
-        self.assertEqual(mission["status"], "stopped")
+        self.assertEqual(mission["status"], "blocked")
         self.assertEqual(mission["stop_kind"], "physical_blocker")
         self.assertEqual(mission["stop_reason"], "Docker не запущен")
+        self.assertTrue(mission["blocked"])
+        # Resume владельца: тот же шаг Executor, та же попытка, работа продолжается.
+        step_id = mission["step_id"]
+        self.assertIsNotNone(step_id)
+        resumed = self.store.resume("proj-a")
+        self.assertEqual(resumed["status"], "active")
+        self.assertEqual(resumed["step_id"], step_id)
+        self.assertTrue(self.apply()["applied"])
+        self.assertEqual(self.stage(), "awaiting_auditor")
 
     def test_revise_must_keep_id_and_code_change(self):
         self.start_v2()
@@ -266,15 +275,21 @@ class TestClarificationResolutions(StoreTestCase):
                        answer="Ещё правка.", card=revised)
         self.assert_answer_refused(payload, "уже ревизилась", ValidationError)
 
-    def test_clarification_physical_blocker_stops_mission(self):
+    def test_clarification_physical_blocker_blocks_mission(self):
         self.audit_clarification()
         payload = fill(self.store.next_prompt("proj-a"), resolution="physical_blocker",
                        answer="Нет доступа к серверу")
         self.assertTrue(self.store.apply_result(payload)["applied"])
         mission = self.store.status("proj-a")["mission"]
-        self.assertEqual(mission["status"], "stopped")
+        self.assertEqual(mission["status"], "blocked")
         self.assertEqual(mission["stop_kind"], "physical_blocker")
         self.assertEqual(mission["stop_reason"], "Нет доступа к серверу")
+        # Resume: аудитор продолжает проверять тот же результат.
+        mission = self.store.resume("proj-a")
+        self.assertEqual(mission["status"], "active")
+        self.assertEqual(self.stage(), "awaiting_auditor")
+        self.assertTrue(self.apply()["applied"])
+        self.assertEqual(self.stage(), "awaiting_final_acceptance")
 
     def test_clarification_answer_without_resolution_still_works(self):
         self.audit_clarification()

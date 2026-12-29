@@ -316,6 +316,10 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         delivery,
         _allowed_paths_note(record),
         _executor_feedback_note(view),
+        "Plan revision before the first answer: until you return the first executor answer\n"
+        "(result or feedback), the Reviewer may still replace the whole plan by returning a\n"
+        "new mission_proposal against this step. After your first answer the plan changes only\n"
+        "through revise_card resolutions.",
         _parallel_executor_note(view),
         'The "summary" field is kept in history, but the auditor does not see it: it checks the\n'
         "result itself, not explanations.",
@@ -406,7 +410,8 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         "\"revise_card\" replaces the card with a new version — add the full card object to \"card\"\n"
         "(same id and code_change, the same fields as in the proposal, no \"version\" field: the\n"
         "program increments it) and the executor redoes the card as a new attempt; a card can be\n"
-        "revised once. \"physical_blocker\" stops the mission with your \"answer\" as the reason.",
+        "revised once. \"physical_blocker\" moves the mission to blocked with your \"answer\" as the reason;\n"
+        "the owner resumes it with the resume command, and the same step continues.",
     ]
 
 
@@ -447,7 +452,7 @@ def _feedback(view: dict[str, Any]) -> list[str]:
         "  granted only if the new allowed_paths include every requested path. One revision per\n"
         "  card; the executor continues the same attempt under the new version.\n"
         "- \"physical_blocker\" — the work cannot proceed for a physical reason: put that reason\n"
-        "  in \"answer\" and the mission stops.",
+        "  in \"answer\" and the mission moves to blocked until the owner resumes it.",
     ]
 
 

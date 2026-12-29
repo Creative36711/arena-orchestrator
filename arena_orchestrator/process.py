@@ -110,6 +110,11 @@ class Transition:
     # Новая версия одной карточки (resolution revise_card): store заменяет её
     # в cards_json, не трогая остальные карточки и цель миссии.
     revised_card: dict[str, Any] | None = None
+    # D-7: переход в blocked (физический блокер или исчерпан лимит вопросов).
+    # Stage при этом — шаг-продолжение: store открывает его, но миссия в
+    # blocked не выдаёт промпты и не принимает ответы до resume владельца;
+    # тот же открытый шаг и счётчики продолжают работу после resume.
+    blocked: bool = False
     opened_issues: list[dict[str, str]] = field(default_factory=list)
     closed_issues: dict[str, str] = field(default_factory=dict)
     stop_kind: str | None = None
@@ -237,7 +242,10 @@ def _feedback_resolution_transition(view: dict[str, Any], resolved: dict[str, An
                "feedback_kind": pending["kind"] if pending else None}
     subject = {"card_index": _subject(view)} if parallel else {}
     if resolved["resolution"] == "physical_blocker":
-        return Transition(event="feedback_resolution_applied", stage=STOPPED, details=details,
+        # D-7: не терминальный stop, а blocked: после resume владельца тот же
+        # шаг Executor (та же попытка) продолжит работу.
+        return Transition(event="feedback_resolution_applied", stage=EXECUTOR,
+                          attempt=step["attempt"], details=details, blocked=True,
                           stop_kind="physical_blocker", stop_reason=resolved["answer"], **subject)
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
@@ -258,9 +266,26 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     return _feedback_resolution_transition(view, resolved)
 
 
+def _require_reproposal_allowed(view: dict[str, Any]) -> None:
+    """Перевыдача плана допустима только до первого ответа Executor (D-7/item 7):
+
+    журнал выдачи промптов программа не ведёт, поэтому границей служит первый
+    принятый executor-ответ (результат или feedback). Дальше план трогает
+    только revise_card по правилам feedback-канала.
+    """
+    if view.get("executor_answers", 0):
+        raise ValidationError(
+            "mission_proposal: план можно перевыдать только до первого ответа Executor; "
+            "работа уже начата — дальше изменения только через revise_card (feedback-канал) "
+            "или stop с новой миссией")
+
+
 def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     step, record = view["step"], view["current"]
     card = record["card"]
+    if payload.get("type") == "mission_proposal":
+        _require_reproposal_allowed(view)
+        return _decide_proposal(view, payload)
     if payload.get("type") == "executor_feedback":
         return _decide_executor_feedback(view, payload)
     result = answers.read_executor_result(payload, card, step["attempt"])
@@ -306,9 +331,14 @@ def _decide_auditor(view: dict[str, Any], payload: dict[str, Any]) -> Transition
 
     used = view["mission"]["clarifications_used"]
     if used >= MAX_CLARIFICATIONS:
-        return Transition(**common, stage=STOPPED, stop_kind="clarifications_exhausted",
+        # D-7: исчерпание лимита вопросов — blocked, а не терминальный stop:
+        # шаг Clarification открывается замороженным, после resume Reviewer
+        # ответит на последний вопрос, счётчики сохранены.
+        return Transition(**common, stage=CLARIFICATION, blocked=True,
+                          audited_step_id=step["audited_step_id"],
+                          stop_kind="clarifications_exhausted",
                           stop_reason=f"Карточка {card['id']}: исчерпаны разъяснения ({MAX_CLARIFICATIONS}); "
-                                      "последний вопрос аудитора остался без ответа.")
+                                      "последний вопрос аудитора ждёт ответа после resume.")
     return Transition(**common, stage=CLARIFICATION, clarifications_used=used + 1,
                       audited_step_id=step["audited_step_id"])
 
@@ -322,7 +352,9 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
     if resolved["resolution"] == "physical_blocker":
-        return Transition(event="clarification_answer_applied", stage=STOPPED, details=details,
+        # D-7: blocked; continuation — шаг Auditor по тому же результату.
+        return Transition(event="clarification_answer_applied", stage=AUDITOR, details=details,
+                          blocked=True, audited_step_id=step["audited_step_id"],
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
         # Спека ревизится после результата: исполнитель redo по новой версии —
@@ -397,6 +429,9 @@ def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
 def _decide_executor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     step, record = view["step"], view["current"]
     card = record["card"]
+    if payload.get("type") == "mission_proposal":
+        _require_reproposal_allowed(view)
+        return _decide_proposal_parallel(view, payload)
     if payload.get("type") == "executor_feedback":
         return _decide_executor_feedback(view, payload, parallel=True)
     result = answers.read_executor_result(payload, card, step["attempt"])
@@ -446,9 +481,11 @@ def _decide_auditor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> T
 
     used = len(record["clarifications"])
     if used >= MAX_CLARIFICATIONS:
-        return Transition(**common, stage=STOPPED, stop_kind="clarifications_exhausted",
+        return Transition(**common, stage=CLARIFICATION, blocked=True,
+                          audited_step_id=step["audited_step_id"],
+                          stop_kind="clarifications_exhausted",
                           stop_reason=f"Карточка {card['id']}: исчерпаны разъяснения ({MAX_CLARIFICATIONS}); "
-                                      "последний вопрос аудитора остался без ответа.")
+                                      "последний вопрос аудитора ждёт ответа после resume.")
     return Transition(**common, stage=CLARIFICATION, clarifications_used=used + 1,
                       audited_step_id=step["audited_step_id"])
 
@@ -474,8 +511,9 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
     if resolved["resolution"] == "physical_blocker":
-        return Transition(event="clarification_answer_applied", stage=STOPPED, details=details,
-                          card_index=_subject(view),
+        return Transition(event="clarification_answer_applied", stage=AUDITOR, details=details,
+                          card_index=_subject(view), blocked=True,
+                          audited_step_id=step["audited_step_id"],
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]

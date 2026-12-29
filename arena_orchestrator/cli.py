@@ -10,7 +10,9 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -434,7 +436,7 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
 
 
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
-    """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C или паузы миссии.
+    """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C, SIGTERM или паузы миссии.
 
     Применённый ответ уходит в соседнюю applied/ с файлом результата, отклонённый —
     в rejected/ с файлом точной ошибки; повтор уже применённого ответа отмечает
@@ -443,16 +445,27 @@ def watch_loop(store: Store, db_path: Path, interval: float) -> str:
     """
     if not math.isfinite(interval) or interval <= 0:
         raise ValidationError("interval: укажите положительное число секунд между проверками inbox.")
-    base = db_path.absolute().parent
-    inbox, applied, rejected = base / "inbox", base / "applied", base / "rejected"
-    for directory in (inbox, applied, rejected):
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise ValidationError(f"Не удалось создать папку {directory}: {exc.strerror or exc}.") from exc
-    print(f"Watch: inbox {inbox}; применённые — {applied}, отклонённые — {rejected}. "
-          "Остановка — Ctrl+C.", flush=True)
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        handled = [signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):  # Windows: управляемый Ctrl+Break от другого процесса.
+            handled.append(signal.SIGBREAK)
+        for number in handled:
+            handler = signal.getsignal(number)
+            if handler is not None:  # Неизвестный Python обработчик нельзя восстановить.
+                previous[number] = handler
     try:
+        for number in previous:
+            signal.signal(number, signal.default_int_handler)
+        base = db_path.absolute().parent
+        inbox, applied, rejected = base / "inbox", base / "applied", base / "rejected"
+        for directory in (inbox, applied, rejected):
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ValidationError(f"Не удалось создать папку {directory}: {exc.strerror or exc}.") from exc
+        print(f"Watch: inbox {inbox}; применённые — {applied}, отклонённые — {rejected}. "
+              "Остановка — Ctrl+C.", flush=True)
         while True:
             if store.has_paused_mission():
                 return "Миссия приостановлена: watch остановлен, приёмка в паузе не работает."
@@ -461,6 +474,9 @@ def watch_loop(store: Store, db_path: Path, interval: float) -> str:
             time.sleep(interval)
     except KeyboardInterrupt:
         return "Watch остановлен (Ctrl+C)."
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def process_inbox_once(store: Store, inbox: Path) -> list[str]:

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 from typing import Any
@@ -429,17 +430,64 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
                         "результат карточки с изменением кода — коммит, а не текст")
         if not files:
             raise ValidationError("files_changed: для карточки с изменением кода список не может быть пустым")
-        return {
+        result = {
             "sha": require_sha(payload.get("sha"), "sha"),
             "branch": require_branch(payload.get("branch"), "branch"),
             "pushed": require_bool(payload.get("pushed"), "pushed"),
         }
+        _require_files_changed_allowed(files, card)
+        return result
     _require_absent(payload, ("sha", "branch", "pushed"),
                     "карточка не меняет код, поэтому поле должно отсутствовать или быть null")
     if files:
         raise ValidationError("files_changed: карточка не меняет код, список должен быть пустым")
     require_text(payload.get("result_text"), "result_text")
     return {"sha": None, "branch": None, "pushed": None}
+
+
+def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> None:
+    """Проверка слоя 1 для proposal v2: files_changed внутри allowed_paths карточки.
+
+    Legacy-карточки v1 поля allowed_paths не имеют и проверяются по прежним
+    правилам (проверки здесь нет). Для v2 запись принимается, только если каждый
+    файл совпал с разрешённым путём или glob этой карточки; иначе отказ называет
+    файлы вне скоупа и разрешённые пути. Проверка идёт в read_executor_result —
+    до _advance и внутри той же транзакции, поэтому миссия не меняется.
+    """
+    if "allowed_paths" not in card or card["allowed_paths"] is None:
+        return
+    allowed = [str(item) for item in card["allowed_paths"]]
+    outside = [path for path in files if not _path_allowed(path, allowed)]
+    if outside:
+        raise ValidationError(
+            f"files_changed: файлы вне allowed_paths карточки {card.get('id')}: {', '.join(outside)}. "
+            f"Разрешённые пути карточки: {', '.join(allowed) if allowed else '(пустой список)'}"
+        )
+
+
+def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
+    normalized = _normalize_repo_path(path)
+    for raw_pattern in allowed_paths:
+        pattern = _normalize_repo_path(raw_pattern)
+        if not pattern:
+            continue
+        if pattern == "**" or normalized == pattern:
+            return True
+        if fnmatch.fnmatchcase(normalized, pattern):
+            return True
+        if pattern.startswith("**/") and fnmatch.fnmatchcase(normalized, pattern[3:]):
+            return True
+        directory = pattern[:-3].rstrip("/") if pattern.endswith("/**") else pattern.rstrip("/")
+        if directory and (normalized == directory or normalized.startswith(directory + "/")):
+            return True
+    return False
+
+
+def _normalize_repo_path(value: str) -> str:
+    path = value.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
 
 
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,

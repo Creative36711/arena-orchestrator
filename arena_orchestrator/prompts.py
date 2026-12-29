@@ -218,6 +218,22 @@ def _recovery(view: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _allowed_paths_note(record: dict[str, Any]) -> str:
+    """Разрешённые пути карточки v2: files_changed обязан остаться внутри них.
+
+    У legacy-карточек v1 поля нет — раздела нет, и промпт прежний байт-в-байт.
+    """
+    allowed = record["card"].get("allowed_paths")
+    if allowed is None:
+        return ""
+    lines = [
+        "Allowed paths for this card (proposal v2): every entry in \"files_changed\" must stay",
+        "inside one of these paths or globs, or the program refuses the answer:",
+        *(f"- {path}" for path in allowed),
+    ]
+    return "\n".join(lines)
+
+
 def _executor(view: dict[str, Any]) -> list[str | None]:
     record = view["current"]
     code_change = record["card"]["code_change"]
@@ -287,6 +303,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
                 "your text too, remove it from the text."),
         _check_types(view["open_issues"]),
         delivery,
+        _allowed_paths_note(record),
         _parallel_executor_note(view),
         'The "summary" field is kept in history, but the auditor does not see it: it checks the\n'
         "result itself, not explanations.",

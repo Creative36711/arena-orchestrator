@@ -37,6 +37,11 @@ class TestPhaseCommands(TempDirTestCase):
         path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
         return path
 
+    def mark_gates(self, results, name="gate-results.json", phase="phase-a"):
+        path = self.gates_file(name, results)
+        return self.ok_json(
+            "phase-gate-status", "--project", "proj-a", "--phase", phase, "--file", path)
+
     def test_create_status_mission_count_and_event(self):
         path = self.gates_file("phase.json", {
             "id": "phase-a", "name": "Phase A", "gates_version": 1,
@@ -198,26 +203,119 @@ class TestPhaseCommands(TempDirTestCase):
             "--id", "mission-a", "--phase", "phase-a")
 
         before = dump(self.db)
+        before_bytes = self.db.read_bytes()
         self.refused(
             "phase-close", "--project", "proj-a", "--phase-id", "phase-a", "--confirm",
             text="активна миссия mission-a")
         self.assertEqual(dump(self.db), before)
+        self.assertEqual(self.db.read_bytes(), before_bytes)
         self.refused(
             "phase-close", "--project", "proj-a", "--phase-id", "phase-a", text="--confirm")
         self.assertEqual(dump(self.db), before)
+        self.assertEqual(self.db.read_bytes(), before_bytes)
 
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE missions SET status = 'completed' WHERE id = 'mission-a'")
+        recorded = self.mark_gates([{"id": "G1", "status": "green", "basis": "CI и targeted tests passed"}])
+        self.assertTrue(recorded["recorded"])
+        self.assertEqual(recorded["gate_results"][0]["status"], "green")
+        status = self.ok_json("phase-status", "--project", "proj-a")
+        self.assertEqual(status["gate_results"][0]["basis"], "CI и targeted tests passed")
         closed = self.ok_json(
             "phase-close", "--project", "proj-a", "--phase-id", "phase-a", "--confirm",
             "--reason", "Гейты проверены")
         self.assertEqual(closed["status"], "closed")
         self.assertEqual(closed["mission_count"], 1)
+        self.assertIn("PHASE-EXIT: phase-a", closed["phase_exit"])
+        self.assertIn("G1: green", closed["phase_exit"])
+        self.assertIn("External phase auditor: not invoked", closed["phase_exit"])
         with closing(sqlite3.connect(self.db)) as conn:
             event = conn.execute(
                 "SELECT details_json FROM events WHERE event_type = 'phase_closed'").fetchone()
-        self.assertEqual(json.loads(event[0])["phase_id"], "phase-a")
-        self.assertEqual(json.loads(event[0])["reason"], "Гейты проверены")
+            gates = conn.execute("SELECT gates FROM phases WHERE id = 'phase-a'").fetchone()[0]
+        details = json.loads(event[0])
+        self.assertEqual(details["phase_id"], "phase-a")
+        self.assertEqual(details["reason"], "Гейты проверены")
+        self.assertEqual(details["phase_exit"], closed["phase_exit"])
+        self.assertEqual(json.loads(gates), [{"id": "G1"}])
+
+    def test_phase_close_rejects_missing_and_non_green_gate_results(self):
+        self.store.create_phase("proj-a", {
+            "id": "phase-a", "name": "Phase A", "gates_version": 1,
+            "gates": [{"id": "G1"}, {"id": "G2"}],
+        })
+        before = dump(self.db)
+        self.refused(
+            "phase-close", "--project", "proj-a", "--phase", "phase-a", "--confirm",
+            text="G1: результат отсутствует")
+        self.assertEqual(dump(self.db), before)
+
+        self.mark_gates([
+            {"id": "G1", "status": "green", "basis": "G1 passed"},
+            {"id": "G2", "status": "red", "basis": "G2 failed"},
+        ])
+        before = dump(self.db)
+        self.refused(
+            "phase-close", "--project", "proj-a", "--phase", "phase-a", "--confirm",
+            text="G2: статус red")
+        self.assertEqual(dump(self.db), before)
+
+        self.mark_gates([
+            {"id": "G1", "status": "green", "basis": "G1 passed"},
+            {"id": "G2", "status": "green", "basis": "G2 passed after fix"},
+        ], name="gate-results-green.json")
+        closed = self.ok_json("phase-close", "--project", "proj-a", "--phase", "phase-a", "--confirm")
+        self.assertEqual(closed["status"], "closed")
+        self.assertIn("G2: green — G2 passed after fix", closed["phase_exit"])
+
+    def test_gate_status_rejects_invalid_or_incomplete_results_without_changes(self):
+        self.store.create_phase("proj-a", {
+            "id": "phase-a", "name": "Phase A", "gates_version": 1,
+            "gates": [{"id": "G1"}, {"id": "G2"}],
+        })
+        cases = [
+            ("missing.json", [{"id": "G1", "status": "green", "basis": "ok"}], "G2"),
+            ("duplicate.json", [
+                {"id": "G1", "status": "green", "basis": "one"},
+                {"id": "G1", "status": "green", "basis": "two"},
+            ], "дубликат"),
+            ("unknown.json", [
+                {"id": "G1", "status": "green", "basis": "one"},
+                {"id": "G2", "status": "green", "basis": "two"},
+                {"id": "G3", "status": "green", "basis": "three"},
+            ], "G3"),
+            ("status.json", [
+                {"id": "G1", "status": "unknown", "basis": "one"},
+                {"id": "G2", "status": "green", "basis": "two"},
+            ], "status"),
+            ("basis.json", [
+                {"id": "G1", "status": "green", "basis": " "},
+                {"id": "G2", "status": "green", "basis": "two"},
+            ], "basis"),
+        ]
+        for name, payload, message in cases:
+            with self.subTest(name=name):
+                before = dump(self.db)
+                before_bytes = self.db.read_bytes()
+                path = self.gates_file(name, payload)
+                self.refused(
+                    "phase-gate-status", "--project", "proj-a", "--phase", "phase-a", "--file", path,
+                    text=message)
+                self.assertEqual(dump(self.db), before)
+                self.assertEqual(self.db.read_bytes(), before_bytes)
+
+    def test_embedded_green_gate_evidence_can_close_without_rewriting_gates(self):
+        specification = {
+            "id": "phase-a", "name": "Phase A", "gates_version": 1,
+            "gates": [{"id": "G1", "status": "green", "basis": "CI evidence"}],
+        }
+        self.store.create_phase("proj-a", specification)
+        closed = self.ok_json("phase-close", "--project", "proj-a", "--phase", "phase-a", "--confirm")
+        self.assertEqual(closed["status"], "closed")
+        self.assertIn("CI evidence", closed["phase_exit"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            gates = conn.execute("SELECT gates FROM phases WHERE id = 'phase-a'").fetchone()[0]
+        self.assertEqual(json.loads(gates), specification["gates"])
 
 
 if __name__ == "__main__":

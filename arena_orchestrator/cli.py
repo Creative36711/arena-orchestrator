@@ -79,6 +79,14 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("phase-status", help="показать фазу проекта и число её миссий")
     _allow_project(command)
 
+    command = commands.add_parser(
+        "phase-gate-status", help="записать результаты гейтов фазы без изменения их спецификации")
+    _require_project(command)
+    command.add_argument("--phase-id", "--phase", dest="phase_id", required=True, metavar="ID",
+                         help="id открытой фазы")
+    command.add_argument("--file", required=True, metavar="JSON",
+                         help="список результатов: id, status (green/blocked/red) и basis")
+
     command = commands.add_parser("phase-close", help="закрыть фазу после подтверждения владельца")
     _require_project(command)
     command.add_argument("--phase-id", "--phase", dest="phase_id", required=True, metavar="ID",
@@ -326,6 +334,9 @@ def _run(args: argparse.Namespace) -> Any:
         if project_id is None:
             raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
         return store.phase_status(project_id)
+    if args.command == "phase-gate-status":
+        return store.record_phase_gate_status(
+            args.project, args.phase_id, parse_json(_read_file(args.file)))
     if args.command == "phase-close":
         return store.close_phase(args.project, args.phase_id, confirm=args.confirm, reason=args.reason)
     if args.command == "project-select":

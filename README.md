@@ -263,7 +263,8 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 Команды: `init`, `migrate`, `project-create`, `project-set`, `project-list`, `project-select`,
 `project-show`, `new-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `inventory`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
-`feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`, `phase-close`.
+`feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`,
+`phase-gate-status`, `phase-close`.
 Подробности — `--help`, в том числе после имени команды.
 
 `phase-create --project <id> --file <JSON>` создаёт открытую фазу. Файл может быть списком гейтов
@@ -283,10 +284,22 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 `mission_proposal` не меняет уже заданную привязку; у legacy-миссии без фазы `missions.phase_id` остаётся
 `NULL`, и прежние правила завершения не меняются.
 
+`phase-gate-status --project <id> --phase-id <id> --file <JSON>` записывает полный набор результатов
+для текущей `gates_version`: список объектов `{"id", "status", "basis"}`, где `status` — `green`,
+`blocked` или `red`, а `basis` — непустое основание. Недостающие, неизвестные и повторяющиеся гейты
+отклоняются.
+Результат хранится отдельным append-only событием `phase_gate_status_recorded`; спецификация `gates`
+не перезаписывается. Повторная запись добавляет событие, и закрытие использует последнюю версию
+результатов. Результаты, уже встроенные в исходный JSON гейта, также поддерживаются как начальные
+доказательства.
+
 `phase-close --project <id> --phase-id <id> --confirm` закрывает открытую фазу только после явного
-подтверждения владельца и когда все миссии этой фазы имеют статус `completed`. Активная или иная
-незавершённая миссия фазы даёт понятный отказ и не меняет базу; миссии без фазы в эту проверку не входят.
-Необязательный `--reason` сохраняется в событии `phase_closed`.
+подтверждения владельца, когда все миссии этой фазы имеют статус `completed` и каждый гейт имеет
+результат `green` с непустым `basis`. Активная или иная незавершённая миссия фазы, отсутствующий или
+не-зелёный гейт даёт понятный отказ со списком причин и не меняет базу; миссии без фазы в проверку
+не входят. Успешная команда возвращает поле `phase_exit` с мини-отчётом `PHASE-EXIT` и сохраняет его
+в событии `phase_closed`; внешний аудит фазы до Этапа 3 не вызывается. Необязательный `--reason`
+сохраняется в событии. Решение зафиксировано в `docs/process/DECISIONS.md` (D-009).
 
 `inventory` — только чтение: одной компактной сводкой показывает открытые критичные
 проблемы и критичные наблюдения проекта (тот же состав, что в `status`), откуда

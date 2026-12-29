@@ -133,6 +133,11 @@ def is_parallel(view: dict[str, Any]) -> bool:
     return view["mission"].get("execution_mode") == PARALLEL_MODE
 
 
+def is_bootstrap(view: dict[str, Any]) -> bool:
+    """Планировочная первая миссия. Старые виды без поля — обычные миссии."""
+    return bool(view["mission"].get("bootstrap"))
+
+
 def decide(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     """Проверить ответ на текущий шаг и определить переход."""
     if is_parallel(view):
@@ -148,7 +153,8 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
     if record is not None:
         envelope.update(card_id=record["card"]["id"], attempt=step["attempt"])
     if step["stage"] == PROPOSAL:
-        return answers.proposal_template(envelope, parallel=is_parallel(view))
+        return answers.proposal_template(envelope, parallel=is_parallel(view),
+                                         bootstrap=is_bootstrap(view))
     if step["stage"] == EXECUTOR:
         return answers.executor_template(envelope, record["card"])
     if step["stage"] == AUDITOR:
@@ -166,7 +172,7 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
 # --- решения по стадиям ----------------------------------------------------------------
 
 def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
-    proposal = answers.read_proposal(payload)
+    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
     declared = [card["id"] for card in proposal["cards"] if card.get("depends_on")]
     if declared:
         raise ValidationError(
@@ -176,6 +182,8 @@ def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     details = {"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]]}
     if proposal.get("criteria"):
         details["criteria"] = proposal["criteria"]
+    if proposal.get("plan") is not None:
+        details["plan"] = proposal["plan"]
     return Transition(
         event="mission_proposal_applied", stage=EXECUTOR,
         details=details,
@@ -284,13 +292,15 @@ def _subject(view: dict[str, Any]) -> int:
 
 
 def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
-    proposal = answers.read_proposal(payload)
+    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
     deps = {card["id"]: list(card.get("depends_on") or []) for card in proposal["cards"]
             if card.get("depends_on")}
     details = {"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]],
                "execution_mode": PARALLEL_MODE}
     if proposal.get("criteria"):
         details["criteria"] = proposal["criteria"]
+    if proposal.get("plan") is not None:
+        details["plan"] = proposal["plan"]
     if deps:
         details["depends_on"] = deps
     return Transition(

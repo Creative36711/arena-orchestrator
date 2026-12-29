@@ -110,6 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--parallel", action="store_true",
                          help="явно включить параллельный режим: независимые карточки выполняются "
                               "одновременно, зависимые открываются после pass своих зависимостей")
+    command.add_argument("--bootstrap", action="store_true",
+                         help="планировочная первая миссия нового проекта: Reviewer читает черновые "
+                              "документы по путям из цели и возвращает план проекта (инварианты, "
+                              "варианты, фазы с гейтами, первую миссию); кодовые карточки запрещены")
     command.add_argument("--id", help="id миссии; без него создаётся случайный")
     command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
                          help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
@@ -360,7 +364,7 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "new-mission":
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
         return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel,
-                                 phase_id=args.phase_id)
+                                 phase_id=args.phase_id, bootstrap=args.bootstrap)
     if args.command == "next-mission":
         return store.next_mission(args.project, args.id, parallel=args.parallel,
                                   phase_id=args.phase_id)

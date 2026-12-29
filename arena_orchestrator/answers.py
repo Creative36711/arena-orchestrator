@@ -86,19 +86,22 @@ def fingerprint(payload: dict[str, Any]) -> str:
 # сделанный вывод. Текстовые поля остаются заглушками, поэтому шаблон целиком
 # по-прежнему отклоняется, пока не заполнен.
 
-def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> dict[str, Any]:
+def proposal_template(envelope: dict[str, Any], *, parallel: bool = False,
+                      bootstrap: bool = False) -> dict[str, Any]:
     card = {
         "id": "card-1",
         "title": placeholder("short one-line title"),
         "description": placeholder("what to do"),
         "criteria": [placeholder("a checkable criterion")],
-        "code_change": True,
+        # Планировочная bootstrap-миссия не выполняет код: её карточкам
+        # программа требует code_change=false (см. read_proposal).
+        "code_change": not bootstrap,
     }
     if parallel:
         # Заглушка одним элементом заставляет Reviewer решить явно: список id
         # зависимостей или пустой список для независимой карточки.
         card["depends_on"] = [placeholder("ids of cards that must be accepted earlier, or [] for an independent one")]
-    return {
+    template = {
         "type": "mission_proposal",
         **envelope,
         "goal": placeholder("mission goal from the owner's request, without widening it"),
@@ -110,6 +113,28 @@ def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> di
         "cards": [card],
         "tool_feedback": [],
     }
+    if bootstrap:
+        # План проекта вместо обычной цели: инварианты и рассмотренные варианты,
+        # фазы с гейтами и первая миссия, которую владелец начнёт после этой.
+        template["plan"] = {
+            "invariants": [placeholder("a project invariant the plan must keep")],
+            "variants": [placeholder("a considered variant of the project plan")],
+            "phases": [{
+                "name": placeholder("phase name"),
+                "gates": [placeholder("a gate of this phase")],
+            }],
+            "first_mission": {
+                "goal": placeholder("goal of the first mission to start after this bootstrap"),
+                "cards": [{
+                    "id": "card-1",
+                    "title": placeholder("short one-line title"),
+                    "description": placeholder("what to do"),
+                    "criteria": [placeholder("a checkable criterion")],
+                    "code_change": True,
+                }],
+            },
+        }
+    return template
 
 
 def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
@@ -242,7 +267,7 @@ _CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files"
 _CARD_V2_OPTIONAL = {"commands", "cost", "risk"}
 
 
-def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
+def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[str, Any]:
     # phase необязателен для старых ответов: отсутствующий блок и null не создают
     # новую фазу и не сбрасывают уже заданную привязку; у legacy-миссии она остаётся NULL.
     # Объект проходит те же проверки, что phase-create.
@@ -257,7 +282,7 @@ def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
     # изменений. Поля карточек v2 сохраняются в cards_json как есть после
     # проверки формы; их исполнение (allowed_paths у executor-ответа, команды
     # и роли) — следующие карточки Этапа 2, здесь не добавляются.
-    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria"},
+    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria", "plan"},
                  "mission_proposal")
     goal = require_text(payload["goal"], "goal")
     phase = None
@@ -308,7 +333,75 @@ def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
     _require_valid_dependencies(cards)
     if mission_criteria is not None:
         _require_criterion_coverage(cards, mission_criteria)
-    return {"goal": goal, "cards": cards, "phase": phase, "criteria": mission_criteria}
+    # Bootstrap: первая миссия нового проекта может быть только планировочной.
+    # Reviewer возвращает план проекта (инварианты, варианты, фазы с гейтами,
+    # первую миссию), а карточки самой миссии не меняют код: code_change=true
+    # здесь отклоняется до любой записи, поэтому файлы репозитория не тронуты.
+    plan = None
+    if bootstrap:
+        if payload.get("plan") is None:
+            raise ValidationError(
+                "plan: планировочная (bootstrap) миссия обязана вернуть план проекта: ожидается "
+                "объект {\"invariants\", \"variants\", \"phases\", \"first_mission\"}")
+        plan = _read_bootstrap_plan(payload["plan"])
+        code_cards = [card["id"] for card in cards if card["code_change"]]
+        if code_cards:
+            raise ValidationError(
+                "bootstrap: планировочная миссия не выполняет код и не меняет файлы репозитория; "
+                f"карточки с code_change=true здесь недопустимы: {', '.join(code_cards)}. "
+                "Кодовые карточки относятся к первой миссии из плана.")
+    elif payload.get("plan") is not None:
+        raise ValidationError(
+            "plan: поле плана допустимо только в планировочной (bootstrap) миссии; "
+            "начните её командой new-mission --bootstrap")
+    return {"goal": goal, "cards": cards, "phase": phase, "criteria": mission_criteria, "plan": plan}
+
+
+def _read_bootstrap_plan(value: Any) -> dict[str, Any]:
+    """План проекта из bootstrap-proposal: инварианты, варианты, фазы с гейтами, первая миссия.
+
+    Фазы плана проверяются той же функцией, что phase-create (обязательные
+    gates), но здесь не регистрируются: план — данные ответа, а фазы внесёт
+    владелец/Reviewer обычными путями. Карточки первой миссии проверяются как
+    обычные базовые карточки; критерии миссии v2 к будущему плану не применяются.
+    """
+    require_keys(value, {"invariants", "variants", "phases", "first_mission"}, set(), "plan")
+    invariants = require_texts(value["invariants"], "plan.invariants", allow_empty=False)
+    _require_unique(invariants, "plan.invariants")
+    variants = require_texts(value["variants"], "plan.variants", allow_empty=False)
+    _require_unique(variants, "plan.variants")
+    raw_phases = value["phases"]
+    if not isinstance(raw_phases, list) or not raw_phases:
+        raise ValidationError("plan.phases: ожидается непустой список фаз с гейтами")
+    phases = []
+    for index, item in enumerate(raw_phases):
+        parsed = phase_specification(item, source="plan phase",
+                                     field_prefix=f"plan.phases[{index}].")
+        phase = {"name": parsed["name"], "gates": parsed["gates"],
+                 "gates_version": parsed["gates_version"]}
+        if parsed["id"] is not None:
+            phase = {"id": parsed["id"], **phase}
+        phases.append(phase)
+    first = value["first_mission"]
+    require_keys(first, {"goal", "cards"}, set(), "plan.first_mission")
+    first_goal = require_text(first["goal"], "plan.first_mission.goal")
+    if not isinstance(first["cards"], list) or not first["cards"]:
+        raise ValidationError("plan.first_mission.cards: ожидается непустой список карточек первой миссии")
+    first_cards = []
+    for index, card in enumerate(first["cards"]):
+        where = f"plan.first_mission.cards[{index}]"
+        require_keys(card, _CARD_BASE_FIELDS, set(), where)
+        first_cards.append({
+            "id": require_id(card["id"], f"{where}.id"),
+            "title": require_line(card["title"], f"{where}.title"),
+            "description": require_text(card["description"], f"{where}.description"),
+            "criteria": require_texts(card["criteria"], f"{where}.criteria", allow_empty=False),
+            "code_change": require_bool(card["code_change"], f"{where}.code_change"),
+        })
+    _require_unique([card["id"] for card in first_cards],
+                    "plan.first_mission.cards: id карточек")
+    return {"invariants": invariants, "variants": variants, "phases": phases,
+            "first_mission": {"goal": first_goal, "cards": first_cards}}
 
 
 def _read_mission_criteria(value: Any) -> list[dict[str, str]]:

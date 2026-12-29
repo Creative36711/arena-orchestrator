@@ -342,16 +342,19 @@ class Store:
 
     def new_mission(self, project_id: str, goal: str, base_sha: str,
                     mission_id: str | None = None, *, parallel: bool = False,
-                    phase_id: str | None = None) -> dict[str, Any]:
+                    phase_id: str | None = None, bootstrap: bool = False) -> dict[str, Any]:
         """Начать миссию. ``parallel`` включает параллельный режим явно; по умолчанию его нет,
         и прежние вызовы ведут себя ровно как раньше. ``phase_id`` необязательно:
-        он привязывает новую миссию к существующей открытой фазе того же проекта."""
+        он привязывает новую миссию к существующей открытой фазе того же проекта.
+        ``bootstrap`` делает миссию планировочной (только первая миссия нового
+        проекта): Reviewer возвращает план проекта, карточки не меняют код."""
         goal = require_text(goal, "goal")
         base_sha = require_sha(base_sha, "base-sha")
         mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
         with self._write() as conn:
             return self._start_mission(conn, project_id, goal, base_sha, mission_id,
-                                       parallel=parallel, phase_id=phase_id)
+                                       parallel=parallel, phase_id=phase_id,
+                                       details_extra={"bootstrap": True} if bootstrap else None)
 
     def next_mission(self, project_id: str, mission_id: str | None = None, *,
                      parallel: bool = False, phase_id: str | None = None) -> dict[str, Any]:
@@ -394,6 +397,12 @@ class Store:
         phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
         mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
         _project(conn, project_id)
+        if details_extra and details_extra.get("bootstrap"):
+            if conn.execute("SELECT 1 FROM missions WHERE project_id = ?", (project_id,)).fetchone():
+                raise StateError(
+                    "bootstrap: планировочная миссия — только первая миссия нового проекта; "
+                    "у проекта уже есть миссии. Обычную следующую миссию начнёт new-mission "
+                    "или next-mission.")
         active = _active_mission(conn, project_id)
         if active is not None:
             raise StateError(
@@ -1903,6 +1912,22 @@ def _is_parallel(mission: sqlite3.Row) -> bool:
     return "execution_mode" in mission.keys() and mission["execution_mode"] == process.PARALLEL_MODE
 
 
+def _mission_bootstrap(conn: sqlite3.Connection, mission_id: str) -> bool:
+    """Планировочная ли миссия: флаг bootstrap записан при старте в деталях события
+    ``mission_started`` (отдельной колонки и миграции схемы для этого не нужно;
+    миссии прежних версий флага не имеют и считаются обычными)."""
+    row = conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'mission_started'"
+        " ORDER BY id LIMIT 1", (mission_id,)).fetchone()
+    if row is None:
+        return False
+    try:
+        details = json.loads(row["details_json"])
+    except (TypeError, ValueError):
+        return False
+    return bool(details.get("bootstrap"))
+
+
 def _open_step_ref(step: sqlite3.Row, mission: sqlite3.Row) -> str:
     """Короткая ссылка на открытый шаг для отказов и подсказок: id, этап, карточка, попытка."""
     parts = [step["id"], step["stage"]]
@@ -2088,6 +2113,7 @@ def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
         "status": mission["status"],
         "stage": mission["stage"],
         "phase_id": mission["phase_id"] if "phase_id" in mission.keys() else None,
+        "bootstrap": _mission_bootstrap(conn, mission_id),
         "role": process.role_of(step["stage"]) if step else None,
         "paused": paused,
         "step_id": step["id"] if step else None,
@@ -2256,6 +2282,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
                     **({"phase_id": mission["phase_id"]} if "phase_id" in mission.keys() else {}),
                     "execution_mode": (mission["execution_mode"]
                                        if "execution_mode" in mission.keys() else process.SEQUENTIAL),
+                    "bootstrap": _mission_bootstrap(conn, mission["id"]),
                     "result_sha": result_sha},
         "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index",
                                                "created_at")},

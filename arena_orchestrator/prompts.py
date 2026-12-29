@@ -156,6 +156,12 @@ def _proposal(view: dict[str, Any]) -> list[str]:
          "No owner goal: this mission was started with next-mission from the last accepted result. "
          "Propose the next mission of the project's active phase; if none fits, register a new phase "
          "with the optional phase block below and plan that phase's next mission."),
+        ("" if not view["mission"].get("bootstrap") else
+         "Bootstrap (planning-only) mission: read the draft documents at the paths named in the goal "
+         "above before planning. This mission writes no repository files: every card of this mission "
+         "must declare \"code_change\": false, and the program refuses a code card here. In \"plan\" "
+         "return the project plan: its invariants, the considered variants, its phases with gates, "
+         "and the first mission (goal and cards) that the owner starts afterwards."),
         _PHASE_PROPOSAL,
         _PROPOSAL_V2,
         ("Split this request into cards and state the dependencies between them. Independent cards run\n"

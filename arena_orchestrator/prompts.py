@@ -385,7 +385,11 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
            "  pass is possible with it. It stays open until the audit of a suitable card closes it.\n")
         + '- With rework and clarification the lists "resolved_remarks" and\n'
         '  "resolved_security_issues" must be empty: a closure is recorded only\n'
-        "  together with pass.",
+        "  together with pass.\n"
+        '- Remarks on a "pass" do not block it: the program registers each one as a minor\n'
+        "  remark (minor-N) in the project registry, and the Reviewer gives it a disposition\n"
+        '  at final acceptance. Put in "remarks" only what is genuinely minor; anything that\n'
+        "  must be fixed belongs in a rework remark instead.",
     ]
 
 
@@ -467,6 +471,7 @@ def _final(view: dict[str, Any]) -> list[str]:
             *_goals(mission),
             *(_accepted_card(record) for record in view["cards"]),
             _final_issues(view),
+            _open_minors_section(view),
             _parallel_integration(view),
             "Check the integrated result yourself: check out the integrated_sha you name, study\n"
             "the whole diff from the base SHA and run the checks on the integrated tree itself.\n"
@@ -487,6 +492,7 @@ def _final(view: dict[str, Any]) -> list[str]:
         *_goals(mission),
         *(_accepted_card(record) for record in view["cards"]),
         _final_issues(view),
+        _open_minors_section(view),
         "Check the result yourself: check out the final SHA"
         + (" and study the diff from the base.\n" if mission["result_sha"] != mission["base_sha"]
            else ". Code did not change in\nthis mission: compare the card texts with it.\n")
@@ -850,6 +856,25 @@ def _how_to_close(view: dict[str, Any], issues: list[dict[str, Any]]) -> str:
                      "only from their words. If the danger remains, do not close it, even if the owner accepted\n"
                      "the risk.\n")
     return "".join(parts)
+
+
+def _open_minors_section(view: dict[str, Any]) -> str | None:
+    """Открытые миноры миссии в промпте финальной приёмки (D-11).
+
+    Reviewer обязан дать диспозицию по каждому: fix_by_card / defer (с
+    обоснованием, минор остаётся открытым) / dismiss. Нет миноров — раздела
+    нет, и промпт остаётся прежним байт-в-байт.
+    """
+    minors = view.get("open_minors", [])
+    if not minors:
+        return None
+    lines = [
+        'Open minor remarks of this mission — give each one a disposition in "minor_dispositions": '
+        "fix_by_card (a card will fix it), defer (postponed; \"basis\" is required and the minor "
+        "stays open) or dismiss. Accept and reject both require a disposition for every minor below.",
+        *[f"| {minor['id']} (card {minor['card_id']}): {minor['text']}" for minor in minors],
+    ]
+    return "\n".join(lines)
 
 
 def _final_issues(view: dict[str, Any]) -> str:

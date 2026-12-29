@@ -1,4 +1,4 @@
-"""Схема базы 6: фазы, необязательная связь миссии и примечание оператора."""
+"""Текущая схема базы: фазы (схема 6) и реестр минорных замечаний (схема 7)."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from arena_orchestrator.store import Store
 from support import BASE, REPO, StoreTestCase, TempDirTestCase, dump
 
 
-class TestFreshSchema6(TempDirTestCase):
-    def test_fresh_database_has_v6_schema_and_four_phase_statuses(self):
+class TestFreshCurrentSchema(TempDirTestCase):
+    def test_fresh_database_has_current_schema_and_four_phase_statuses(self):
         self.assertTrue(database.initialize(self.db))
-        self.assertEqual(database.SCHEMA_VERSION, 6)
+        self.assertEqual(database.SCHEMA_VERSION, 7)
         self.assertEqual(database.inspect(self.db), database.CURRENT)
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
             phase_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(phases)")}
             mission_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(missions)")}
             project_columns = {row[1]: row for row in conn.execute("PRAGMA table_info(projects)")}
@@ -64,7 +64,8 @@ class TestSchema5Migration(TempDirTestCase):
                     "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
                     " created_at, updated_at) VALUES ('m', 'p', 'goal', ?, 'sequential', 'completed', 'completed',"
                     " 'created', 'updated')", (BASE,))
-                # Получить fixture схемы 5 из текущей базы: убрать только объекты схемы 6.
+                # Получить fixture схемы 5 из текущей базы: убрать объекты схем 6 и 7.
+                conn.execute("DROP TABLE minor_remarks")
                 conn.execute("ALTER TABLE missions DROP COLUMN phase_id")
                 conn.execute("DROP TABLE phases")
                 conn.execute("ALTER TABLE projects DROP COLUMN operator_note")
@@ -81,9 +82,11 @@ class TestSchema5Migration(TempDirTestCase):
         self.assertEqual(Store(self.db).get_project("p")["name"], "Project")
         with closing(sqlite3.connect(self.db)) as conn:
             conn.row_factory = sqlite3.Row
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
             self.assertIsNotNone(conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone())
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'minor_remarks'").fetchone())
             for table, rows in original.items():
                 current = [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
                 self.assertEqual(len(current), len(rows))

@@ -246,7 +246,7 @@ def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
 
 
 def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tuple[str, ...], *,
-                   parallel: bool = False) -> dict[str, Any]:
+                   parallel: bool = False, minor_ids: Iterable[str] = ()) -> dict[str, Any]:
     template = {
         "type": "final_acceptance",
         **envelope,
@@ -263,6 +263,13 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         "critical_security_issues": _new_issues_template(concerns),
         "tool_feedback": [],
     }
+    minors = list(minor_ids)
+    if minors:
+        # Каждый открытый минор миссии обязан получить диспозицию на этой приёмке:
+        # пустых записей шаблон не содержит, поэтому пропуск невозможен молча.
+        template["minor_dispositions"] = [
+            {"issue": issue, "disposition": placeholder("fix_by_card | defer | dismiss"),
+             "basis": ""} for issue in minors]
     if parallel:
         # Явная интеграция: программа отдельные принятые SHA не собирает и не
         # проверяет отсутствие конфликтов по словам агентов.
@@ -686,7 +693,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             if critical else "rework требует хотя бы одно конкретное замечание в remarks"
         )
     return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues,
-            "unavailable_commits": unavailable}
+            "unavailable_commits": unavailable, "remarks": remarks}
 
 
 def read_executor_feedback(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
@@ -862,10 +869,11 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
                           concerns: tuple[str, ...], parallel: bool = False, has_code: bool = False,
                           base_sha: str | None = None,
                           accepted_code_shas: Iterable[str] = (),
-                          rejected_code_shas: Iterable[str] = ()) -> dict[str, Any]:
+                          rejected_code_shas: Iterable[str] = (),
+                          open_minor_ids: Iterable[str] = ()) -> dict[str, Any]:
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
-                 | extra_required, {"tool_feedback"}, "final_acceptance")
+                 | extra_required, {"tool_feedback", "minor_dispositions"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",
@@ -881,6 +889,7 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
     integration = _read_integration(payload, decision, parallel=parallel, has_code=has_code,
                                     base_sha=base_sha, accepted_code_shas=accepted_code_shas,
                                     rejected_code_shas=rejected_code_shas)
+    dispositions = _read_minor_dispositions(payload, list(open_minor_ids))
 
     if decision == "accept":
         if critical or open_issue_ids:
@@ -896,7 +905,52 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             )
     elif not remarks and not critical:
         raise ValidationError("reject требует хотя бы одно конкретное замечание в remarks")
-    return {"decision": decision, "critical": critical, **integration}
+    return {"decision": decision, "critical": critical, "minor_dispositions": dispositions,
+            **integration}
+
+
+MINOR_DISPOSITIONS = ("fix_by_card", "defer", "dismiss")
+
+
+def _read_minor_dispositions(payload: dict[str, Any],
+                             open_minor_ids: list[str]) -> list[dict[str, Any]]:
+    """Диспозиции миноров на финальной приёмке (D-11): ровно по одной на каждый
+    открытый минор миссии, без повторов и чужих id.
+
+    fix_by_card — минор исправит карточка; defer — отложен с обоснованием
+    (basis обязателен, минор остаётся открытым); dismiss — отклонён.
+    Покрытие требуется при любом решении приёмки: закрытие миссии не должно
+    молча терять миноры.
+    """
+    raw = payload.get("minor_dispositions", [])
+    by_issue: dict[str, dict[str, Any]] = {}
+    for index, item in enumerate(require_objects(raw, "minor_dispositions",
+                                                 {"issue", "disposition", "basis"})):
+        where = f"minor_dispositions[{index}]"
+        issue = item["issue"]
+        if not isinstance(issue, str) or not issue.strip():
+            raise ValidationError(f"{where}.issue: ожидается непустая строка")
+        if issue not in open_minor_ids:
+            raise ValidationError(
+                f"{where}.issue: минора {issue!r} нет среди открытых миноров этой миссии "
+                f"({', '.join(open_minor_ids) or 'открытых миноров нет'})")
+        if issue in by_issue:
+            raise ValidationError(f"minor_dispositions: минор {issue} указан дважды")
+        disposition = require_choice(item["disposition"], f"{where}.disposition", MINOR_DISPOSITIONS)
+        basis_raw = item["basis"]
+        basis = None
+        if basis_raw is not None and (not isinstance(basis_raw, str) or basis_raw.strip()):
+            basis = require_text(basis_raw, f"{where}.basis")
+        if disposition == "defer" and basis is None:
+            raise ValidationError(
+                f"{where}.basis: диспозиция defer требует обоснования отсрочки")
+        by_issue[issue] = {"issue": issue, "disposition": disposition, "basis": basis}
+    missing = [issue for issue in open_minor_ids if issue not in by_issue]
+    if missing:
+        raise ValidationError(
+            "minor_dispositions: финальная приёмка обязана дать диспозицию по каждому "
+            f"открытому минору миссии; нет для: {', '.join(missing)}")
+    return [by_issue[issue] for issue in open_minor_ids]
 
 
 # --- общие части проверок ---------------------------------------------------------------

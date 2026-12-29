@@ -83,7 +83,13 @@ _FILLERS = {
     "final_acceptance": lambda answer, prompt, verdict: {
         "decision": "accept", "remarks": [], "critical_security_issues": [],
         "card_reviews": [{**item, "result": "confirmed", "basis": "Проверил diff"}
-                         for item in answer["card_reviews"]]},
+                         for item in answer["card_reviews"]],
+        # Открытые миноры миссии (D-11) шаблон требует диспозиции по каждому;
+        # обычный путь проверки отклоняет их как некритичные.
+        **({"minor_dispositions": [{"issue": item["issue"], "disposition": "dismiss",
+                                     "basis": "Минор не блокирует приёмку"}
+                                    for item in answer["minor_dispositions"]]}
+           if "minor_dispositions" in answer else {})},
 }
 
 

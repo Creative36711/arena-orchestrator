@@ -22,7 +22,7 @@ from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, Unco
 from .files import can_publish, publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 BUSY_TIMEOUT_MS = 5000
 
 MISSING = "missing"
@@ -32,9 +32,11 @@ PREVIOUS = "previous"  # база версий 0.2.0 и 0.2.1: схема 2
 PREVIOUS3 = "previous3"  # база версий 0.3.x: схема 3
 PREVIOUS4 = "previous4"  # база версии 0.4.x: схема 4
 PREVIOUS5 = "previous5"  # база схемы 5: контекст ПК проекта
+PREVIOUS6 = "previous6"  # база схемы 6: фазы и привязка миссий к фазам
 CURRENT = "current"
 
-_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3", PREVIOUS4: "0.4", PREVIOUS5: "0.4"}
+_OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3", PREVIOUS4: "0.4", PREVIOUS5: "0.4",
+               PREVIOUS6: "0.4"}
 
 _LEGACY_COLUMNS = {
     "projects": {"id", "name", "repo_url", "created_at"},
@@ -206,6 +208,29 @@ _PHASE_SCHEMA = (
     "ALTER TABLE projects ADD COLUMN operator_note TEXT",
 )
 
+# Всё, что добавила версия 7: реестр минорных замечаний аудита (D-11). Замечание
+# из pass аудитора не блокирует карточку, но не теряется: финальный Reviewer
+# обязан дать по каждому открытому минору своей миссии диспозицию (исправить
+# карточкой / отложить с обоснованием / отклонить).
+_MINOR_SCHEMA = (
+    """
+    CREATE TABLE minor_remarks (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        number INTEGER NOT NULL,
+        mission_id TEXT NOT NULL REFERENCES missions(id),
+        card_id TEXT,
+        step_id TEXT NOT NULL REFERENCES steps(id),
+        text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'fixed', 'dismissed')),
+        resolved_step_id TEXT REFERENCES steps(id),
+        basis TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, number),
+        CHECK ((status = 'open') = (resolved_step_id IS NULL))
+    )
+    """,
+)
+
 
 def default_db_path() -> Path:
     """Путь по умолчанию — вне репозитория программы.
@@ -270,6 +295,8 @@ def _identify(conn: sqlite3.Connection, path: Path) -> str:
             return PREVIOUS4
         if version == 5:
             return PREVIOUS5
+        if version == 6:
+            return PREVIOUS6
         raise DatabaseFileError(
             f"{path}: база создана другой версией программы (схема {version}, поддерживается "
             f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
@@ -328,7 +355,7 @@ def initialize(path: Path) -> bool:
         created = not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
         if created:
             for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS, *_PC_COLUMNS,
-                              *_PHASE_SCHEMA):
+                              *_PHASE_SCHEMA, *_MINOR_SCHEMA):
                 conn.execute(statement)
             _mark(conn)
     if not created:
@@ -369,23 +396,28 @@ def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
             ready.append(_back_up(path, state))
             if state == LEGACY:
                 stopped = _upgrade_from_0_1_0(conn)
-                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA):
+                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS:
                 stopped = []
-                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA):
+                for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA,
+                                  *_MINOR_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS3:  # типы проблем уже записаны, неясных задним числом не появляется
                 stopped = []
-                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA):
+                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS4:  # не хватает контекста ПК проекта и схемы фаз
                 stopped = []
-                for statement in (*_PC_COLUMNS, *_PHASE_SCHEMA):
+                for statement in (*_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA):
                     conn.execute(statement)
-            else:  # PREVIOUS5: не хватает только фаз и примечания оператора
+            elif state == PREVIOUS5:  # не хватает фаз, примечания оператора и реестра миноров
                 stopped = []
-                for statement in _PHASE_SCHEMA:
+                for statement in (*_PHASE_SCHEMA, *_MINOR_SCHEMA):
+                    conn.execute(statement)
+            else:  # PREVIOUS6: не хватает только реестра минорных замечаний
+                stopped = []
+                for statement in _MINOR_SCHEMA:
                     conn.execute(statement)
             _mark(conn)
             unclear = _unclear_issues(conn) if state in (LEGACY, PREVIOUS) else {}

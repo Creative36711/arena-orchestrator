@@ -115,6 +115,10 @@ class Transition:
     # blocked не выдаёт промпты и не принимает ответы до resume владельца;
     # тот же открытый шаг и счётчики продолжают работу после resume.
     blocked: bool = False
+    # Тексты минорных замечаний pass аудитора (D-11): store регистрирует их
+    # в minor_remarks с номерами minor-N в той же транзакции. Только pass:
+    # rework-замечания идут прежним потоком remark-N/resolved_remarks.
+    minor_remarks: list[str] = field(default_factory=list)
     opened_issues: list[dict[str, str]] = field(default_factory=list)
     closed_issues: dict[str, str] = field(default_factory=dict)
     stop_kind: str | None = None
@@ -182,7 +186,8 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
     if step["stage"] == FEEDBACK:
         return answers.feedback_resolution_template(envelope)
     return answers.final_template(envelope, _card_ids(view), possible_concerns(view),
-                                  parallel=is_parallel(view))
+                                  parallel=is_parallel(view),
+                                  minor_ids=_ids(view.get("open_minors", [])))
 
 
 # --- решения по стадиям ----------------------------------------------------------------
@@ -322,8 +327,8 @@ def _decide_auditor(view: dict[str, Any], payload: dict[str, Any]) -> Transition
     if audit["verdict"] == "pass":
         if record["number"] < record["total"]:
             return Transition(**common, stage=EXECUTOR, card_index=record["number"], attempt=1,
-                              clarifications_used=0)
-        return Transition(**common, stage=FINAL)
+                              clarifications_used=0, minor_remarks=audit["remarks"])
+        return Transition(**common, stage=FINAL, minor_remarks=audit["remarks"])
 
     if audit["verdict"] == "rework":
         if step["attempt"] >= MAX_ATTEMPTS:
@@ -377,8 +382,10 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
 def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     final = answers.read_final_acceptance(payload, card_ids=_card_ids(view),
                                           open_issue_ids=_ids(view["open_issues"]),
-                                          concerns=possible_concerns(view))
+                                          concerns=possible_concerns(view),
+                                          open_minor_ids=_ids(view.get("open_minors", [])))
     details = {"decision": final["decision"], "sha": view["mission"]["result_sha"]}
+    _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
     return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
@@ -471,9 +478,9 @@ def _decide_auditor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> T
         others_done = all(item["accepted"] is not None
                           for item in view["cards"] if item is not record)
         if others_done:
-            return Transition(**common, stage=FINAL)
+            return Transition(**common, stage=FINAL, minor_remarks=audit["remarks"])
         # Следующие шаги Store откроет карточкам, чьи зависимости теперь выполнены.
-        return Transition(**common, stage=EXECUTOR)
+        return Transition(**common, stage=EXECUTOR, minor_remarks=audit["remarks"])
 
     if audit["verdict"] == "rework":
         if step["attempt"] >= MAX_ATTEMPTS:
@@ -537,10 +544,12 @@ def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Tra
         concerns=possible_concerns(view), parallel=True,
         has_code=any(record["card"]["code_change"] for record in view["cards"]),
         base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code,
-        rejected_code_shas=[item["sha"] for item in rejected_commits(view)])
+        rejected_code_shas=[item["sha"] for item in rejected_commits(view)],
+        open_minor_ids=_ids(view.get("open_minors", [])))
     details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
                "integrated_sha": final.get("integrated_sha"),
                "integration_basis": final.get("integration_basis")}
+    _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
     return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
@@ -856,6 +865,12 @@ def _require_new_commit(view: dict[str, Any], sha: str) -> None:
 
 def _ids(items: list[dict[str, Any]]) -> list[str]:
     return [item["id"] for item in items]
+
+
+def _minor_details(details: dict[str, Any], final: dict[str, Any]) -> None:
+    """Диспозиции миноров — в детали события; пустой список событие не меняет."""
+    if final.get("minor_dispositions"):
+        details["minor_dispositions"] = final["minor_dispositions"]
 
 
 def _card_ids(view: dict[str, Any]) -> list[str]:

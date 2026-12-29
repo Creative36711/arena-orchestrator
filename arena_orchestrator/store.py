@@ -516,9 +516,12 @@ class Store:
             project_labels = _project_session_label_bindings(conn, project_id)
             pending = [record for record in feedback
                        if record["severity"] == CRITICAL and record["status"] != "resolved"]
+            open_minors = conn.execute(
+                "SELECT COUNT(*) FROM minor_remarks WHERE project_id = ? AND status = 'open'",
+                (project_id,)).fetchone()[0]
             if mission is None:
                 result = {"project": project, "mission": None, "security_issues": issues,
-                          "session_labels": project_labels,
+                          "session_labels": project_labels, "open_minors": open_minors,
                           "next_action": "Миссий ещё не было. Первую начинает владелец командой new-mission."}
             else:
                 position = _position(conn, mission["id"])
@@ -528,8 +531,10 @@ class Store:
                     next_action = f"{next_action} {process.open_after_end(mission['stage'], open_ids)}"
                 mission_labels = _project_session_label_bindings(conn, project_id, mission_id=mission["id"])
                 result = {"project": project,
-                          "mission": {**position, **_progress(conn, mission), "session_labels": mission_labels},
-                          "security_issues": issues, "session_labels": project_labels, "next_action": next_action}
+                          "mission": {**position, **_progress(conn, mission), "session_labels": mission_labels,
+                                      "open_minors": open_minors},
+                          "security_issues": issues, "session_labels": project_labels,
+                          "next_action": next_action}
             if pending:
                 result["next_action"] += (
                     " Критичные замечания об инструментах этого проекта требуют разбора: "
@@ -1259,9 +1264,19 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
             (step["id"], view["result"]["sha"], basis, now(), project_id, _issue_number(issue_id)))
         actually_closed.append(issue_id)
 
+    # D-11: замечания pass аудитора регистрируются минорами в реестре проекта,
+    # а диспозиции финальной приёмки применяются к реестру — всё в той же
+    # транзакции, что ответ и переход.
+    registered_minors: list[str] = []
+    if transition.event == "auditor_pass" and transition.minor_remarks:
+        registered_minors = _register_minors(conn, view, transition.minor_remarks)
+    if transition.event == "final_acceptance_applied":
+        _apply_minor_dispositions(conn, view, transition.details.get("minor_dispositions", []))
+
     if process.is_parallel(view):
         return _advance_parallel(conn, view, transition, opened, actually_closed, already_closed,
-                                 feedback_links, feedback, phase=phase)
+                                 feedback_links, feedback, phase=phase,
+                                 minor_remarks=registered_minors)
 
     changes: dict[str, Any] = {
         "stage": transition.stage,
@@ -1312,6 +1327,8 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         details["tool_feedback_links"] = feedback_links
     if transition.blocked:
         details["blocked"] = True
+    if registered_minors:
+        details["minor_remarks"] = registered_minors
     if transition.stop_kind:
         details.update(stop_kind=transition.stop_kind, stop_reason=transition.stop_reason)
     _add_event(conn, project_id, mission_id, transition.event, step["stage"], transition.stage, details,
@@ -1328,6 +1345,7 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         **({"warning": warning} if warning else {}),
         "opened_security_issues": opened,
         "closed_security_issues": list(transition.closed_issues),
+        **({"minor_remarks": registered_minors} if registered_minors else {}),
         **({"tool_feedback": [link["id"] for link in feedback_links],
             "tool_feedback_links": feedback_links} if feedback else {}),
         **_position(conn, mission_id),
@@ -1337,7 +1355,8 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
 def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
                         opened: list[str], actually_closed: list[str], already_closed: list[str],
                         feedback_links: list[dict[str, str | None]],
-                        feedback: list[dict[str, str]], *, phase: dict[str, Any] | None = None) -> dict[str, Any]:
+                        feedback: list[dict[str, str]], *, phase: dict[str, Any] | None = None,
+                        minor_remarks: list[str] | None = None) -> dict[str, Any]:
     """Параллельный переход: следующий шаг открывается карточке-субъекту, а pass —
     ещё и карточкам, чьи зависимости выполнены. Счётчики миссии не трогаются:
     попытка и разъяснения у каждой карточки свои и выводятся из её шагов."""
@@ -1412,6 +1431,8 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         details["already_closed_security_issues"] = already_closed
     if cancelled_ids:
         details["cancelled_step_ids"] = cancelled_ids
+    if minor_remarks:
+        details["minor_remarks"] = minor_remarks
     if feedback:
         details["tool_feedback"] = [link["id"] for link in feedback_links]
         details["tool_feedback_links"] = feedback_links
@@ -1435,6 +1456,7 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         **({"warning": warning} if warning else {}),
         "opened_security_issues": opened,
         "closed_security_issues": actually_closed,
+        **({"minor_remarks": minor_remarks} if minor_remarks else {}),
         "next_step_ids": next_step_ids,
         **({"already_closed_security_issues": already_closed} if already_closed else {}),
         **({"tool_feedback": [link["id"] for link in feedback_links],
@@ -1650,6 +1672,61 @@ def _type_report(conn: sqlite3.Connection, project_id: str, before: dict[str, An
 
 def _issue_number(issue_id: str) -> int:
     return int(issue_id.removeprefix("sec-"))
+
+
+def _minor_number(minor_id: str) -> int:
+    return int(minor_id.removeprefix("minor-"))
+
+
+def _register_minors(conn: sqlite3.Connection, view: dict[str, Any],
+                     texts: list[str]) -> list[str]:
+    """Зарегистрировать минорные замечания pass аудитора (D-11).
+
+    Номера minor-N — проектные, как sec-N: COUNT(*)+1 внутри IMMEDIATE-транзакции
+    ответа. Минор не блокирует карточку: запись только в реестре проекта.
+    """
+    project_id = view["project"]["id"]
+    number = conn.execute("SELECT COUNT(*) FROM minor_remarks WHERE project_id = ?",
+                          (project_id,)).fetchone()[0]
+    card_id = view["current"]["card"]["id"] if view["current"] else None
+    registered = []
+    for text in texts:
+        number += 1
+        conn.execute(
+            "INSERT INTO minor_remarks (project_id, number, mission_id, card_id, step_id, text,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project_id, number, view["mission"]["id"], card_id, view["step"]["id"], text, now()))
+        registered.append(f"minor-{number}")
+    return registered
+
+
+def _apply_minor_dispositions(conn: sqlite3.Connection, view: dict[str, Any],
+                              dispositions: list[dict[str, Any]]) -> None:
+    """Применить диспозиции финальной приёмки к реестру миноров (D-11).
+
+    fix_by_card и dismiss закрывают минор (resolved_step_id — этот шаг приёмки);
+    defer оставляет минор открытым с сохранённым основанием отсрочки.
+    Проверка покрытия — process/answers; здесь только запись, и каждая строка
+    обязана обновиться ровно одна (иначе транзакция целиком откатывается).
+    """
+    if not dispositions:
+        return
+    project_id, mission_id = view["project"]["id"], view["mission"]["id"]
+    for item in dispositions:
+        number = _minor_number(item["issue"])
+        if item["disposition"] == "defer":
+            cursor = conn.execute(
+                "UPDATE minor_remarks SET basis = ? WHERE project_id = ? AND number = ?"
+                " AND mission_id = ? AND status = 'open'",
+                (item["basis"], project_id, number, mission_id))
+        else:
+            cursor = conn.execute(
+                "UPDATE minor_remarks SET status = ?, resolved_step_id = ?, basis = ?"
+                " WHERE project_id = ? AND number = ? AND mission_id = ? AND status = 'open'",
+                ("fixed" if item["disposition"] == "fix_by_card" else "dismissed",
+                 view["step"]["id"], item["basis"], project_id, number, mission_id))
+        if cursor.rowcount != 1:
+            raise StateError(f"minor_dispositions: минор {item['issue']} не обновлён")
 
 
 def _update_mission(conn: sqlite3.Connection, mission_id: str, **changes: Any) -> None:
@@ -2448,6 +2525,12 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "cards": records,
         "current": None if step["card_index"] is None else records[step["card_index"]],
         "result": results.get(step["audited_step_id"]),
+        "open_minors": [
+            {"id": f"minor-{row['number']}", "number": row["number"],
+             "card_id": row["card_id"], "text": row["text"]}
+            for row in conn.execute(
+                "SELECT number, card_id, text FROM minor_remarks"
+                " WHERE mission_id = ? AND status = 'open' ORDER BY number", (mission["id"],))],
         "open_issues": [issue for issue in issues if issue["status"] == "open"],
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
         "tool_feedback": _feedback_records(conn, mission["project_id"], lang=lang),

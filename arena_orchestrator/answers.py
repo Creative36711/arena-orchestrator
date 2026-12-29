@@ -101,6 +101,9 @@ def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> di
         "type": "mission_proposal",
         **envelope,
         "goal": placeholder("mission goal from the owner's request, without widening it"),
+        # null — legacy-план v1; список критериев миссии c1…cn включает proposal v2
+        # и обязательные поля карточек (см. read_proposal).
+        "criteria": None,
         # null — явный отказ от новой фазы; объект phase создаёт её при применении proposal.
         "phase": None,
         "cards": [card],
@@ -233,27 +236,49 @@ def read_envelope(payload: Any) -> dict[str, str]:
     }
 
 
+_CARD_BASE_FIELDS = {"id", "title", "description", "criteria", "code_change"}
+_CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files"}
+_CARD_V2_OPTIONAL = {"commands", "cost", "risk"}
+
+
 def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
     # phase необязателен для старых ответов: отсутствующий блок и null не создают
     # новую фазу и не сбрасывают уже заданную привязку; у legacy-миссии она остаётся NULL.
     # Объект проходит те же проверки, что phase-create.
-    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase"}, "mission_proposal")
+    #
+    # Proposal v2 включается верхнеуровневым блоком criteria (критерии миссии
+    # c1…cn); отсутствующий блок или null — legacy v1 по прежним правилам.
+    # Валидация слоем 1 при применении proposal: каждая карточка v2 обязана
+    # объявить covers, negative_case, allowed_paths и context_files; все
+    # критерии миссии должны быть покрыты хотя бы одной карточкой, иначе отказ
+    # называет непокрытые критерии. Проверка идёт до _advance и внутри той же
+    # транзакции, что и применение, поэтому невалидное поле оставит базу без
+    # изменений. Поля карточек v2 сохраняются в cards_json как есть после
+    # проверки формы; их исполнение (allowed_paths у executor-ответа, команды
+    # и роли) — следующие карточки Этапа 2, здесь не добавляются.
+    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria"},
+                 "mission_proposal")
     goal = require_text(payload["goal"], "goal")
     phase = None
     if payload.get("phase") is not None:
         phase = phase_specification(payload["phase"], source="phase", field_prefix="phase.")
+    mission_criteria = None
+    if payload.get("criteria") is not None:
+        mission_criteria = _read_mission_criteria(payload["criteria"])
     if not isinstance(payload["cards"], list):
         raise ValidationError("cards: ожидается список объектов")
     raw_cards = payload["cards"]
     if not raw_cards:
         raise ValidationError("cards: ожидается хотя бы одна карточка")
+    v2 = mission_criteria is not None
+    required = _CARD_BASE_FIELDS | (_CARD_V2_REQUIRED if v2 else set())
+    optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
     cards = []
     for index, card in enumerate(raw_cards):
         where = f"cards[{index}]"
         # depends_on необязателен для совместимости: старые ответы его не содержат
         # и означают отсутствие зависимостей. Режим миссии проверяет process.
-        require_keys(card, {"id", "title", "description", "criteria", "code_change"},
-                     {"depends_on"}, where)
+        require_keys(card, required, optional, where)
         parsed = {
             "id": require_id(card["id"], f"{where}.id"),
             "title": require_line(card["title"], f"{where}.title"),
@@ -263,10 +288,90 @@ def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
         }
         if "depends_on" in card:
             parsed["depends_on"] = _read_depends_on(card["depends_on"], where, parsed["id"])
+        if v2:
+            parsed["covers"] = _read_covers(card["covers"], f"{where}.covers")
+            parsed["negative_case"] = require_text(card["negative_case"], f"{where}.negative_case")
+            parsed["allowed_paths"] = _read_paths(card["allowed_paths"], f"{where}.allowed_paths",
+                                                  allow_empty=not parsed["code_change"])
+            parsed["context_files"] = _read_paths(card["context_files"], f"{where}.context_files",
+                                                  allow_empty=True)
+            if "commands" in card:
+                parsed["commands"] = require_texts(card["commands"], f"{where}.commands",
+                                                   allow_empty=True)
+            if "cost" in card:
+                parsed["cost"] = require_text(card["cost"], f"{where}.cost")
+            if "risk" in card:
+                parsed["risk"] = require_text(card["risk"], f"{where}.risk")
         cards.append(parsed)
     _require_unique([card["id"] for card in cards], "cards: id карточек")
     _require_valid_dependencies(cards)
-    return {"goal": goal, "cards": cards, "phase": phase}
+    if mission_criteria is not None:
+        _require_criterion_coverage(cards, mission_criteria)
+    return {"goal": goal, "cards": cards, "phase": phase, "criteria": mission_criteria}
+
+
+def _read_mission_criteria(value: Any) -> list[dict[str, str]]:
+    """Критерии миссии v2: объекты {id: c1…, text} или строки (id по позиции)."""
+    if not isinstance(value, list) or not value:
+        raise ValidationError(
+            "criteria: ожидается непустой список критериев миссии c1…cn — "
+            "объекты {\"id\": \"c1\", \"text\": \"…\"} или строки критериев")
+    parsed = []
+    for index, item in enumerate(value):
+        where = f"criteria[{index}]"
+        if isinstance(item, str):
+            parsed.append({"id": f"c{index + 1}", "text": require_text(item, where)})
+        elif isinstance(item, dict):
+            require_keys(item, {"id", "text"}, set(), where)
+            criterion_id = require_id(item["id"], f"{where}.id")
+            _require_mission_criterion_id(criterion_id, f"{where}.id")
+            parsed.append({"id": criterion_id, "text": require_text(item["text"], f"{where}.text")})
+        else:
+            raise ValidationError(
+                f"{where}: ожидается объект {{\"id\": \"c1\", \"text\": \"…\"}} или строка критерия миссии")
+    _require_unique([item["id"] for item in parsed], "criteria: id критериев миссии")
+    return parsed
+
+
+def _require_mission_criterion_id(value: str, field: str) -> None:
+    digits = value[1:] if value.startswith("c") else ""
+    if not digits.isdigit() or not digits or str(int(digits)) != digits or int(digits) < 1:
+        raise ValidationError(f"{field}: ожидается идентификатор вида c1, c2, … (буква c и номер от 1)")
+
+
+def _read_covers(value: Any, field: str) -> list[str]:
+    covers = _read_paths(value, field, allow_empty=False)
+    for index, item in enumerate(covers):
+        require_id(item, f"{field}[{index}]")
+    return covers
+
+
+def _read_paths(value: Any, field: str, *, allow_empty: bool) -> list[str]:
+    """Список путей/строк в одну строку без повторов (allowed_paths, context_files, covers)."""
+    if not isinstance(value, list) or (not value and not allow_empty):
+        raise ValidationError(
+            f"{field}: ожидается {'список' if allow_empty else 'непустой список'} строк")
+    items = [require_line(item, f"{field}[{index}]").strip() for index, item in enumerate(value)]
+    _require_unique(items, field)
+    return items
+
+
+def _require_criterion_coverage(cards: list[dict[str, Any]], criteria: list[dict[str, str]]) -> None:
+    """Слой 1: covers ссылаются на существующие критерии, все критерии покрыты."""
+    known = {item["id"] for item in criteria}
+    covered: set[str] = set()
+    for card in cards:
+        unknown = [criterion_id for criterion_id in card["covers"] if criterion_id not in known]
+        if unknown:
+            raise ValidationError(
+                f"cards: карточка {card['id']} в covers ссылается на отсутствующие "
+                f"критерии миссии: {', '.join(unknown)}")
+        covered.update(card["covers"])
+    uncovered = [item["id"] for item in criteria if item["id"] not in covered]
+    if uncovered:
+        raise ValidationError(
+            f"criteria: критерии миссии без покрытия карточками (covers): {', '.join(uncovered)}. "
+            "Непокрытый критерий план не принимает: укажите его в covers хотя бы одной карточки.")
 
 
 def _read_depends_on(value: Any, where: str, own_id: str) -> list[str]:

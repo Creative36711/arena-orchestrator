@@ -4,6 +4,7 @@
   "mission_id": "<<ЗАПОЛНИ: id of the mission from the prompt>>",
   "step_id": "<<ЗАПОЛНИ: step_id from the prompt>>",
   "goal": "<<ЗАПОЛНИ: mission goal from the owner's request, without widening it>>",
+  "criteria": null,
   "phase": null,
   "cards": [
     {

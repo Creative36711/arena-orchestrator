@@ -172,9 +172,12 @@ def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
             f"depends_on: карточки {', '.join(declared)} объявляют зависимости, но миссия не параллельная. "
             "Параллельный режим включается владельцем явно при создании миссии (new-mission --parallel); "
             "в последовательной миссии зависимости не выполняются и карточка получила бы промпт молча не тогда")
+    details = {"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]]}
+    if proposal.get("criteria"):
+        details["criteria"] = proposal["criteria"]
     return Transition(
         event="mission_proposal_applied", stage=EXECUTOR,
-        details={"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]]},
+        details=details,
         card_index=0, attempt=1, clarifications_used=0, proposal=proposal,
         warning=_plan_warning(proposal["cards"], view["open_issues"]),
     )
@@ -285,6 +288,8 @@ def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
             if card.get("depends_on")}
     details = {"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]],
                "execution_mode": PARALLEL_MODE}
+    if proposal.get("criteria"):
+        details["criteria"] = proposal["criteria"]
     if deps:
         details["depends_on"] = deps
     return Transition(

@@ -92,6 +92,16 @@ _PHASE_PROPOSAL = (
     "the project's open phase; gates for an existing phase and version cannot be changed silently.\n"
 )
 
+_PROPOSAL_V2 = (
+    "Optional mission criteria (proposal v2): leave \"criteria\": null (or omit it) for a legacy v1\n"
+    "plan. To use v2, replace null with a non-empty list of mission criteria c1, c2, … as objects\n"
+    "{\"id\": \"c1\", \"text\": \"...\"}. Then every card must also declare \"covers\" (a non-empty list\n"
+    "of those ids), \"negative_case\" (text), \"allowed_paths\" (a list of path strings; non-empty for\n"
+    "a code card) and \"context_files\" (a list, possibly empty); \"commands\" (a list of strings),\n"
+    "\"cost\" and \"risk\" (declared strings) are optional when present. Validation layer 1 refuses a\n"
+    "plan with an uncovered mission criterion by naming it, and leaves the database unchanged.\n"
+)
+
 _ASK_FOR_DETAILS = (
     "If the description of the problem is too thin to check it, do not guess and do not\n"
     "return JSON: ask the owner for the output of `history --issue <id> --for-auditor`. It\n"
@@ -142,6 +152,7 @@ def _proposal(view: dict[str, Any]) -> list[str]:
         _DATA_NOTE,
         _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"]),
         _PHASE_PROPOSAL,
+        _PROPOSAL_V2,
         ("Split this request into cards and state the dependencies between them. Independent cards run\n"
          "at the same time by different agents. Do not invent another task and do not widen the request.\n"
          "If it is unclear or impossible, do not return JSON: ask the owner a question in plain text."

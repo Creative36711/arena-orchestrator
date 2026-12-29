@@ -1,0 +1,4 @@
+# Preserve the source documents byte-for-byte on every platform.
+PLAN.md -text
+PROCESS-CORE.md -text
+DECISIONS.md -text

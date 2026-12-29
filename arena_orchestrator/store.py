@@ -674,6 +674,8 @@ class Store:
                 "prompt": build_prompt(view),
                 "project_id": project_id,
                 "project_name": view["project"]["name"],
+                "access_mode": view["project"].get("access_mode"),
+                "host_name": view["project"].get("host_name"),
                 "mission_id": mission["id"],
                 "step_id": step["id"],
                 "step_number": step["number"],

@@ -10,7 +10,9 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -418,10 +420,19 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         if data["attempt"] is not None:
             work += f"; попытка {data['attempt']}"
         lines.append(work)
+    starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. "
+               f"Открой файл «{target}» — там полный технический промпт для тебя.")
+    if str(data.get("access_mode") or "").strip().casefold() == "through the bridge":
+        pc = f"ПК «{data['host_name']}»" if data.get("host_name") else "ПК владельца"
+        starter += (
+            f" Доступ к {pc} — через мост https://github.com/Creative36711/supabase-local-bridge. "
+            "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
+            "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
+        )
     lines += [
         chat,
         "Стартовая фраза для чата:",
-        f"Ты — {role} у оркестратора, шаг {data['step_id']}. Открой файл «{target}» — там полный технический промпт для тебя.",
+        starter,
         "Выполни его точно и верни один JSON-объект ответа.",
         f"Полный технический промпт: {target}",
         "Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.",
@@ -434,7 +445,7 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
 
 
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
-    """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C или паузы миссии.
+    """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C, SIGTERM или паузы миссии.
 
     Применённый ответ уходит в соседнюю applied/ с файлом результата, отклонённый —
     в rejected/ с файлом точной ошибки; повтор уже применённого ответа отмечает
@@ -443,16 +454,27 @@ def watch_loop(store: Store, db_path: Path, interval: float) -> str:
     """
     if not math.isfinite(interval) or interval <= 0:
         raise ValidationError("interval: укажите положительное число секунд между проверками inbox.")
-    base = db_path.absolute().parent
-    inbox, applied, rejected = base / "inbox", base / "applied", base / "rejected"
-    for directory in (inbox, applied, rejected):
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise ValidationError(f"Не удалось создать папку {directory}: {exc.strerror or exc}.") from exc
-    print(f"Watch: inbox {inbox}; применённые — {applied}, отклонённые — {rejected}. "
-          "Остановка — Ctrl+C.", flush=True)
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        handled = [signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):  # Windows: управляемый Ctrl+Break от другого процесса.
+            handled.append(signal.SIGBREAK)
+        for number in handled:
+            handler = signal.getsignal(number)
+            if handler is not None:  # Неизвестный Python обработчик нельзя восстановить.
+                previous[number] = handler
     try:
+        for number in previous:
+            signal.signal(number, signal.default_int_handler)
+        base = db_path.absolute().parent
+        inbox, applied, rejected = base / "inbox", base / "applied", base / "rejected"
+        for directory in (inbox, applied, rejected):
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ValidationError(f"Не удалось создать папку {directory}: {exc.strerror or exc}.") from exc
+        print(f"Watch: inbox {inbox}; применённые — {applied}, отклонённые — {rejected}. "
+              "Остановка — Ctrl+C.", flush=True)
         while True:
             if store.has_paused_mission():
                 return "Миссия приостановлена: watch остановлен, приёмка в паузе не работает."
@@ -461,6 +483,9 @@ def watch_loop(store: Store, db_path: Path, interval: float) -> str:
             time.sleep(interval)
     except KeyboardInterrupt:
         return "Watch остановлен (Ctrl+C)."
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def process_inbox_once(store: Store, inbox: Path) -> list[str]:
@@ -539,10 +564,11 @@ def _unique_path(directory: Path, name: str) -> Path:
 def _move_without_overwrite(source: Path, destination: Path) -> None:
     """Перенести файл, не затирая чужой: publish отказывает занятому имени сам."""
     if publish(source, destination):
-        os.remove(source)
+        if os.name != "nt":  # На Windows rename уже убрал исходное имя; на POSIX осталась ссылка.
+            os.remove(source)
         return
-    # Жёстких ссылок на этом диске нет: destination только что проверен свободным.
-    os.replace(source, destination)
+    # Проверка свободного имени не защищает от гонки: replace мог бы затереть чужой файл.
+    raise OSError("Перенос без перезаписи невозможен: на этом диске нет жёстких ссылок.")
 
 
 def _inventory(data: dict[str, Any]) -> str:

@@ -158,6 +158,30 @@ class TestFeedbackChannel(FeedbackCase):
         self.apply_resolution(answer="Документацию не трогаем.")
         self.assertEqual(self.stage(), "awaiting_executor")
 
+    def test_scope_revise_must_preserve_old_paths_and_widen(self):
+        """remark-1 аудита попытки 1: revised scope только из запрошенного пути
+        (['docs/guide.md'] при прежнем ['widget.py']) отклоняется: расширение —
+        строгое надмножество прежнего scope, а не его замена."""
+        self.start_v2(("widget.py",))
+        self.apply_blocking_feedback(kind="scope_request", message="Нужна документация",
+                                     requested_paths=["docs/guide.md"])
+        replaced = self.resolution_payload(
+            resolution="revise_card", answer="Заменяю scope.",
+            card=v2_card(("docs/guide.md",)))
+        self.assert_answer_refused(replaced, "отбросила прежние пути", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_feedback")
+
+        # Тот же набор без расширения (прежний путь сохранён, нового нет) — тоже отказ.
+        unchanged = self.resolution_payload(
+            resolution="revise_card", answer="Оставляю scope.",
+            card=v2_card(("widget.py",)))
+        self.assert_answer_refused(unchanged, "scope_request просил", ValidationError)
+
+        # Надмножество прежнего с запрошенным путём принимается.
+        self.apply_resolution(resolution="revise_card", answer="Расширяю scope.",
+                              card=v2_card(("widget.py", "docs/guide.md")))
+        self.assertEqual(self.stage(), "awaiting_executor")
+
     def test_second_revise_card_is_refused(self):
         self.start_v2(("widget.py",))
         self.apply_blocking_feedback(message="Первый вопрос")

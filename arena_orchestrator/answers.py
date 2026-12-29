@@ -811,7 +811,11 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
                 "card: resolution revise_card обязан вернуть полную новую версию карточки")
         revised = _read_revised_card(payload["card"], card)
         if pending_feedback and pending_feedback.get("kind") == "scope_request":
+            # Расширение scope — строгое надмножество прежнего: запрошенные пути
+            # присутствуют, ни один прежний путь не отброшен, и набор стал шире.
+            # Замена scope на запрошенный путь (старый путь потерян) — отказ.
             allowed = {_normalize_repo_path(path) for path in revised.get("allowed_paths") or []}
+            previous = {_normalize_repo_path(path) for path in card.get("allowed_paths") or []}
             missing = [path for path in pending_feedback.get("requested_paths") or []
                        if _normalize_repo_path(path) not in allowed]
             if missing:
@@ -819,6 +823,16 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
                     "card.allowed_paths: scope_request просил пути "
                     f"{pending_feedback.get('requested_paths')}, но новая версия их не расширила "
                     f"до требуемых: отсутствуют {missing}")
+            dropped = sorted(previous - allowed)
+            if dropped:
+                raise ValidationError(
+                    "card.allowed_paths: scope_request расширяет scope, а не заменяет его: "
+                    f"новая версия отбросила прежние пути {dropped}; прежний scope "
+                    f"{sorted(previous)} обязан сохраниться целиком")
+            if len(allowed) <= len(previous):
+                raise ValidationError(
+                    "card.allowed_paths: scope_request обязан расширить scope: новый набор "
+                    f"{sorted(allowed)} не шире прежнего {sorted(previous)}")
         resolved["card"] = revised
     elif payload.get("card") is not None:
         raise ValidationError(

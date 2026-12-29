@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import unittest
 
+from arena_orchestrator.answers import _path_allowed
 from arena_orchestrator.errors import ValidationError
 from support import BASE, REPO, StoreTestCase, card, fill
 
@@ -60,6 +61,38 @@ class TestAllowedPaths(StoreTestCase):
         self.assert_answer_refused(payload, "allowed_paths", ValidationError)
         self.assertEqual(self.stage(), "awaiting_executor")
 
+    def test_parent_segment_escape_against_directory_entry_is_refused(self):
+        self.start_v2(["docs"])
+        payload = self.executor_answer(["docs/../secret.py"])
+
+        self.assert_answer_refused(payload, "docs/../secret.py", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_parent_segment_escape_against_glob_is_refused(self):
+        self.start_v2(["docs/**"])
+
+        forward = self.executor_answer(["docs/../secret.py"])
+        self.assert_answer_refused(forward, "docs/../secret.py", ValidationError)
+
+        backslash = self.executor_answer(["docs\\..\\secret.py"])
+        self.assert_answer_refused(backslash, "docs\\..\\secret.py", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_leading_parent_segment_is_refused_even_against_wildcard(self):
+        self.start_v2(["**"])
+        payload = self.executor_answer(["docs/../../secret.py"])
+
+        self.assert_answer_refused(payload, "docs/../../secret.py", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_dot_segments_resolving_inside_scope_are_accepted(self):
+        self.start_v2(["docs/**"])
+
+        applied = self.store.apply_result(
+            self.executor_answer(["docs/sub/../file.py", "docs/./other.py"]))
+        self.assertTrue(applied["applied"])
+        self.assertEqual(self.stage(), "awaiting_auditor")
+
     def test_legacy_v1_card_without_allowed_paths_keeps_old_rules(self):
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
         self.store.apply_result(fill(self.store.next_prompt("proj-a"), cards=[card()]))
@@ -68,6 +101,24 @@ class TestAllowedPaths(StoreTestCase):
 
         applied = self.store.apply_result(self.executor_answer(["widget.py"]))
         self.assertTrue(applied["applied"])
+
+
+class TestPathAllowedDotSegments(unittest.TestCase):
+    """Прямой пробник сопоставления: резолв `.`/`..` в файлах и в паттернах."""
+
+    def test_parent_segment_escape_is_outside_directory_and_glob(self):
+        self.assertFalse(_path_allowed("docs/../secret.py", ["docs"]))
+        self.assertFalse(_path_allowed("docs/../secret.py", ["docs/**"]))
+        self.assertFalse(_path_allowed("docs\\..\\secret.py", ["docs/**"]))
+
+    def test_dot_segments_resolving_inside_scope_stay_allowed(self):
+        self.assertTrue(_path_allowed("docs/sub/../file.py", ["docs/**"]))
+        self.assertTrue(_path_allowed("docs/./file.py", ["docs"]))
+
+    def test_pattern_dot_segments_are_resolved_before_matching(self):
+        self.assertTrue(_path_allowed("docs/file.py", ["docs/./**"]))
+        self.assertTrue(_path_allowed("docs/process/PLAN.md", ["docs/sub/../process"]))
+        self.assertFalse(_path_allowed("outside/file.py", ["../outside/**"]))
 
 
 if __name__ == "__main__":

@@ -467,9 +467,11 @@ def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> No
 
 def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
     normalized = _normalize_repo_path(path)
+    if normalized == ".." or normalized.startswith("../"):
+        return False
     for raw_pattern in allowed_paths:
         pattern = _normalize_repo_path(raw_pattern)
-        if not pattern:
+        if not pattern or pattern == ".." or pattern.startswith("../"):
             continue
         if pattern == "**" or normalized == pattern:
             return True
@@ -484,10 +486,26 @@ def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
 
 
 def _normalize_repo_path(value: str) -> str:
-    path = value.strip().replace("\\", "/")
-    while path.startswith("./"):
-        path = path[2:]
-    return path
+    """Путь репозитория с разрешёнными сегментами `.` и `..` до сопоставления.
+
+    Сегменты разделяются и `/`, и `\\`. `.` и пустые сегменты отбрасываются,
+    `..` снимает предыдущий сегмент; если снимать нечего, родительский сегмент
+    остаётся в начале результата — такой путь считается выходящим за корень
+    репозитория, и _path_allowed его не пропускает. Без резолва запись
+    `docs/../secret.py` ошибочно считалась бы лежащей внутри `docs`.
+    """
+    resolved: list[str] = []
+    for segment in value.strip().replace("\\", "/").split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if resolved and resolved[-1] != "..":
+                resolved.pop()
+            else:
+                resolved.append(segment)
+        else:
+            resolved.append(segment)
+    return "/".join(resolved)
 
 
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,

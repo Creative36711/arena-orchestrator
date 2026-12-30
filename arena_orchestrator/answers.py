@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
+import re
 from typing import Any
 
 from .errors import ValidationError
@@ -34,6 +36,16 @@ from .validation import (
 
 KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification_answer",
          "final_acceptance")
+# Feedback-канал (D-6, этап 2): executor_feedback принимается на шаге Executor
+# вместо executor_result, feedback_resolution — ответ Reviewer на блокирующий
+# feedback. KINDS выше остаётся набором исходных шаблонов промптов (его
+# использует тест обхода всех стадий); конверт принимает все семь типов.
+ANSWER_TYPES = KINDS + ("executor_feedback", "feedback_resolution")
+FEEDBACK_KINDS = ("question", "blocker", "scope_request", "spec_conflict", "proposal", "dispute")
+RESOLUTIONS = ("answer", "revise_card", "physical_blocker")
+# Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
+# попыток (revision считается по принятым ответам в replay, а не по попыткам).
+MAX_CARD_REVISIONS = 1
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
 _CARD_ENVELOPE = _ENVELOPE | {"card_id", "attempt"}
 _IF_NOT_PASS = "on pass — how it was confirmed; on rework and clarification replace the whole list with []"
@@ -55,6 +67,19 @@ def audit_checks(code_change: bool, concerns: str) -> bool:
     return code_change == (concerns != TEXT)
 
 
+def answer_file_name(step_id: str) -> str:
+    """Каноническое имя файла ответа шага (D-010): ``answer-<step_id>.json``.
+
+    Имя выводится только из ``step_id`` — без вариаций по ролям и миссиям, —
+    поэтому коллизии имён между шагами и миссиями невозможны. Точный ожидаемый
+    путь этого файла для bridge-проекта печатается в промпте шага и в карточке
+    ``handoff``; прямой ``validate``/``apply --file`` такого проекта принимает
+    ответ только под этим именем. Приёмка ``watch`` по папке ``inbox`` имя не
+    проверяет: файлы со старыми именами продолжают разбираться.
+    """
+    return f"answer-{step_id}.json"
+
+
 def fingerprint(payload: dict[str, Any]) -> str:
     """Отпечаток ответа: порядок полей и пробелы в JSON значения не имеют."""
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -72,27 +97,55 @@ def fingerprint(payload: dict[str, Any]) -> str:
 # сделанный вывод. Текстовые поля остаются заглушками, поэтому шаблон целиком
 # по-прежнему отклоняется, пока не заполнен.
 
-def proposal_template(envelope: dict[str, Any], *, parallel: bool = False) -> dict[str, Any]:
+def proposal_template(envelope: dict[str, Any], *, parallel: bool = False,
+                      bootstrap: bool = False) -> dict[str, Any]:
     card = {
         "id": "card-1",
         "title": placeholder("short one-line title"),
         "description": placeholder("what to do"),
         "criteria": [placeholder("a checkable criterion")],
-        "code_change": True,
+        # Планировочная bootstrap-миссия не выполняет код: её карточкам
+        # программа требует code_change=false (см. read_proposal).
+        "code_change": not bootstrap,
     }
     if parallel:
         # Заглушка одним элементом заставляет Reviewer решить явно: список id
         # зависимостей или пустой список для независимой карточки.
         card["depends_on"] = [placeholder("ids of cards that must be accepted earlier, or [] for an independent one")]
-    return {
+    template = {
         "type": "mission_proposal",
         **envelope,
         "goal": placeholder("mission goal from the owner's request, without widening it"),
+        # null — legacy-план v1; список критериев миссии c1…cn включает proposal v2
+        # и обязательные поля карточек (см. read_proposal).
+        "criteria": None,
         # null — явный отказ от новой фазы; объект phase создаёт её при применении proposal.
         "phase": None,
         "cards": [card],
         "tool_feedback": [],
     }
+    if bootstrap:
+        # План проекта вместо обычной цели: инварианты и рассмотренные варианты,
+        # фазы с гейтами и первая миссия, которую владелец начнёт после этой.
+        template["plan"] = {
+            "invariants": [placeholder("a project invariant the plan must keep")],
+            "variants": [placeholder("a considered variant of the project plan")],
+            "phases": [{
+                "name": placeholder("phase name"),
+                "gates": [placeholder("a gate of this phase")],
+            }],
+            "first_mission": {
+                "goal": placeholder("goal of the first mission to start after this bootstrap"),
+                "cards": [{
+                    "id": "card-1",
+                    "title": placeholder("short one-line title"),
+                    "description": placeholder("what to do"),
+                    "criteria": [placeholder("a checkable criterion")],
+                    "code_change": True,
+                }],
+            },
+        }
+    return template
 
 
 def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
@@ -101,6 +154,10 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
         **envelope,
         "summary": placeholder("what was actually done"),
         "tool_feedback": [],
+        # Телеметрия проверок (D-11): необязательные поля с настоящими
+        # значениями по умолчанию — пустой список и 0; приёмку не гейтят.
+        "checks_run": [],
+        "checks_seconds": 0,
     }
     if card["code_change"]:
         return {
@@ -162,17 +219,39 @@ def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
     }]
 
 
+def executor_feedback_template(envelope: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "executor_feedback",
+        **envelope,
+        "kind": placeholder("question | blocker | scope_request | spec_conflict | proposal | dispute"),
+        "message": placeholder("the question or problem for the Reviewer"),
+        "blocking": True,
+        "requested_paths": [placeholder("paths this card needs; required for scope_request")],
+        "finding_ids": [],
+    }
+
+
+def feedback_resolution_template(envelope: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "feedback_resolution",
+        **envelope,
+        "resolution": "answer",
+        "answer": placeholder("the answer, the revision explanation, or the physical blocker reason"),
+    }
+
+
 def clarification_template(envelope: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": "clarification_answer",
         **envelope,
+        "resolution": "answer",
         "answer": placeholder("the answer to the auditor's question"),
         "tool_feedback": [],
     }
 
 
 def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tuple[str, ...], *,
-                   parallel: bool = False) -> dict[str, Any]:
+                   parallel: bool = False, minor_ids: Iterable[str] = ()) -> dict[str, Any]:
     template = {
         "type": "final_acceptance",
         **envelope,
@@ -189,6 +268,13 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         "critical_security_issues": _new_issues_template(concerns),
         "tool_feedback": [],
     }
+    minors = list(minor_ids)
+    if minors:
+        # Каждый открытый минор миссии обязан получить диспозицию на этой приёмке:
+        # пустых записей шаблон не содержит, поэтому пропуск невозможен молча.
+        template["minor_dispositions"] = [
+            {"issue": issue, "disposition": placeholder("fix_by_card | defer | dismiss"),
+             "basis": ""} for issue in minors]
     if parallel:
         # Явная интеграция: программа отдельные принятые SHA не собирает и не
         # проверяет отсутствие конфликтов по словам агентов.
@@ -213,34 +299,56 @@ def read_envelope(payload: Any) -> dict[str, str]:
         )
     check_payload(payload)
     return {
-        "type": require_choice(payload.get("type"), "type", KINDS),
+        "type": require_choice(payload.get("type"), "type", ANSWER_TYPES),
         "project_id": require_text(payload.get("project_id"), "project_id"),
         "mission_id": require_text(payload.get("mission_id"), "mission_id"),
         "step_id": require_id(payload["step_id"], "step_id"),
     }
 
 
-def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
+_CARD_BASE_FIELDS = {"id", "title", "description", "criteria", "code_change"}
+_CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files"}
+_CARD_V2_OPTIONAL = {"commands", "cost", "risk"}
+
+
+def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[str, Any]:
     # phase необязателен для старых ответов: отсутствующий блок и null не создают
     # новую фазу и не сбрасывают уже заданную привязку; у legacy-миссии она остаётся NULL.
     # Объект проходит те же проверки, что phase-create.
-    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase"}, "mission_proposal")
+    #
+    # Proposal v2 включается верхнеуровневым блоком criteria (критерии миссии
+    # c1…cn); отсутствующий блок или null — legacy v1 по прежним правилам.
+    # Валидация слоем 1 при применении proposal: каждая карточка v2 обязана
+    # объявить covers, negative_case, allowed_paths и context_files; все
+    # критерии миссии должны быть покрыты хотя бы одной карточкой, иначе отказ
+    # называет непокрытые критерии. Проверка идёт до _advance и внутри той же
+    # транзакции, что и применение, поэтому невалидное поле оставит базу без
+    # изменений. Поля карточек v2 сохраняются в cards_json как есть после
+    # проверки формы; их исполнение (allowed_paths у executor-ответа, команды
+    # и роли) — следующие карточки Этапа 2, здесь не добавляются.
+    require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria", "plan"},
+                 "mission_proposal")
     goal = require_text(payload["goal"], "goal")
     phase = None
     if payload.get("phase") is not None:
         phase = phase_specification(payload["phase"], source="phase", field_prefix="phase.")
+    mission_criteria = None
+    if payload.get("criteria") is not None:
+        mission_criteria = _read_mission_criteria(payload["criteria"])
     if not isinstance(payload["cards"], list):
         raise ValidationError("cards: ожидается список объектов")
     raw_cards = payload["cards"]
     if not raw_cards:
         raise ValidationError("cards: ожидается хотя бы одна карточка")
+    v2 = mission_criteria is not None
+    required = _CARD_BASE_FIELDS | (_CARD_V2_REQUIRED if v2 else set())
+    optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
     cards = []
     for index, card in enumerate(raw_cards):
         where = f"cards[{index}]"
         # depends_on необязателен для совместимости: старые ответы его не содержат
         # и означают отсутствие зависимостей. Режим миссии проверяет process.
-        require_keys(card, {"id", "title", "description", "criteria", "code_change"},
-                     {"depends_on"}, where)
+        require_keys(card, required, optional, where)
         parsed = {
             "id": require_id(card["id"], f"{where}.id"),
             "title": require_line(card["title"], f"{where}.title"),
@@ -250,10 +358,198 @@ def read_proposal(payload: dict[str, Any]) -> dict[str, Any]:
         }
         if "depends_on" in card:
             parsed["depends_on"] = _read_depends_on(card["depends_on"], where, parsed["id"])
+        if v2:
+            parsed["covers"] = _read_covers(card["covers"], f"{where}.covers")
+            parsed["negative_case"] = require_text(card["negative_case"], f"{where}.negative_case")
+            parsed["allowed_paths"] = _read_paths(card["allowed_paths"], f"{where}.allowed_paths",
+                                                  allow_empty=not parsed["code_change"])
+            parsed["context_files"] = _read_paths(card["context_files"], f"{where}.context_files",
+                                                  allow_empty=True)
+            if "commands" in card:
+                parsed["commands"] = require_texts(card["commands"], f"{where}.commands",
+                                                   allow_empty=True)
+            if "cost" in card:
+                parsed["cost"] = require_text(card["cost"], f"{where}.cost")
+            if "risk" in card:
+                parsed["risk"] = require_text(card["risk"], f"{where}.risk")
         cards.append(parsed)
     _require_unique([card["id"] for card in cards], "cards: id карточек")
     _require_valid_dependencies(cards)
-    return {"goal": goal, "cards": cards, "phase": phase}
+    if mission_criteria is not None:
+        _require_criterion_coverage(cards, mission_criteria)
+    # Bootstrap: первая миссия нового проекта может быть только планировочной.
+    # Reviewer возвращает план проекта (инварианты, варианты, фазы с гейтами,
+    # первую миссию), а карточки самой миссии не меняют код: code_change=true
+    # здесь отклоняется до любой записи, поэтому файлы репозитория не тронуты.
+    plan = None
+    if bootstrap:
+        if payload.get("plan") is None:
+            raise ValidationError(
+                "plan: планировочная (bootstrap) миссия обязана вернуть план проекта: ожидается "
+                "объект {\"invariants\", \"variants\", \"phases\", \"first_mission\"}")
+        plan = _read_bootstrap_plan(payload["plan"])
+        code_cards = [card["id"] for card in cards if card["code_change"]]
+        if code_cards:
+            raise ValidationError(
+                "bootstrap: планировочная миссия не выполняет код и не меняет файлы репозитория; "
+                f"карточки с code_change=true здесь недопустимы: {', '.join(code_cards)}. "
+                "Кодовые карточки относятся к первой миссии из плана.")
+    elif payload.get("plan") is not None:
+        raise ValidationError(
+            "plan: поле плана допустимо только в планировочной (bootstrap) миссии; "
+            "начните её командой new-mission --bootstrap")
+    return {"goal": goal, "cards": cards, "phase": phase, "criteria": mission_criteria, "plan": plan}
+
+
+def _read_bootstrap_plan(value: Any) -> dict[str, Any]:
+    """План проекта из bootstrap-proposal: инварианты, варианты, фазы с гейтами, первая миссия.
+
+    Фазы плана проверяются той же функцией, что phase-create (обязательные
+    gates), но здесь не регистрируются: план — данные ответа, а фазы внесёт
+    владелец/Reviewer обычными путями. Карточки первой миссии проверяются как
+    обычные базовые карточки; критерии миссии v2 к будущему плану не применяются.
+    """
+    require_keys(value, {"invariants", "variants", "phases", "first_mission"}, set(), "plan")
+    invariants = require_texts(value["invariants"], "plan.invariants", allow_empty=False)
+    _require_unique(invariants, "plan.invariants")
+    variants = require_texts(value["variants"], "plan.variants", allow_empty=False)
+    _require_unique(variants, "plan.variants")
+    raw_phases = value["phases"]
+    if not isinstance(raw_phases, list) or not raw_phases:
+        raise ValidationError("plan.phases: ожидается непустой список фаз с гейтами")
+    phases = []
+    for index, item in enumerate(raw_phases):
+        parsed = phase_specification(item, source="plan phase",
+                                     field_prefix=f"plan.phases[{index}].")
+        phase = {"name": parsed["name"], "gates": parsed["gates"],
+                 "gates_version": parsed["gates_version"]}
+        if parsed["id"] is not None:
+            phase = {"id": parsed["id"], **phase}
+        phases.append(phase)
+    first = value["first_mission"]
+    require_keys(first, {"goal", "cards"}, set(), "plan.first_mission")
+    first_goal = require_text(first["goal"], "plan.first_mission.goal")
+    if not isinstance(first["cards"], list) or not first["cards"]:
+        raise ValidationError("plan.first_mission.cards: ожидается непустой список карточек первой миссии")
+    first_cards = []
+    for index, card in enumerate(first["cards"]):
+        where = f"plan.first_mission.cards[{index}]"
+        require_keys(card, _CARD_BASE_FIELDS, set(), where)
+        first_cards.append({
+            "id": require_id(card["id"], f"{where}.id"),
+            "title": require_line(card["title"], f"{where}.title"),
+            "description": require_text(card["description"], f"{where}.description"),
+            "criteria": require_texts(card["criteria"], f"{where}.criteria", allow_empty=False),
+            "code_change": require_bool(card["code_change"], f"{where}.code_change"),
+        })
+    _require_unique([card["id"] for card in first_cards],
+                    "plan.first_mission.cards: id карточек")
+    return {"invariants": invariants, "variants": variants, "phases": phases,
+            "first_mission": {"goal": first_goal, "cards": first_cards}}
+
+
+def _read_mission_criteria(value: Any) -> list[dict[str, str]]:
+    """Критерии миссии v2: объекты {id: c1…, text} или строки (id по позиции)."""
+    if not isinstance(value, list) or not value:
+        raise ValidationError(
+            "criteria: ожидается непустой список критериев миссии c1…cn — "
+            "объекты {\"id\": \"c1\", \"text\": \"…\"} или строки критериев")
+    parsed = []
+    for index, item in enumerate(value):
+        where = f"criteria[{index}]"
+        if isinstance(item, str):
+            parsed.append({"id": f"c{index + 1}", "text": require_text(item, where)})
+        elif isinstance(item, dict):
+            require_keys(item, {"id", "text"}, set(), where)
+            criterion_id = require_id(item["id"], f"{where}.id")
+            _require_mission_criterion_id(criterion_id, f"{where}.id")
+            parsed.append({"id": criterion_id, "text": require_text(item["text"], f"{where}.text")})
+        else:
+            raise ValidationError(
+                f"{where}: ожидается объект {{\"id\": \"c1\", \"text\": \"…\"}} или строка критерия миссии")
+    _require_unique([item["id"] for item in parsed], "criteria: id критериев миссии")
+    return parsed
+
+
+def _require_mission_criterion_id(value: str, field: str) -> None:
+    digits = value[1:] if value.startswith("c") else ""
+    if not digits.isdigit() or not digits or str(int(digits)) != digits or int(digits) < 1:
+        raise ValidationError(f"{field}: ожидается идентификатор вида c1, c2, … (буква c и номер от 1)")
+
+
+def _read_covers(value: Any, field: str) -> list[str]:
+    covers = _read_paths(value, field, allow_empty=False)
+    for index, item in enumerate(covers):
+        require_id(item, f"{field}[{index}]")
+    return covers
+
+
+def _read_paths(value: Any, field: str, *, allow_empty: bool) -> list[str]:
+    """Список путей/строк в одну строку без повторов (allowed_paths, context_files, covers)."""
+    if not isinstance(value, list) or (not value and not allow_empty):
+        raise ValidationError(
+            f"{field}: ожидается {'список' if allow_empty else 'непустой список'} строк")
+    items = [require_line(item, f"{field}[{index}]").strip() for index, item in enumerate(value)]
+    _require_unique(items, field)
+    return items
+
+
+def _require_criterion_coverage(cards: list[dict[str, Any]], criteria: list[dict[str, str]]) -> None:
+    """Слой 1: covers ссылаются на существующие критерии, все критерии покрыты."""
+    known = {item["id"] for item in criteria}
+    covered: set[str] = set()
+    for card in cards:
+        unknown = [criterion_id for criterion_id in card["covers"] if criterion_id not in known]
+        if unknown:
+            raise ValidationError(
+                f"cards: карточка {card['id']} в covers ссылается на отсутствующие "
+                f"критерии миссии: {', '.join(unknown)}")
+        covered.update(card["covers"])
+    uncovered = [item["id"] for item in criteria if item["id"] not in covered]
+    if uncovered:
+        raise ValidationError(
+            f"criteria: критерии миссии без покрытия карточками (covers): {', '.join(uncovered)}. "
+            "Непокрытый критерий план не принимает: укажите его в covers хотя бы одной карточки.")
+
+
+def require_criterion_coverage(cards: list[dict[str, Any]],
+                               criteria: list[dict[str, str]] | None) -> None:
+    """Покрытие критериев миссии для готового списка карточек (без criteria — v1: пропуск).
+
+    Общая проверка слоя 1 в одном месте: ею закрывается и применение proposal,
+    и замена cards_json при resolution revise_card — ревизия одной карточки
+    проверяется на всей миссии, а не только на самой себе.
+    """
+    if not criteria:
+        return
+    prepared = [card if "covers" in card else {**card, "covers": []} for card in cards]
+    _require_criterion_coverage(prepared, criteria)
+
+
+def _require_revision_coverage(revised: dict[str, Any], cards: list[dict[str, Any]],
+                               criteria: list[dict[str, str]] | None) -> None:
+    """Ревизия карточки: её covers и покрытие всех братьев проверяются вместе.
+
+    ``cards`` — карточки миссии до ревизии; ``revised`` заменяет свою карточку
+    по id. Неизвестный критерий в covers новой версии и потеря покрытия любого
+    критерия миссии — отказ с именованной причиной. Проверка идёт до записи,
+    поэтому неудачная ревизия не меняет ни cards_json, ни состояние миссии.
+    """
+    if not criteria:
+        return
+    known = {item["id"] for item in criteria}
+    unknown = [criterion_id for criterion_id in revised.get("covers") or [] if criterion_id not in known]
+    if unknown:
+        raise ValidationError(
+            f"card.covers: ревизия карточки {revised['id']} ссылается на отсутствующие критерии "
+            f"миссии: {', '.join(unknown)}; критерии миссии — {', '.join(item['id'] for item in criteria)}")
+    post_revision = [revised if card["id"] == revised["id"] else card for card in cards]
+    try:
+        require_criterion_coverage(post_revision, criteria)
+    except ValidationError as error:
+        raise ValidationError(
+            f"card.covers: ревизия карточки {revised['id']} обязана сохранять покрытие всех "
+            f"критериев миссии. {error}") from error
 
 
 def _read_depends_on(value: Any, where: str, own_id: str) -> list[str]:
@@ -302,7 +598,8 @@ def _require_valid_dependencies(cards: list[dict[str, Any]]) -> None:
 
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
-                 {"sha", "branch", "pushed", "result_text", "tool_feedback"}, "executor_result")
+                 {"sha", "branch", "pushed", "result_text", "tool_feedback",
+                  "checks_run", "checks_seconds"}, "executor_result")
     _check_card(payload, card, attempt)
     require_text(payload["summary"], "summary")
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
@@ -311,17 +608,178 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
                         "результат карточки с изменением кода — коммит, а не текст")
         if not files:
             raise ValidationError("files_changed: для карточки с изменением кода список не может быть пустым")
-        return {
+        result = {
             "sha": require_sha(payload.get("sha"), "sha"),
             "branch": require_branch(payload.get("branch"), "branch"),
             "pushed": require_bool(payload.get("pushed"), "pushed"),
         }
+        _require_files_changed_allowed(files, card)
+        result.update(_read_checks(payload))
+        return result
     _require_absent(payload, ("sha", "branch", "pushed"),
                     "карточка не меняет код, поэтому поле должно отсутствовать или быть null")
     if files:
         raise ValidationError("files_changed: карточка не меняет код, список должен быть пустым")
     require_text(payload.get("result_text"), "result_text")
-    return {"sha": None, "branch": None, "pushed": None}
+    return {"sha": None, "branch": None, "pushed": None, **_read_checks(payload)}
+
+
+def _read_checks(payload: dict[str, Any]) -> dict[str, Any]:
+    """Необязательные поля executor_result о проверках (D-11 п.2).
+
+    checks_run — список строк с командами; checks_seconds — целое число
+    секунд от 0. Телеметрия без гейтинга: отсутствие полей (или null) ничего
+    не меняет, а присутствующие значения сохраняются в ответе и деталях
+    события. Отрицательные секунды и нецелые значения отклоняются.
+    """
+    checks: dict[str, Any] = {}
+    if payload.get("checks_run") is not None:
+        checks["checks_run"] = require_texts(payload["checks_run"], "checks_run", allow_empty=True)
+    if payload.get("checks_seconds") is not None:
+        value = payload["checks_seconds"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValidationError("checks_seconds: ожидается целое число секунд (0 или больше)")
+        if value < 0:
+            raise ValidationError("checks_seconds: значение не может быть отрицательным")
+        checks["checks_seconds"] = value
+    return checks
+
+
+def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> None:
+    """Проверка слоя 1 для proposal v2: files_changed внутри allowed_paths карточки.
+
+    Legacy-карточки v1 поля allowed_paths не имеют и проверяются по прежним
+    правилам (проверки здесь нет). Для v2 запись принимается, только если каждый
+    файл совпал с разрешённым путём или glob этой карточки; иначе отказ называет
+    файлы вне скоупа и разрешённые пути. Проверка идёт в read_executor_result —
+    до _advance и внутри той же транзакции, поэтому миссия не меняется.
+    """
+    if "allowed_paths" not in card or card["allowed_paths"] is None:
+        return
+    # До нормализации и glob: путь файловой системы (абсолютный, с буквой диска,
+    # UNC) или выход за корень репозитория — отказ, а не совпадение с разрешённым
+    # путём. Иначе `/docs/secret.py` и `C:/outside/secret.py` выглядели бы как
+    # файлы карточки: первый — потому что нормализация молча снимает ведущий
+    # разделитель, второй — потому что шаблон `**` совпадает с чем угодно.
+    for path in files:
+        _require_repo_relative(path)
+    allowed = [str(item) for item in card["allowed_paths"]]
+    outside = [path for path in files if not _path_allowed(path, allowed)]
+    if outside:
+        raise ValidationError(
+            f"files_changed: файлы вне allowed_paths карточки {card.get('id')}: {', '.join(outside)}. "
+            f"Разрешённые пути карточки: {', '.join(allowed) if allowed else '(пустой список)'}"
+        )
+
+
+def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
+    if _is_filesystem_path(path):
+        return False
+    normalized = _normalize_repo_path(path)
+    if not normalized or normalized == ".." or normalized.startswith("../"):
+        return False
+    for raw_pattern in allowed_paths:
+        pattern = _normalize_repo_path(raw_pattern)
+        if not pattern or pattern == ".." or pattern.startswith("../"):
+            continue
+        if pattern == "**" or normalized == pattern:
+            return True
+        if fnmatch.fnmatchcase(normalized, pattern):
+            return True
+        if pattern.startswith("**/") and fnmatch.fnmatchcase(normalized, pattern[3:]):
+            return True
+        directory = pattern[:-3].rstrip("/") if pattern.endswith("/**") else pattern.rstrip("/")
+        if directory and (normalized == directory or normalized.startswith(directory + "/")):
+            return True
+    return False
+
+
+# Буква диска в начале пути: `C:`, `C:/outside`, `C:\\outside` и drive-relative
+# `C:secret.py` — всё это пути файловой системы, а не репозитория. Разделитель
+# после двоеточия не обязателен: Windows считает `C:secret.py` путём относительно
+# текущего каталога диска C:, то есть файлом вне репозитория.
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:")
+
+
+def _path_form(value: str) -> str:
+    """Единая форма пути: без пробелов по краям — та же, что берёт нормализация.
+
+    Проверка файловой системы обязана смотреть на эту же форму. Иначе `' /docs/x.py'`
+    проходил проверку ведущего разделителя (строка начинается с пробела), терял
+    пробел при нормализации — и попадал в `allowed_paths` как `docs/x.py`. Одна
+    форма в двух местах убирает этот зазор: где нормализация отбрасывает пробелы,
+    там их отбрасывает и проверка.
+    """
+    return value.strip()
+
+
+def _is_filesystem_path(value: str) -> bool:
+    """Путь файловой системы, а не путь репозитория: абсолютный, drive-letter или UNC.
+
+    Проверка смотрит на запись до нормализации: нормализация отбрасывает пустые
+    сегменты, пробелы по краям и поэтому стирает признак (`/docs/x.py` становится
+    `docs/x.py`). Такой путь нельзя принимать молча — он называет файл вне
+    репозитория, которого карточка не разрешала.
+    """
+    form = _path_form(value)
+    return form.startswith(("/", "\\")) or _DRIVE_PATH.match(form) is not None
+
+
+def _require_repo_relative(path: str) -> None:
+    """`files_changed` называет только относительные пути внутри репозитория.
+
+    Отказ до сопоставления с `allowed_paths`: абсолютные пути, пути с буквой
+    диска и UNC-пути отклоняются всегда, даже против шаблона `**`, а ведущий
+    разделитель не снимается молча. Путь, уходящий сегментом `..` выше корня
+    репозитория, — тоже отказ: он адресует файл вне репозитория.
+
+    Проверка идёт по той же форме, что и нормализация (без пробелов по краям):
+    `' /docs/secret.py'` — это тот же абсолютный путь, и пробел не способ обойти
+    проверку.
+    """
+    form = _path_form(path)
+    padded = "" if form == path else " (после отбрасывания пробелов по краям)"
+    if form.startswith(("/", "\\")):
+        raise ValidationError(
+            f"files_changed: путь «{path}» начинается с разделителя{padded}: абсолютные и UNC-пути "
+            "не разрешены. files_changed называет файлы относительно корня репозитория, и ведущий "
+            "разделитель молча не снимается: иначе /docs/secret.py выглядел бы как разрешённый docs.")
+    if _DRIVE_PATH.match(form) is not None:
+        raise ValidationError(
+            f"files_changed: путь «{path}» с буквой диска{padded} не разрешён. files_changed называет "
+            "файлы относительно корня репозитория, а не пути файловой системы "
+            "(C:/outside/secret.py, C:secret.py).")
+    normalized = _normalize_repo_path(form)
+    if not normalized:
+        raise ValidationError(
+            f"files_changed: путь «{path}» не называет файл репозитория после нормализации.")
+    if normalized == ".." or normalized.startswith("../"):
+        raise ValidationError(
+            f"files_changed: путь «{path}» выходит за корень репозитория: сегмент «..» выше корня "
+            "не разрешён.")
+
+
+def _normalize_repo_path(value: str) -> str:
+    """Путь репозитория с разрешёнными сегментами `.` и `..` до сопоставления.
+
+    Сегменты разделяются и `/`, и `\\`. `.` и пустые сегменты отбрасываются,
+    `..` снимает предыдущий сегмент; если снимать нечего, родительский сегмент
+    остаётся в начале результата — такой путь считается выходящим за корень
+    репозитория, и _path_allowed его не пропускает. Без резолва запись
+    `docs/../secret.py` ошибочно считалась бы лежащей внутри `docs`.
+    """
+    resolved: list[str] = []
+    for segment in _path_form(value).replace("\\", "/").split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if resolved and resolved[-1] != "..":
+                resolved.pop()
+            else:
+                resolved.append(segment)
+        else:
+            resolved.append(segment)
+    return "/".join(resolved)
 
 
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
@@ -377,23 +835,198 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             if critical else "rework требует хотя бы одно конкретное замечание в remarks"
         )
     return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues,
-            "unavailable_commits": unavailable}
+            "unavailable_commits": unavailable, "remarks": remarks}
 
 
-def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> None:
-    require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback"}, "clarification_answer")
+def read_executor_feedback(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
+    """Feedback исполнителя вместо результата (D-6).
+
+    Неблокирующий feedback не открывает шаг Reviewer и не сжигает попытку:
+    исполнитель продолжает работу с тем же номером попытки. Scope-запрос
+    обязан назвать пути и относится к карточкам v2 (allowed_paths есть только
+    у них); расширение оформит Reviewer новой версией карточки.
+    """
+    require_keys(payload, _CARD_ENVELOPE | {"kind", "message", "blocking"},
+                 {"tool_feedback", "requested_paths", "finding_ids"}, "executor_feedback")
     _check_card(payload, card, attempt)
-    require_text(payload["answer"], "answer")
+    kind = require_choice(payload["kind"], "kind", FEEDBACK_KINDS)
+    feedback: dict[str, Any] = {
+        "kind": kind,
+        "message": require_text(payload["message"], "message"),
+        "blocking": require_bool(payload["blocking"], "blocking"),
+    }
+    if "requested_paths" in payload:
+        feedback["requested_paths"] = _read_requested_paths(payload["requested_paths"])
+    if "finding_ids" in payload:
+        feedback["finding_ids"] = require_texts(payload["finding_ids"], "finding_ids", allow_empty=True)
+    if kind == "scope_request":
+        if not feedback.get("requested_paths"):
+            raise ValidationError(
+                "requested_paths: scope_request обязан назвать пути, которые нужны карточке: "
+                "укажите непустой список путей")
+        if "allowed_paths" not in card:
+            raise ValidationError(
+                "kind: scope_request расширяет allowed_paths, а он объявлен только у карточек "
+                "proposal v2; у этой карточки scope расширять нечего")
+    return feedback
+
+
+def _read_requested_paths(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ValidationError("requested_paths: ожидается список путей")
+    paths = []
+    for index, item in enumerate(value):
+        normalized = _normalize_repo_path(require_line(item, f"requested_paths[{index}]"))
+        if not normalized or normalized.startswith("../") or normalized == "..":
+            raise ValidationError(
+                f"requested_paths[{index}]: путь выходит за корень репозитория: {item!r}")
+        paths.append(normalized)
+    _require_unique(paths, "requested_paths")
+    return paths
+
+
+def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
+    """Новая версия карточки от Reviewer (resolution revise_card).
+
+    Проверяется как карточка proposal (v2 — если исходная карточка v2), но id
+    и code_change менять нельзя, а depends_on по умолчанию наследуется:
+    ревизия меняет спеку/скоуп, а не место карточки в DAG. Версию ставит
+    программа: старая версия + 1; поле version в ответе не допускается.
+    """
+    v2 = "covers" in old_card
+    required = _CARD_BASE_FIELDS | (_CARD_V2_REQUIRED if v2 else set())
+    optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
+    require_keys(value, required, optional, "card")
+    parsed = {
+        "id": require_id(value["id"], "card.id"),
+        "title": require_line(value["title"], "card.title"),
+        "description": require_text(value["description"], "card.description"),
+        "criteria": require_texts(value["criteria"], "card.criteria", allow_empty=False),
+        "code_change": require_bool(value["code_change"], "card.code_change"),
+    }
+    if parsed["id"] != old_card["id"]:
+        raise ValidationError(f"card.id: ревизия обязана сохранять id карточки {old_card['id']}")
+    if parsed["code_change"] != old_card["code_change"]:
+        raise ValidationError(
+            f"card.code_change: ревизия не меняет тип карточки {old_card['id']}: "
+            f"было {old_card['code_change']}, стало {parsed['code_change']}")
+    if "depends_on" in value:
+        parsed["depends_on"] = _read_depends_on(value["depends_on"], "card", parsed["id"])
+        if parsed["depends_on"] != list(old_card.get("depends_on") or []):
+            raise ValidationError(
+                "card.depends_on: ревизия не меняет зависимости карточки "
+                f"{old_card['id']}: было {list(old_card.get('depends_on') or [])}, "
+                f"стало {parsed['depends_on']}")
+    elif old_card.get("depends_on"):
+        parsed["depends_on"] = list(old_card["depends_on"])
+    if v2:
+        parsed["covers"] = _read_covers(value["covers"], "card.covers")
+        parsed["negative_case"] = require_text(value["negative_case"], "card.negative_case")
+        parsed["allowed_paths"] = _read_paths(value["allowed_paths"], "card.allowed_paths",
+                                              allow_empty=not parsed["code_change"])
+        parsed["context_files"] = _read_paths(value["context_files"], "card.context_files",
+                                              allow_empty=True)
+        if "commands" in value:
+            parsed["commands"] = require_texts(value["commands"], "card.commands", allow_empty=True)
+        if "cost" in value:
+            parsed["cost"] = require_text(value["cost"], "card.cost")
+        if "risk" in value:
+            parsed["risk"] = require_text(value["risk"], "card.risk")
+    parsed["version"] = int(old_card.get("version", 1)) + 1
+    return parsed
+
+
+def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
+                     pending_feedback: dict[str, Any] | None = None,
+                     mission_criteria: list[dict[str, str]] | None = None,
+                     sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Общий resolution Reviewer: feedback_resolution и clarification_answer.
+
+    Отсутствующий resolution — прежний ответ «answer» (старые clarification
+    без поля остаются валидны). Revise допускается один раз на карточку;
+    scope-запрос обязан получить запрошенные пути в новой версии. Ревизия v2
+    проверяется на всей миссии: критерии из covers обязаны существовать, а
+    набор карточек после замены — покрывать все критерии миссии целиком.
+    """
+    resolution = require_choice(payload.get("resolution", "answer"), "resolution", RESOLUTIONS)
+    resolved: dict[str, Any] = {
+        "resolution": resolution,
+        "answer": require_text(payload["answer"], "answer"),
+    }
+    if resolution == "revise_card":
+        if revisions_used >= MAX_CARD_REVISIONS:
+            raise ValidationError(
+                f"resolution: карточка {card['id']} уже ревизилась "
+                f"({revisions_used} из {MAX_CARD_REVISIONS}); вторая ревизия спеки запрещена — "
+                "ответьте answer или остановите работу как physical_blocker")
+        if payload.get("card") is None:
+            raise ValidationError(
+                "card: resolution revise_card обязан вернуть полную новую версию карточки")
+        revised = _read_revised_card(payload["card"], card)
+        _require_revision_coverage(revised, list(sibling_cards or [card]), mission_criteria)
+        if pending_feedback and pending_feedback.get("kind") == "scope_request":
+            # Расширение scope — строгое надмножество прежнего: запрошенные пути
+            # присутствуют, ни один прежний путь не отброшен, и набор стал шире.
+            # Замена scope на запрошенный путь (старый путь потерян) — отказ.
+            allowed = {_normalize_repo_path(path) for path in revised.get("allowed_paths") or []}
+            previous = {_normalize_repo_path(path) for path in card.get("allowed_paths") or []}
+            missing = [path for path in pending_feedback.get("requested_paths") or []
+                       if _normalize_repo_path(path) not in allowed]
+            if missing:
+                raise ValidationError(
+                    "card.allowed_paths: scope_request просил пути "
+                    f"{pending_feedback.get('requested_paths')}, но новая версия их не расширила "
+                    f"до требуемых: отсутствуют {missing}")
+            dropped = sorted(previous - allowed)
+            if dropped:
+                raise ValidationError(
+                    "card.allowed_paths: scope_request расширяет scope, а не заменяет его: "
+                    f"новая версия отбросила прежние пути {dropped}; прежний scope "
+                    f"{sorted(previous)} обязан сохраниться целиком")
+            if len(allowed) <= len(previous):
+                raise ValidationError(
+                    "card.allowed_paths: scope_request обязан расширить scope: новый набор "
+                    f"{sorted(allowed)} не шире прежнего {sorted(previous)}")
+        resolved["card"] = revised
+    elif payload.get("card") is not None:
+        raise ValidationError(
+            "card: полное тело карточки допустимо только при resolution revise_card")
+    return resolved
+
+
+def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
+                             revisions_used: int = 0,
+                             pending_feedback: dict[str, Any] | None = None,
+                             mission_criteria: list[dict[str, str]] | None = None,
+                             sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback", "resolution", "card"},
+                 "feedback_resolution")
+    _check_card(payload, card, attempt)
+    return _read_resolution(payload, card, revisions_used=revisions_used,
+                            pending_feedback=pending_feedback, mission_criteria=mission_criteria,
+                            sibling_cards=sibling_cards)
+
+
+def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
+                              revisions_used: int = 0,
+                              mission_criteria: list[dict[str, str]] | None = None,
+                              sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    require_keys(payload, _CARD_ENVELOPE | {"answer"},
+                 {"tool_feedback", "resolution", "card"}, "clarification_answer")
+    _check_card(payload, card, attempt)
+    return _read_resolution(payload, card, revisions_used=revisions_used,
+                            mission_criteria=mission_criteria, sibling_cards=sibling_cards)
 
 
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
                           concerns: tuple[str, ...], parallel: bool = False, has_code: bool = False,
                           base_sha: str | None = None,
                           accepted_code_shas: Iterable[str] = (),
-                          rejected_code_shas: Iterable[str] = ()) -> dict[str, Any]:
+                          rejected_code_shas: Iterable[str] = (),
+                          open_minor_ids: Iterable[str] = ()) -> dict[str, Any]:
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
-                 | extra_required, {"tool_feedback"}, "final_acceptance")
+                 | extra_required, {"tool_feedback", "minor_dispositions"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",
@@ -409,6 +1042,7 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
     integration = _read_integration(payload, decision, parallel=parallel, has_code=has_code,
                                     base_sha=base_sha, accepted_code_shas=accepted_code_shas,
                                     rejected_code_shas=rejected_code_shas)
+    dispositions = _read_minor_dispositions(payload, list(open_minor_ids))
 
     if decision == "accept":
         if critical or open_issue_ids:
@@ -424,7 +1058,52 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             )
     elif not remarks and not critical:
         raise ValidationError("reject требует хотя бы одно конкретное замечание в remarks")
-    return {"decision": decision, "critical": critical, **integration}
+    return {"decision": decision, "critical": critical, "minor_dispositions": dispositions,
+            **integration}
+
+
+MINOR_DISPOSITIONS = ("fix_by_card", "defer", "dismiss")
+
+
+def _read_minor_dispositions(payload: dict[str, Any],
+                             open_minor_ids: list[str]) -> list[dict[str, Any]]:
+    """Диспозиции миноров на финальной приёмке (D-11): ровно по одной на каждый
+    открытый минор миссии, без повторов и чужих id.
+
+    fix_by_card — минор исправит карточка; defer — отложен с обоснованием
+    (basis обязателен, минор остаётся открытым); dismiss — отклонён.
+    Покрытие требуется при любом решении приёмки: закрытие миссии не должно
+    молча терять миноры.
+    """
+    raw = payload.get("minor_dispositions", [])
+    by_issue: dict[str, dict[str, Any]] = {}
+    for index, item in enumerate(require_objects(raw, "minor_dispositions",
+                                                 {"issue", "disposition", "basis"})):
+        where = f"minor_dispositions[{index}]"
+        issue = item["issue"]
+        if not isinstance(issue, str) or not issue.strip():
+            raise ValidationError(f"{where}.issue: ожидается непустая строка")
+        if issue not in open_minor_ids:
+            raise ValidationError(
+                f"{where}.issue: минора {issue!r} нет среди открытых миноров этой миссии "
+                f"({', '.join(open_minor_ids) or 'открытых миноров нет'})")
+        if issue in by_issue:
+            raise ValidationError(f"minor_dispositions: минор {issue} указан дважды")
+        disposition = require_choice(item["disposition"], f"{where}.disposition", MINOR_DISPOSITIONS)
+        basis_raw = item["basis"]
+        basis = None
+        if basis_raw is not None and (not isinstance(basis_raw, str) or basis_raw.strip()):
+            basis = require_text(basis_raw, f"{where}.basis")
+        if disposition == "defer" and basis is None:
+            raise ValidationError(
+                f"{where}.basis: диспозиция defer требует обоснования отсрочки")
+        by_issue[issue] = {"issue": issue, "disposition": disposition, "basis": basis}
+    missing = [issue for issue in open_minor_ids if issue not in by_issue]
+    if missing:
+        raise ValidationError(
+            "minor_dispositions: финальная приёмка обязана дать диспозицию по каждому "
+            f"открытому минору миссии; нет для: {', '.join(missing)}")
+    return [by_issue[issue] for issue in open_minor_ids]
 
 
 # --- общие части проверок ---------------------------------------------------------------

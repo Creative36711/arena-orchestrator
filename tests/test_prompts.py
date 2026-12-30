@@ -52,6 +52,19 @@ class TestTemplates(StoreTestCase):
                     with self.subTest(kind=kind, field=field):
                         self.assert_answer_refused({**answer, field: value}, field, ValidationError)
 
+    def test_proposal_prompt_has_one_template_opening_line(self):
+        """Шаблон ответа — единственный JSON, начинающийся с начала строки с «{».
+
+        Контракт держат template_of здесь и regex в PowerShell-сценарии владельца:
+        строка примера вида {"id": ...} в начале строки ломала выделение шаблона.
+        """
+        self.store.create_project("Проект", "https://example.invalid/r", "proj-a")
+        self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a")
+        prompt = self.store.next_prompt("proj-a")
+        openings = [line for line in prompt.splitlines() if line.startswith("{")]
+        self.assertEqual(openings, ["{"])
+        self.assertEqual(template_of(prompt)["type"], "mission_proposal")
+
     def test_choice_and_boolean_fields_hold_real_values(self):
         """T1.3: поля выбора и булевы поля шаблона — настоящие значения, а не
         строки-подсказки внутри значения; подсказка остаётся текстом рядом."""
@@ -124,6 +137,25 @@ class TestTemplates(StoreTestCase):
                     if line.startswith("|"):  # строки процесса — данные, а не правила
                         continue
                     self.assertIsNone(re.search("[А-Яа-яЁё]", line), line)
+
+    def test_plan_revision_boundary_and_clarification_limit_match_blocked_rules(self):
+        # Граница переиздания — выданный промпт (D-7, критерий 5): Executor
+        # видит уже закрытое окно; исчерпание разъяснений блокирует миссию,
+        # а не останавливает её.
+        for kind, prompt in self.walk():
+            collapsed = " ".join(prompt.split())
+            with self.subTest(kind=kind):
+                if kind == "executor_result":
+                    self.assertIn("the whole-plan revision window is already closed", collapsed)
+                    self.assertIn("only before the first Executor prompt was issued", collapsed)
+                    self.assertIn("From now on the plan changes only through revise_card resolutions.",
+                                  collapsed)
+                    self.assertNotIn("until you return the first executor answer", collapsed)
+                    self.assertNotIn("Plan revision before the first answer", collapsed)
+                elif kind == "auditor_result":
+                    self.assertIn("a request beyond the limit blocks the mission instead of stopping it",
+                                  collapsed)
+                    self.assertNotIn("a request beyond the limit stops the mission", collapsed)
 
 
 class TestContent(StoreTestCase):

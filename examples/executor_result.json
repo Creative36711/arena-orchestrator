@@ -12,5 +12,7 @@
   "sha": "<<ЗАПОЛНИ: full commit SHA: git rev-parse HEAD>>",
   "branch": "<<ЗАПОЛНИ: working branch name>>",
   "pushed": true,
-  "tool_feedback": []
+  "tool_feedback": [],
+  "checks_run": [],
+  "checks_seconds": 0
 }

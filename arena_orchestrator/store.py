@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import process
-from .answers import BOTH, CODE, TEXT, UNCLEAR, audit_checks, fingerprint, read_envelope
+from .answers import (BOTH, CODE, TEXT, UNCLEAR, answer_file_name, audit_checks, fingerprint,
+                      read_envelope, require_criterion_coverage)
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
 from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
@@ -30,7 +31,7 @@ from .validation import (canonical_json, phase_specification, require_choice, re
 PROMPT_LANG = "en"
 
 MAX_HISTORY_LIMIT = 100_000
-_CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION)
+_CARD_STAGES = (process.EXECUTOR, process.AUDITOR, process.CLARIFICATION, process.FEEDBACK)
 # Поля, в которых исполнитель объясняет свою работу. Аудитору их не показывает ни промпт, ни history.
 _EXPLANATIONS = ("summary", "files_changed")
 
@@ -341,59 +342,111 @@ class Store:
 
     def new_mission(self, project_id: str, goal: str, base_sha: str,
                     mission_id: str | None = None, *, parallel: bool = False,
-                    phase_id: str | None = None) -> dict[str, Any]:
+                    phase_id: str | None = None, bootstrap: bool = False) -> dict[str, Any]:
         """Начать миссию. ``parallel`` включает параллельный режим явно; по умолчанию его нет,
         и прежние вызовы ведут себя ровно как раньше. ``phase_id`` необязательно:
-        он привязывает новую миссию к существующей открытой фазе того же проекта."""
+        он привязывает новую миссию к существующей открытой фазе того же проекта.
+        ``bootstrap`` делает миссию планировочной (только первая миссия нового
+        проекта): Reviewer возвращает план проекта, карточки не меняют код."""
         goal = require_text(goal, "goal")
         base_sha = require_sha(base_sha, "base-sha")
         mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
-        phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
-        mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
+        with self._write() as conn:
+            return self._start_mission(conn, project_id, goal, base_sha, mission_id,
+                                       parallel=parallel, phase_id=phase_id,
+                                       details_extra={"bootstrap": True} if bootstrap else None)
+
+    def next_mission(self, project_id: str, mission_id: str | None = None, *,
+                     parallel: bool = False, phase_id: str | None = None) -> dict[str, Any]:
+        """Начать миссию без цели владельца (команда ``next-mission``).
+
+        Цель и базовый SHA не задаются: базовый SHA — принятый итоговый
+        (integrated) SHA последней завершённой миссии проекта, а цель выбирает
+        Reviewer в своём proposal (следующая миссия активной фазы или новая
+        фаза). Если принятой миссии ещё нет, команда отказывает и ничего не
+        создаёт: первую миссию по-прежнему начинает ``new-mission``.
+        """
+        mission_id = uuid.uuid4().hex if mission_id is None else require_id(mission_id, "id миссии")
         with self._write() as conn:
             _project(conn, project_id)
-            active = _active_mission(conn, project_id)
-            if active is not None:
+            previous = conn.execute(
+                "SELECT * FROM missions WHERE project_id = ? AND status = 'completed'"
+                " ORDER BY rowid DESC LIMIT 1", (project_id,)).fetchone()
+            if previous is None:
                 raise StateError(
-                    f"У проекта уже есть активная миссия {active['id']}. Завершите её или остановите "
-                    "командой stop с причиной: история сохранится."
+                    "next-mission: у проекта нет принятой (completed) миссии, поэтому базовый SHA "
+                    "брать неоткуда. Первую миссию начните командой new-mission с целью владельца "
+                    "и явным --base-sha."
                 )
-            if conn.execute("SELECT 1 FROM missions WHERE id = ?", (mission_id,)).fetchone():
-                raise ValidationError(f"Миссия с id {mission_id} уже существует.")
-            if phase_id is not None:
-                mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
-                phase_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
-                if "phase_id" not in mission_columns or phase_table is None:
-                    raise StateError("phase_id: для привязки фазы нужна схема БД 6; выполните migrate.")
-                phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
-                if phase is None:
-                    raise ValidationError(f"phase_id: фаза {phase_id} не найдена. Создайте её командой phase-create.")
-                if phase["project_id"] != project_id:
-                    raise ValidationError(
-                        f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
-                if phase["status"] != "open":
-                    raise StateError(
-                        f"phase_id: фаза {phase_id} имеет статус {phase['status']}; "
-                        "миссию можно начать только в открытой фазе.")
-            phase_column = ", phase_id" if phase_id is not None else ""
-            phase_value = ", ?" if phase_id is not None else ""
-            params = (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now())
-            if phase_id is not None:
-                params += (phase_id,)
-            conn.execute(
-                "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
-                f" created_at, updated_at{phase_column}) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?{phase_value})",
-                params)
-            step_id = _open_step(conn, project_id, mission_id, process.PROPOSAL)
-            details = {"goal": goal, "base_sha": base_sha, "next_step_id": step_id}
-            if phase_id is not None:
-                details["phase_id"] = phase_id
-            if parallel:
-                details["execution_mode"] = mode
-            _add_event(conn, project_id, mission_id, "mission_started", stage_to=process.PROPOSAL,
-                       details=details)
-            return _position(conn, mission_id)
+            _, _, result_sha = _replay(conn, previous)
+            base_sha = result_sha or previous["base_sha"]
+            if base_sha is None:
+                raise StateError(
+                    f"next-mission: у последней принятой миссии {previous['id']} нет итогового SHA. "
+                    "Начните следующую миссию командой new-mission с явным --base-sha."
+                )
+            return self._start_mission(
+                conn, project_id, "", base_sha, mission_id, parallel=parallel, phase_id=phase_id,
+                details_extra={"next_mission": True, "from_mission_id": previous["id"],
+                               "from_result_sha": base_sha})
+
+    def _start_mission(self, conn: sqlite3.Connection, project_id: str, goal: str, base_sha: str,
+                       mission_id: str, *, parallel: bool = False, phase_id: str | None = None,
+                       details_extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Вставить миссию и её первый шаг proposal в открытой транзакции вызывающего."""
+        phase_id = require_id(phase_id, "phase_id") if phase_id is not None else None
+        mode = process.PARALLEL_MODE if parallel else process.SEQUENTIAL
+        _project(conn, project_id)
+        if details_extra and details_extra.get("bootstrap"):
+            if conn.execute("SELECT 1 FROM missions WHERE project_id = ?", (project_id,)).fetchone():
+                raise StateError(
+                    "bootstrap: планировочная миссия — только первая миссия нового проекта; "
+                    "у проекта уже есть миссии. Обычную следующую миссию начнёт new-mission "
+                    "или next-mission.")
+        active = _active_mission(conn, project_id)
+        if active is not None:
+            raise StateError(
+                f"У проекта уже есть активная миссия {active['id']}. Завершите её или остановите "
+                "командой stop с причиной: история сохранится."
+            )
+        if conn.execute("SELECT 1 FROM missions WHERE id = ?", (mission_id,)).fetchone():
+            raise ValidationError(f"Миссия с id {mission_id} уже существует.")
+        if phase_id is not None:
+            mission_columns = {row[1] for row in conn.execute("PRAGMA table_info(missions)")}
+            phase_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone()
+            if "phase_id" not in mission_columns or phase_table is None:
+                raise StateError("phase_id: для привязки фазы нужна схема БД 6; выполните migrate.")
+            phase = conn.execute("SELECT * FROM phases WHERE id = ?", (phase_id,)).fetchone()
+            if phase is None:
+                raise ValidationError(f"phase_id: фаза {phase_id} не найдена. Создайте её командой phase-create.")
+            if phase["project_id"] != project_id:
+                raise ValidationError(
+                    f"phase_id: фаза {phase_id} принадлежит проекту {phase['project_id']}, а не {project_id}.")
+            if phase["status"] != "open":
+                raise StateError(
+                    f"phase_id: фаза {phase_id} имеет статус {phase['status']}; "
+                    "миссию можно начать только в открытой фазе.")
+        phase_column = ", phase_id" if phase_id is not None else ""
+        phase_value = ", ?" if phase_id is not None else ""
+        params = (mission_id, project_id, goal, base_sha, mode, process.PROPOSAL, now(), now())
+        if phase_id is not None:
+            params += (phase_id,)
+        conn.execute(
+            "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
+            f" created_at, updated_at{phase_column}) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?{phase_value})",
+            params)
+        step_id = _open_step(conn, project_id, mission_id, process.PROPOSAL)
+        details = {"goal": goal, "base_sha": base_sha, "next_step_id": step_id}
+        if phase_id is not None:
+            details["phase_id"] = phase_id
+        if parallel:
+            details["execution_mode"] = mode
+        if details_extra:
+            details.update(details_extra)
+        _add_event(conn, project_id, mission_id, "mission_started", stage_to=process.PROPOSAL,
+                   details=details)
+        return _position(conn, mission_id)
 
     def stop_mission(self, project_id: str, reason: str) -> dict[str, Any]:
         """Остановить активную миссию по решению владельца. История сохраняется."""
@@ -418,12 +471,33 @@ class Store:
         return self._set_paused(project_id, True)
 
     def resume(self, project_id: str) -> dict[str, Any]:
-        return self._set_paused(project_id, False)
+        """Снять паузу либо блокировку (D-7).
+
+        Blocked снимается тем же resume: статус снова active, причина и
+        stop_kind очищаются, открытый шаг тот же самый, счётчики сохранены.
+        """
+        with self._write() as conn:
+            mission = _require_active_mission(conn, project_id)
+            if mission["status"] == "blocked":
+                _update_mission(conn, mission["id"], status="active", paused=0,
+                                stop_kind=None, stop_reason=None)
+                _add_event(conn, project_id, mission["id"], "unblocked",
+                           mission["stage"], mission["stage"], {"reason": mission["stop_reason"]})
+                return _position(conn, mission["id"])
+            if not mission["paused"]:
+                raise StateError("Миссия не приостановлена.")
+            _update_mission(conn, mission["id"], paused=0)
+            _add_event(conn, project_id, mission["id"], "resumed",
+                       mission["stage"], mission["stage"])
+            return _position(conn, mission["id"])
 
     def _set_paused(self, project_id: str, paused: bool) -> dict[str, Any]:
         """Шаг не меняется: ответ на уже выданный промпт подойдёт и после паузы."""
         with self._write() as conn:
             mission = _require_active_mission(conn, project_id)
+            if mission["status"] == "blocked":
+                raise StateError(
+                    "Миссия заблокирована: пауза недоступна. Снимите блокировку командой resume.")
             if bool(mission["paused"]) == paused:
                 raise StateError("Миссия уже приостановлена." if paused else "Миссия не приостановлена.")
             _update_mission(conn, mission["id"], paused=int(paused))
@@ -442,9 +516,12 @@ class Store:
             project_labels = _project_session_label_bindings(conn, project_id)
             pending = [record for record in feedback
                        if record["severity"] == CRITICAL and record["status"] != "resolved"]
+            open_minors = conn.execute(
+                "SELECT COUNT(*) FROM minor_remarks WHERE project_id = ? AND status = 'open'",
+                (project_id,)).fetchone()[0]
             if mission is None:
                 result = {"project": project, "mission": None, "security_issues": issues,
-                          "session_labels": project_labels,
+                          "session_labels": project_labels, "open_minors": open_minors,
                           "next_action": "Миссий ещё не было. Первую начинает владелец командой new-mission."}
             else:
                 position = _position(conn, mission["id"])
@@ -454,8 +531,10 @@ class Store:
                     next_action = f"{next_action} {process.open_after_end(mission['stage'], open_ids)}"
                 mission_labels = _project_session_label_bindings(conn, project_id, mission_id=mission["id"])
                 result = {"project": project,
-                          "mission": {**position, **_progress(conn, mission), "session_labels": mission_labels},
-                          "security_issues": issues, "session_labels": project_labels, "next_action": next_action}
+                          "mission": {**position, **_progress(conn, mission), "session_labels": mission_labels,
+                                      "open_minors": open_minors},
+                          "security_issues": issues, "session_labels": project_labels,
+                          "next_action": next_action}
             if pending:
                 result["next_action"] += (
                     " Критичные замечания об инструментах этого проекта требуют разбора: "
@@ -884,6 +963,17 @@ class Store:
 
     # --- промпт и ответ ---------------------------------------------------------------------
 
+    def _answer_file_path(self, project: dict[str, Any], step_id: str) -> str | None:
+        """Точный ожидаемый путь файла ответа шага (D-010) — только bridge-проекту.
+
+        Папка ``inbox`` лежит рядом с файлом базы, как ``outbox`` у ``handoff``;
+        имя каноническое и выводится из ``step_id``. Остальным проектам путь не
+        нужен: их промпты остаются байт-в-байт прежними.
+        """
+        if not _is_bridge_project(project):
+            return None
+        return str(self.path.absolute().parent / "inbox" / answer_file_name(step_id))
+
     def next_prompt(self, project_id: str, *, step_id: str | None = None,
                     card_id: str | None = None) -> str:
         """Промпт открытого шага: текущего (последовательно) или выбранного явно.
@@ -892,25 +982,58 @@ class Store:
         миссии с несколькими открытыми шагами выбор «первого» был бы угадыванием:
         владелец называет шаг (``--step``) или карточку (``--card``), а отказ
         перечисляет готовые шаги, чтобы решение было из чего принять.
+
+        Показ промпта — не выдача: база не меняется, журнал ``prompt_issued`` не
+        пишется. Так страница промпта замороженного интерфейса остаётся
+        читающей (её собственный тест требует неизменной базы), а границу
+        переиздания плана фиксирует выдача — ``issue_prompt`` или
+        ``handoff_prompt``.
         """
         with self._read() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
-            return build_prompt(_view(conn, mission, step, lang=PROMPT_LANG))
+            return build_prompt(self._prompt_view(conn, mission, step))
+
+    def issue_prompt(self, project_id: str, *, step_id: str | None = None,
+                     card_id: str | None = None) -> str:
+        """Выдать промпт агенту: тот же текст, что у ``next_prompt``, плюс журнал.
+
+        Запись ``prompt_issued`` — граница переиздания плана (критерий 5): после
+        первой выдачи ``mission_proposal`` отклоняется даже в окне «промпт выдан,
+        ответ ещё не принят». Выдача бывает командой ``prompt`` и карточкой
+        ``handoff``; страница интерфейса только показывает промпт и базу не
+        трогает, поэтому журнала не пишет.
+        """
+        with self._write() as conn:
+            mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            text = build_prompt(self._prompt_view(conn, mission, step))
+            _record_prompt_issued(conn, step)
+            return text
+
+    def _prompt_view(self, conn: sqlite3.Connection, mission: sqlite3.Row,
+                     step: sqlite3.Row) -> dict[str, Any]:
+        """Данные промпта для ``build_prompt``: общая часть показа и выдачи."""
+        view = _view(conn, mission, step, lang=PROMPT_LANG)
+        view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+        return view
 
     def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
                        card_id: str | None = None) -> dict[str, Any]:
         """Промпт открытого шага и его приметы — для карточки владельца (``handoff``).
 
-        Только чтение: тот же отбор шага и тот же ``build_prompt``, что у
-        ``next_prompt``. Публикацию файла техпромпта и показ карточки делает
-        командная строка; база здесь не меняется.
+        Тот же отбор шага и ``build_prompt``, что у ``next_prompt``, и та же
+        запись о выдаче, что у ``issue_prompt``: карточка владельца выдаёт
+        промпт. Публикацию файла техпромпта и показ карточки делает командная
+        строка.
         """
-        with self._read() as conn:
+        with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
             view = _view(conn, mission, step, lang=PROMPT_LANG)
+            view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+            text = build_prompt(view)
+            _record_prompt_issued(conn, step)
             label = view.get("session_label")
             return {
-                "prompt": build_prompt(view),
+                "prompt": text,
                 "project_id": project_id,
                 "project_name": view["project"]["name"],
                 "access_mode": view["project"].get("access_mode"),
@@ -933,6 +1056,10 @@ class Store:
         if step_id is not None and card_id is not None:
             raise ValidationError("Укажите только один параметр: step_id или card_id.")
         mission = _require_active_mission(conn, project_id)
+        if mission["status"] == "blocked":
+            raise StateError(
+                f"Миссия заблокирована ({mission['stop_reason']}). Промпты не выдаются: "
+                "снимите блокировку командой resume после устранения причины.")
         if mission["paused"]:
             raise StateError("Процесс приостановлен. Продолжите его командой resume.")
         if step_id is not None:
@@ -970,11 +1097,15 @@ class Store:
             )
         return mission, open_steps[0]
 
-    def apply_result(self, payload: Any) -> dict[str, Any]:
+    def apply_result(self, payload: Any, *, answer_filename: str | None = None) -> dict[str, Any]:
         """Принять ответ агента на открытый шаг.
 
         Проверка шага и переход выполняются в одной транзакции, поэтому из двух
         одновременных ответов на один шаг принят будет ровно один.
+        ``answer_filename`` — имя файла прямого ``apply --file``: для
+        bridge-проекта новый ответ принимается только под каноническим именем
+        ``answer-<step_id>.json`` (D-010); без файла (stdin, ``--json``, UI)
+        проверки имени нет.
         """
         envelope = read_envelope(payload)
         with self._write() as conn:
@@ -988,15 +1119,25 @@ class Store:
                 if envelope[field] != step[field]:
                     raise ValidationError(f"{field}: не совпадает с шагом {step['id']}; ожидается {step[field]}")
             mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+            _check_answer_filename(conn, step, answer_filename)
             if step["status"] != "open":
                 return _repeat_of_closed_step(conn, step, payload)
+            if mission["status"] == "blocked":
+                raise StateError(
+                    f"Миссия заблокирована ({mission['stop_reason']}), ответ не применён. "
+                    "Снимите блокировку командой resume: шаг и счётчики сохранены.")
             if mission["paused"]:
                 raise StateError(
                     "Процесс приостановлен, ответ не применён. После resume этот же ответ можно применить: "
                     "шаг остаётся открытым."
                 )
             expected = process.EXPECTED_ANSWER[step["stage"]]
-            if envelope["type"] != expected:
+            # D-6/D-7: шаг Executor принимает feedback вместо результата, а до
+            # первого промпта Executor — ещё и перевыдачу плана (mission_proposal).
+            if envelope["type"] != expected and not (
+                    step["stage"] == process.EXECUTOR and envelope["type"] in ("executor_feedback", "mission_proposal")
+                    and (envelope["type"] == "executor_feedback"
+                         or not _executor_prompt_issued(conn, mission["id"]))):
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
             feedback = read_tool_feedback(payload)
@@ -1004,7 +1145,7 @@ class Store:
             _check_feedback_transition(conn, view, transition, feedback)
             return _advance(conn, view, transition, payload, feedback)
 
-    def validate_result(self, payload: Any) -> dict[str, Any]:
+    def validate_result(self, payload: Any, *, answer_filename: str | None = None) -> dict[str, Any]:
         """Проверить ответ на открытый шаг, ничего не применяя и не записывая.
 
         Проверки те же, что в ``apply_result`` до перехода: конверт, шаг,
@@ -1026,16 +1167,26 @@ class Store:
                 if envelope[field] != step[field]:
                     raise ValidationError(f"{field}: не совпадает с шагом {step['id']}; ожидается {step[field]}")
             mission = conn.execute("SELECT * FROM missions WHERE id = ?", (step["mission_id"],)).fetchone()
+            _check_answer_filename(conn, step, answer_filename)
             if step["status"] != "open":
                 _repeat_of_closed_step(conn, step, payload)
                 return {"valid": True, "duplicate": True, "type": envelope["type"], "step_id": step["id"]}
+            if mission["status"] == "blocked":
+                raise StateError(
+                    f"Миссия заблокирована ({mission['stop_reason']}), ответ сейчас неприменим. "
+                    "Снимите блокировку командой resume: шаг и счётчики сохранены.")
             if mission["paused"]:
                 raise StateError(
                     "Процесс приостановлен, ответ сейчас неприменим. После resume этот же ответ можно "
                     "применить: шаг остаётся открытым."
                 )
             expected = process.EXPECTED_ANSWER[step["stage"]]
-            if envelope["type"] != expected:
+            # D-6/D-7: шаг Executor принимает feedback вместо результата, а до
+            # первого промпта Executor — ещё и перевыдачу плана (mission_proposal).
+            if envelope["type"] != expected and not (
+                    step["stage"] == process.EXECUTOR and envelope["type"] in ("executor_feedback", "mission_proposal")
+                    and (envelope["type"] == "executor_feedback"
+                         or not _executor_prompt_issued(conn, mission["id"]))):
                 raise StateError(f"type: на шаге {step['id']} ожидается ответ {expected}, а не {envelope['type']}")
             view = _view(conn, mission, step)
             feedback = read_tool_feedback(payload)
@@ -1044,10 +1195,11 @@ class Store:
             return {"valid": True, "type": envelope["type"], "step_id": step["id"]}
 
     def has_paused_mission(self) -> bool:
-        """Есть ли активная миссия на паузе: дежурная приёмка (watch) в паузе не работает."""
+        """Есть ли активная миссия на паузе или в blocked: дежурная приёмка (watch) там не работает."""
         with self._read() as conn:
             return conn.execute(
-                "SELECT 1 FROM missions WHERE status = 'active' AND paused != 0 LIMIT 1").fetchone() is not None
+                "SELECT 1 FROM missions WHERE status IN ('active', 'blocked')"
+                " AND (paused != 0 OR status = 'blocked') LIMIT 1").fetchone() is not None
 
 
 # --- переходы ---------------------------------------------------------------------------------
@@ -1073,6 +1225,41 @@ def _repeat_of_closed_step(conn: sqlite3.Connection, step: sqlite3.Row, payload:
     else:
         now_at = "Открытых шагов у миссии нет."
     raise StateError(f"Ответ устарел и не применён: шаг {step['id']} {how}. {now_at} {current['next_action']}")
+
+
+def _executor_prompt_issued(conn: sqlite3.Connection, mission_id: str) -> bool:
+    """Выдан ли первый промпт Executor этой миссии (журнал ``prompt_issued``).
+
+    Граница переиздания плана по критерию 5: пока записи нет, план ещё не у
+    исполнителя и ``mission_proposal`` допустим; как только запись появилась,
+    перевыдача запрещена — в том числе в окне «промпт выдан, ответ ещё не принят».
+    """
+    return conn.execute(
+        "SELECT 1 FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+        (mission_id,),
+    ).fetchone() is not None
+
+
+def _has_executor_answer(conn: sqlite3.Connection, mission_id: str) -> bool:
+    """Принят ли хоть один ответ Executor (результат или feedback) этой миссии."""
+    return conn.execute(
+        "SELECT 1 FROM steps JOIN answers ON answers.step_id = steps.id"
+        " WHERE steps.mission_id = ? AND steps.stage = ? LIMIT 1",
+        (mission_id, process.EXECUTOR)).fetchone() is not None
+
+
+def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> list[dict[str, Any]]:
+    """cards_json с одной заменённой карточкой (resolution revise_card).
+
+    Покрытие критериев миссии перепроверяется здесь же — в той же транзакции,
+    что и замена cards_json: ревизия проверяется вместе со всеми карточками
+    миссии, и если после замены критерий остался без покрытия, отказ откатывает
+    всю запись (answers проверяет то же самое до записи — это второй барьер).
+    """
+    cards = [revised_card if record["card"]["id"] == revised_card["id"] else record["card"]
+             for record in view["cards"]]
+    require_criterion_coverage(cards, view["mission"].get("criteria"))
+    return cards
 
 
 def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
@@ -1111,9 +1298,19 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
             (step["id"], view["result"]["sha"], basis, now(), project_id, _issue_number(issue_id)))
         actually_closed.append(issue_id)
 
+    # D-11: замечания pass аудитора регистрируются минорами в реестре проекта,
+    # а диспозиции финальной приёмки применяются к реестру — всё в той же
+    # транзакции, что ответ и переход.
+    registered_minors: list[str] = []
+    if transition.event == "auditor_pass" and transition.minor_remarks:
+        registered_minors = _register_minors(conn, view, transition.minor_remarks)
+    if transition.event == "final_acceptance_applied":
+        _apply_minor_dispositions(conn, view, transition.details.get("minor_dispositions", []))
+
     if process.is_parallel(view):
         return _advance_parallel(conn, view, transition, opened, actually_closed, already_closed,
-                                 feedback_links, feedback, phase=phase)
+                                 feedback_links, feedback, phase=phase,
+                                 minor_remarks=registered_minors)
 
     changes: dict[str, Any] = {
         "stage": transition.stage,
@@ -1124,6 +1321,9 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         "stop_kind": transition.stop_kind,
         "stop_reason": transition.stop_reason,
     }
+    if transition.blocked:
+        # D-7: статус blocked; шаг-продолжение открывается замороженным ниже.
+        changes["status"] = "blocked"
     if transition.proposal:
         changes["goal"] = transition.proposal["goal"]
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
@@ -1133,6 +1333,11 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         # колонки нет, и прежний ответ без фазы всё равно должен применяться.
         if phase is not None and "phase_id" in view["mission"].keys():
             changes["phase_id"] = phase["id"]
+    elif transition.revised_card:
+        # Resolution revise_card: заменяется только эта карточка (новая версия
+        # уже несёт version+1); остальные и цель миссии не трогаются.
+        changes["cards_json"] = json.dumps(
+            _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1154,6 +1359,10 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     if feedback:
         details["tool_feedback"] = [link["id"] for link in feedback_links]
         details["tool_feedback_links"] = feedback_links
+    if transition.blocked:
+        details["blocked"] = True
+    if registered_minors:
+        details["minor_remarks"] = registered_minors
     if transition.stop_kind:
         details.update(stop_kind=transition.stop_kind, stop_reason=transition.stop_reason)
     _add_event(conn, project_id, mission_id, transition.event, step["stage"], transition.stage, details,
@@ -1170,6 +1379,7 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         **({"warning": warning} if warning else {}),
         "opened_security_issues": opened,
         "closed_security_issues": list(transition.closed_issues),
+        **({"minor_remarks": registered_minors} if registered_minors else {}),
         **({"tool_feedback": [link["id"] for link in feedback_links],
             "tool_feedback_links": feedback_links} if feedback else {}),
         **_position(conn, mission_id),
@@ -1179,7 +1389,8 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
 def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
                         opened: list[str], actually_closed: list[str], already_closed: list[str],
                         feedback_links: list[dict[str, str | None]],
-                        feedback: list[dict[str, str]], *, phase: dict[str, Any] | None = None) -> dict[str, Any]:
+                        feedback: list[dict[str, str]], *, phase: dict[str, Any] | None = None,
+                        minor_remarks: list[str] | None = None) -> dict[str, Any]:
     """Параллельный переход: следующий шаг открывается карточке-субъекту, а pass —
     ещё и карточкам, чьи зависимости выполнены. Счётчики миссии не трогаются:
     попытка и разъяснения у каждой карточки свои и выводятся из её шагов."""
@@ -1192,11 +1403,17 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         "stop_kind": transition.stop_kind,
         "stop_reason": transition.stop_reason,
     }
+    if transition.blocked:
+        # D-7: статус blocked; шаг-продолжение открывается замороженным ниже.
+        changes["status"] = "blocked"
     if transition.proposal:
         changes["goal"] = transition.proposal["goal"]
         changes["cards_json"] = json.dumps(transition.proposal["cards"], ensure_ascii=False)
         if phase is not None and "phase_id" in view["mission"].keys():
             changes["phase_id"] = phase["id"]
+    elif transition.revised_card:
+        changes["cards_json"] = json.dumps(
+            _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1213,8 +1430,16 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
     elif transition.stage == process.FINAL:
         next_step_ids = [_open_step(conn, project_id, mission_id, process.FINAL)]
     elif transition.event in ("mission_proposal_applied", "auditor_pass"):
+        if transition.event == "mission_proposal_applied":
+            # Перевыдача плана до первого промпта Executor: прежние открытые
+            # executor-шаги закрываются отменой, карточки откроются заново.
+            cancelled_ids = _cancel_open_steps(conn, mission_id)
         fresh = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
-        next_step_ids = _open_ready_cards(conn, fresh)
+        # Эпоха плана: шаги старого плана (номер <= шага, принявшего proposal)
+        # не считаются при открытии карточек нового плана.
+        plan_after = step["number"] if transition.event == "mission_proposal_applied" \
+            else _plan_epoch(conn, mission_id)
+        next_step_ids = _open_ready_cards(conn, fresh, plan_after=plan_after)
     else:
         subject = transition.card_index
         assert subject is not None  # параллельные переходы всегда называют свою карточку
@@ -1225,7 +1450,7 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
             next_step_ids = [_open_step(conn, project_id, mission_id, transition.stage,
                                         card_index=subject, attempt=step["attempt"],
                                         audited_step_id=transition.audited_step_id)]
-        else:  # CLARIFICATION
+        else:  # CLARIFICATION и FEEDBACK: шаг Reviewer по карточке-субъекту
             next_step_ids = [_open_step(conn, project_id, mission_id, transition.stage,
                                         card_index=subject, attempt=step["attempt"],
                                         audited_step_id=transition.audited_step_id)]
@@ -1240,9 +1465,13 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         details["already_closed_security_issues"] = already_closed
     if cancelled_ids:
         details["cancelled_step_ids"] = cancelled_ids
+    if minor_remarks:
+        details["minor_remarks"] = minor_remarks
     if feedback:
         details["tool_feedback"] = [link["id"] for link in feedback_links]
         details["tool_feedback_links"] = feedback_links
+    if transition.blocked:
+        details["blocked"] = True
     if transition.stop_kind:
         details.update(stop_kind=transition.stop_kind, stop_reason=transition.stop_reason)
     _add_event(conn, project_id, mission_id, transition.event, step["stage"], transition.stage, details,
@@ -1261,6 +1490,7 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         **({"warning": warning} if warning else {}),
         "opened_security_issues": opened,
         "closed_security_issues": actually_closed,
+        **({"minor_remarks": minor_remarks} if minor_remarks else {}),
         "next_step_ids": next_step_ids,
         **({"already_closed_security_issues": already_closed} if already_closed else {}),
         **({"tool_feedback": [link["id"] for link in feedback_links],
@@ -1277,7 +1507,17 @@ def _cancel_open_steps(conn: sqlite3.Connection, mission_id: str) -> list[str]:
     return [row["id"] for row in rows]
 
 
-def _open_ready_cards(conn: sqlite3.Connection, mission: sqlite3.Row) -> list[str]:
+def _plan_epoch(conn: sqlite3.Connection, mission_id: str) -> int:
+    """Номер шага, принявшего последний proposal: шаги <= него — старый план."""
+    row = conn.execute(
+        "SELECT steps.number FROM events JOIN steps ON steps.id = events.answer_step_id"
+        " WHERE events.mission_id = ? AND events.event_type = 'mission_proposal_applied'"
+        " ORDER BY events.id DESC LIMIT 1", (mission_id,)).fetchone()
+    return row[0] if row else 0
+
+
+def _open_ready_cards(conn: sqlite3.Connection, mission: sqlite3.Row, *,
+                      plan_after: int = 0) -> list[str]:
     """Открыть executor первой попытки карточкам без единого шага, чьи зависимости приняты."""
     records, _, _ = _replay(conn, mission)
     accepted_ids = {record["card"]["id"] for record in records if record["accepted"] is not None}
@@ -1287,8 +1527,11 @@ def _open_ready_cards(conn: sqlite3.Connection, mission: sqlite3.Row) -> list[st
             continue
         if any(dep not in accepted_ids for dep in record["card"].get("depends_on") or []):
             continue
-        if conn.execute("SELECT 1 FROM steps WHERE mission_id = ? AND card_index = ?",
-                        (mission["id"], index)).fetchone():
+        # Шаги старого плана (номер <= эпохи последнего proposal) и отменённые
+        # не считаются: перевыдача плана (D-7) открывает карточки заново.
+        if conn.execute("SELECT 1 FROM steps WHERE mission_id = ? AND card_index = ?"
+                        " AND status != 'cancelled' AND number > ?",
+                        (mission["id"], index, plan_after)).fetchone():
             continue
         opened.append(_open_step(conn, mission["project_id"], mission["id"], process.EXECUTOR,
                                  card_index=index, attempt=1))
@@ -1463,6 +1706,61 @@ def _type_report(conn: sqlite3.Connection, project_id: str, before: dict[str, An
 
 def _issue_number(issue_id: str) -> int:
     return int(issue_id.removeprefix("sec-"))
+
+
+def _minor_number(minor_id: str) -> int:
+    return int(minor_id.removeprefix("minor-"))
+
+
+def _register_minors(conn: sqlite3.Connection, view: dict[str, Any],
+                     texts: list[str]) -> list[str]:
+    """Зарегистрировать минорные замечания pass аудитора (D-11).
+
+    Номера minor-N — проектные, как sec-N: COUNT(*)+1 внутри IMMEDIATE-транзакции
+    ответа. Минор не блокирует карточку: запись только в реестре проекта.
+    """
+    project_id = view["project"]["id"]
+    number = conn.execute("SELECT COUNT(*) FROM minor_remarks WHERE project_id = ?",
+                          (project_id,)).fetchone()[0]
+    card_id = view["current"]["card"]["id"] if view["current"] else None
+    registered = []
+    for text in texts:
+        number += 1
+        conn.execute(
+            "INSERT INTO minor_remarks (project_id, number, mission_id, card_id, step_id, text,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project_id, number, view["mission"]["id"], card_id, view["step"]["id"], text, now()))
+        registered.append(f"minor-{number}")
+    return registered
+
+
+def _apply_minor_dispositions(conn: sqlite3.Connection, view: dict[str, Any],
+                              dispositions: list[dict[str, Any]]) -> None:
+    """Применить диспозиции финальной приёмки к реестру миноров (D-11).
+
+    fix_by_card и dismiss закрывают минор (resolved_step_id — этот шаг приёмки);
+    defer оставляет минор открытым с сохранённым основанием отсрочки.
+    Проверка покрытия — process/answers; здесь только запись, и каждая строка
+    обязана обновиться ровно одна (иначе транзакция целиком откатывается).
+    """
+    if not dispositions:
+        return
+    project_id, mission_id = view["project"]["id"], view["mission"]["id"]
+    for item in dispositions:
+        number = _minor_number(item["issue"])
+        if item["disposition"] == "defer":
+            cursor = conn.execute(
+                "UPDATE minor_remarks SET basis = ? WHERE project_id = ? AND number = ?"
+                " AND mission_id = ? AND status = 'open'",
+                (item["basis"], project_id, number, mission_id))
+        else:
+            cursor = conn.execute(
+                "UPDATE minor_remarks SET status = ?, resolved_step_id = ?, basis = ?"
+                " WHERE project_id = ? AND number = ? AND mission_id = ? AND status = 'open'",
+                ("fixed" if item["disposition"] == "fix_by_card" else "dismissed",
+                 view["step"]["id"], item["basis"], project_id, number, mission_id))
+        if cursor.rowcount != 1:
+            raise StateError(f"minor_dispositions: минор {item['issue']} не обновлён")
 
 
 def _update_mission(conn: sqlite3.Connection, mission_id: str, **changes: Any) -> None:
@@ -1783,9 +2081,65 @@ def _project(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     return dict(row)
 
 
+def _is_bridge_project(project: dict[str, Any]) -> bool:
+    """Bridge-режим проекта (D-010): доступ к ПК владельца — только через мост."""
+    return str(project.get("access_mode") or "").strip().casefold() == "through the bridge"
+
+
+def _check_answer_filename(conn: sqlite3.Connection, step: sqlite3.Row, answer_filename: str | None) -> None:
+    """Каноническое имя файла ответа для bridge-проекта (D-010).
+
+    Проверяется только прямой путь ``validate``/``apply --file`` (имя передаёт
+    командная строка): новый ответ bridge-проекта принимается лишь под именем
+    ``answer-<step_id>.json``. Проекты без bridge-режима и ответы из stdin или
+    ``--json`` (имени файла нет) проверку не проходят — их промпты и прежний
+    приём ответов остаются прежними. Дежурная приёмка ``watch`` имя не проверяет
+    и продолжает разбирать файлы ``inbox`` со старыми именами.
+    """
+    if answer_filename is None:
+        return
+    project = _project(conn, step["project_id"])
+    if not _is_bridge_project(project):
+        return
+    expected = answer_file_name(step["id"])
+    if answer_filename != expected:
+        raise ValidationError(
+            f"Имя файла ответа: для этого проекта ожидается {expected} — каноническое имя шага "
+            f"{step['id']}, а получено {answer_filename}. Переименуйте файл в {expected} и повторите."
+        )
+
+
 def _step(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
 
+
+
+def _record_prompt_issued(conn: sqlite3.Connection, step: sqlite3.Row) -> None:
+    """Журнал выдачи промпта шагу: одна запись при первой выдаче Executor-промпта.
+
+    Идёт внутри уже начатой транзакции вызывающего кода. Назначение — зафиксировать
+    границу переиздания плана по критерию 5 (первый выданный, а не первый принятый
+    ответ Executor): ``_require_reproposal_allowed`` проверяет именно этот журнал
+    (событие ``prompt_issued``). Повторная выдача того же шага запись не плодит:
+    проверка EXISTS под записью-блокировкой IMMEDIATE отсекает гонки.
+    """
+    if process.role_of(step["stage"]) != "executor":
+        return
+    already = conn.execute(
+        "SELECT 1 FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+        (step["mission_id"],),
+    ).fetchone()
+    if already is not None:
+        return
+    # answer_step_id здесь пуст намеренно: он ссылается на принятый ответ
+    # (FK на answers), а на выданном шаге ответа ещё нет. Шаг называет
+    # details_json — по нему запись читается в истории/аудите.
+    conn.execute(
+        "INSERT INTO events (project_id, mission_id, event_type, details_json, created_at)"
+        " VALUES (?, ?, 'prompt_issued', ?, ?)",
+        (step["project_id"], step["mission_id"],
+         json.dumps({"step_id": step["id"], "stage": step["stage"]}, ensure_ascii=False), now()),
+    )
 
 def _require_step(conn: sqlite3.Connection, project_id: str, step_id: str) -> sqlite3.Row:
     step = _step(conn, step_id)
@@ -1795,7 +2149,9 @@ def _require_step(conn: sqlite3.Connection, project_id: str, step_id: str) -> sq
 
 
 def _active_mission(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM missions WHERE project_id = ? AND status = 'active'",
+    # D-7: blocked — тоже «активная» миссия: она держит единственность активной
+    # миссии проекта, её шаг виден в status, а resume продолжает её же.
+    return conn.execute("SELECT * FROM missions WHERE project_id = ? AND status IN ('active', 'blocked')",
                         (project_id,)).fetchone()
 
 
@@ -1809,6 +2165,22 @@ def _require_active_mission(conn: sqlite3.Connection, project_id: str) -> sqlite
 
 def _is_parallel(mission: sqlite3.Row) -> bool:
     return "execution_mode" in mission.keys() and mission["execution_mode"] == process.PARALLEL_MODE
+
+
+def _mission_bootstrap(conn: sqlite3.Connection, mission_id: str) -> bool:
+    """Планировочная ли миссия: флаг bootstrap записан при старте в деталях события
+    ``mission_started`` (отдельной колонки и миграции схемы для этого не нужно;
+    миссии прежних версий флага не имеют и считаются обычными)."""
+    row = conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'mission_started'"
+        " ORDER BY id LIMIT 1", (mission_id,)).fetchone()
+    if row is None:
+        return False
+    try:
+        details = json.loads(row["details_json"])
+    except (TypeError, ValueError):
+        return False
+    return bool(details.get("bootstrap"))
 
 
 def _open_step_ref(step: sqlite3.Row, mission: sqlite3.Row) -> str:
@@ -1996,6 +2368,7 @@ def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
         "status": mission["status"],
         "stage": mission["stage"],
         "phase_id": mission["phase_id"] if "phase_id" in mission.keys() else None,
+        "bootstrap": _mission_bootstrap(conn, mission_id),
         "role": process.role_of(step["stage"]) if step else None,
         "paused": paused,
         "step_id": step["id"] if step else None,
@@ -2010,6 +2383,10 @@ def _position(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
         action = ("Миссия отклонена при итоговой приёмке и остановлена. Начните новую миссию командой "
                   "new-mission: её первый промпт Reviewer будет готовым промптом восстановления "
                   "с причинами этого отклонения.")
+    if mission["status"] == "blocked":
+        position["blocked"] = True
+        action = (f"Миссия заблокирована: {mission['stop_reason']}. После устранения причины "
+                  "продолжите командой resume: тот же шаг и счётчики сохранены.")
     if label is not None:
         action = f"{action} Метка сессии шага: {label['label']} (справочная)."
     if _is_parallel(mission):
@@ -2134,6 +2511,22 @@ def _prompt_rejected_shas(conn: sqlite3.Connection, mission_id: str, step: sqlit
     return shas
 
 
+def _mission_criteria(conn: sqlite3.Connection, mission_id: str) -> list[dict[str, str]] | None:
+    """Критерии миссии v2 — из последнего применённого proposal; None для legacy v1.
+
+    Отдельного хранения нет: критерии живут в details_json события применения
+    плана, поэтому переиздание плана (reproposal) автоматически заменяет набор,
+    а миссия, применённая до v2, остаётся без критериев и без новых проверок.
+    """
+    row = conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ?"
+        " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
+        (mission_id,)).fetchone()
+    if row is None:
+        return None
+    return json.loads(row["details_json"]).get("criteria") or None
+
+
 def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
           lang: str = "ru") -> dict[str, Any]:
     """Всё, что нужно для промпта и проверки ответа на шаг.
@@ -2164,15 +2557,31 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
                     **({"phase_id": mission["phase_id"]} if "phase_id" in mission.keys() else {}),
                     "execution_mode": (mission["execution_mode"]
                                        if "execution_mode" in mission.keys() else process.SEQUENTIAL),
+                    "bootstrap": _mission_bootstrap(conn, mission["id"]),
+                    "criteria": _mission_criteria(conn, mission["id"]),
                     "result_sha": result_sha},
         "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index",
-                                               "created_at")},
+                                               "created_at", "number")},
         "executor_results": executor_results,
+        "executor_answers": conn.execute(
+            "SELECT COUNT(*) FROM steps JOIN answers ON answers.step_id = steps.id"
+            " WHERE steps.mission_id = ? AND steps.stage = ?", (mission["id"], process.EXECUTOR)).fetchone()[0],
+        # Журнал выдачи: сколько промптов Executor уже выдано этой миссии (0 или 1 —
+        # пишется только первая выдача). Граница переиздания плана (критерий 5).
+        "executor_prompts": conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+            (mission["id"],)).fetchone()[0],
         "prompt_rejected_shas": _prompt_rejected_shas(conn, mission["id"], step),
         "session_label": label,
         "cards": records,
         "current": None if step["card_index"] is None else records[step["card_index"]],
         "result": results.get(step["audited_step_id"]),
+        "open_minors": [
+            {"id": f"minor-{row['number']}", "number": row["number"],
+             "card_id": row["card_id"], "text": row["text"]}
+            for row in conn.execute(
+                "SELECT number, card_id, text FROM minor_remarks"
+                " WHERE mission_id = ? AND status = 'open' ORDER BY number", (mission["id"],))],
         "open_issues": [issue for issue in issues if issue["status"] == "open"],
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
         "tool_feedback": _feedback_records(conn, mission["project_id"], lang=lang),
@@ -2486,19 +2895,42 @@ def _replay(conn: sqlite3.Connection,
     """
     cards = json.loads(mission["cards_json"]) if mission["cards_json"] else []
     records = [{"card": card, "number": number, "total": len(cards), "remarks": [], "rejected": [],
-                "clarifications": [], "accepted": None,
+                "clarifications": [], "feedbacks": [], "revisions": 0, "accepted": None,
                 "depends_on": list(card.get("depends_on") or [])}
                for number, card in enumerate(cards, start=1)]
     results: dict[str, dict[str, Any]] = {}
     for step in _answered_card_steps(conn, mission["id"]):
         record, payload = records[step["card_index"]], json.loads(step["payload_json"])
-        if step["stage"] == process.EXECUTOR:
+        if step["stage"] == process.EXECUTOR and payload.get("type") == "executor_feedback":
+            # Feedback вместо результата: результата у шага нет, запись уходит в
+            # историю карточки; блокирующий ждёт resolution Reviewer.
+            record["feedbacks"].append({
+                "step_id": step["id"], "attempt": step["attempt"],
+                "kind": payload.get("kind"), "message": payload.get("message"),
+                "blocking": bool(payload.get("blocking")),
+                "requested_paths": payload.get("requested_paths") or [],
+                "finding_ids": payload.get("finding_ids") or [],
+                "status": "pending" if payload.get("blocking") else "noted",
+                "resolution": None, "answer": None,
+            })
+        elif step["stage"] == process.EXECUTOR:
             sha = payload.get("sha")
             results[step["id"]] = {"attempt": step["attempt"], "sha": sha.lower() if sha else None,
                                    "branch": payload.get("branch"), "pushed": payload.get("pushed"),
                                    "text": payload.get("result_text")}
         elif step["stage"] == process.CLARIFICATION:
             record["clarifications"][-1]["answer"] = payload["answer"]
+            record["clarifications"][-1]["resolution"] = payload.get("resolution", "answer")
+            if payload.get("resolution") == "revise_card":
+                record["revisions"] += 1
+        elif step["stage"] == process.FEEDBACK:
+            pending = next((item for item in reversed(record["feedbacks"])
+                            if item["status"] == "pending"), None)
+            if pending is not None:
+                pending.update(status="resolved", resolution=payload.get("resolution", "answer"),
+                               answer=payload.get("answer"))
+            if payload.get("resolution") == "revise_card":
+                record["revisions"] += 1
         else:
             _replay_audit(record, results[step["audited_step_id"]], step, payload)
 

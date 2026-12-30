@@ -203,7 +203,7 @@ class TestParallelAttempts(ParallelCase):
         record = self.store.step_history("proj-a", again["step_id"])
         self.assertEqual(record["audited_step_id"], executor_step)
 
-    def test_clarifications_exhausted_stops_by_its_own_card(self):
+    def test_clarifications_exhausted_blocks_by_its_own_card(self):
         self.start_parallel([pcard("a"), pcard("b")])
         self.apply_for("a")
         for _ in range(3):
@@ -211,8 +211,19 @@ class TestParallelAttempts(ParallelCase):
             self.apply_for("a")
         self.apply_for("a", verdict="clarification", clarification_question="Ещё вопрос?")
         mission = self.store.status("proj-a")["mission"]
-        self.assertEqual((mission["status"], mission["stop_kind"]), ("stopped", "clarifications_exhausted"))
-        self.assertEqual(mission["open_steps"], [])
+        # D-7: исчерпание лимита вопросов — blocked всей миссии, а не stop;
+        # шаги заморожены открытыми, карточка b свой шаг не теряет.
+        self.assertEqual((mission["status"], mission["stop_kind"]), ("blocked", "clarifications_exhausted"))
+        self.assertTrue(mission["blocked"])
+        open_cards = {entry["card_id"]: entry["stage"] for entry in mission["open_steps"]}
+        self.assertEqual(open_cards, {"a": "awaiting_clarification", "b": "awaiting_executor"})
+        with self.assertRaises(StateError):
+            self.prompt_for("b")
+        resumed = self.store.resume("proj-a")
+        self.assertEqual(resumed["status"], "active")
+        self.assertTrue(self.apply_for("a")["applied"])  # ответ на последний вопрос
+        # В параллельном режиме счётчик — число вопросов карточки (3 закрытых + последний).
+        self.assertEqual(self.cards_status()["a"]["clarifications_used"], 4)
 
 
 class TestParallelAnswerIntegrity(ParallelCase):

@@ -273,10 +273,17 @@ class TestClarification(StoreTestCase):
         self.assertEqual(self.apply()["stage"], "awaiting_auditor")
         progress = self.store.status("proj-a")["mission"]["current_card"]
         self.assertEqual((progress["attempt"], progress["clarifications"]), ("2 из 3", "3 из 3"))
-        stopped = self.apply(**QUESTION)  # новая попытка не вернула разъяснения
-        self.assertEqual((stopped["status"], stopped["stop_kind"]), ("stopped", "clarifications_exhausted"))
+        blocked = self.apply(**QUESTION)  # новая попытка не вернула разъяснения
+        self.assertEqual((blocked["status"], blocked["stop_kind"]), ("blocked", "clarifications_exhausted"))
+        self.assertEqual(blocked["stage"], "awaiting_clarification")
         self.assertEqual(self.store.history("proj-a")[0]["answer"]["clarification_question"],
                          QUESTION["clarification_question"])
+        # D-7: blocked — не терминальный stop: resume продолжает тот же шаг
+        # разъяснения с сохранёнными счётчиками.
+        self.assertEqual(self.store.resume("proj-a")["status"], "active")
+        progress = self.store.status("proj-a")["mission"]["current_card"]
+        self.assertEqual((progress["attempt"], progress["clarifications"]), ("2 из 3", "3 из 3"))
+        self.assertEqual(self.apply()["stage"], "awaiting_auditor")
 
     def test_next_card_has_its_own_clarifications(self):
         self.start([card("one"), card("two")])
@@ -536,21 +543,27 @@ class TestHistoryStopAndPause(StoreTestCase):
         self.store.create_project("Проект", REPO, "proj-a")
         self.store.new_mission("proj-a", "Исходный запрос", BASE, "mission-a")
         sent = []
-        for changes in ({}, {"summary": "Подробный рассказ"},
-                        {**REWORK, "critical_security_issues": [new_issue(LEAK)]}, {},
-                        QUESTION, {"answer": "Пояснение"}, {"remarks": ["Можно короче"]}, {}):
+        for index, changes in enumerate(({}, {"summary": "Подробный рассказ"},
+                                         {**REWORK, "critical_security_issues": [new_issue(LEAK)]}, {},
+                                         QUESTION, {"answer": "Пояснение"}, {"remarks": ["Можно короче"]}, {})):
             sent.append(self.answer(**changes))
             self.store.apply_result(sent[-1])
+            if index == 0:
+                # План принят, открыт шаг Executor: его промпт выдаётся (issue_prompt),
+                # и сама выдача остаётся событием журнала. Показ промпта (next_prompt)
+                # в журнал не пишется — база интерфейса должна остаться прежней.
+                self.store.issue_prompt("proj-a")
         events = self.store.history("proj-a")[::-1]
         self.assertEqual([event["answer"] for event in events if event["answer"]], sent)
         self.assertEqual([event["event_type"] for event in events], [
-            "project_created", "mission_started", "mission_proposal_applied", "executor_result_applied",
-            "auditor_rework", "executor_result_applied", "auditor_clarification", "clarification_answer_applied",
-            "auditor_pass", "final_acceptance_applied"])
+            "project_created", "mission_started", "mission_proposal_applied", "prompt_issued",
+            "executor_result_applied", "auditor_rework", "executor_result_applied", "auditor_clarification",
+            "clarification_answer_applied", "auditor_pass", "final_acceptance_applied"])
         self.assertEqual(events[1]["details"]["goal"], "Исходный запрос")
-        self.assertEqual(events[4]["details"]["opened_security_issues"], ["sec-1"])
-        self.assertEqual(events[8]["details"]["closed_security_issues"], ["sec-1"])
-        self.assertEqual(events[4]["stage_to"], "awaiting_executor")
+        by_type = {event["event_type"]: event for event in events}
+        self.assertEqual(by_type["auditor_rework"]["details"]["opened_security_issues"], ["sec-1"])
+        self.assertEqual(by_type["auditor_rework"]["stage_to"], "awaiting_executor")
+        self.assertEqual(by_type["auditor_pass"]["details"]["closed_security_issues"], ["sec-1"])
 
     def test_owner_stops_mission_and_starts_another(self):
         self.start()

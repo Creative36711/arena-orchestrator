@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from . import process
-from .answers import BOTH, CODE, TEXT
+from .answers import BOTH, CODE, TEXT, answer_file_name
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
@@ -110,6 +110,21 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--parallel", action="store_true",
                          help="явно включить параллельный режим: независимые карточки выполняются "
                               "одновременно, зависимые открываются после pass своих зависимостей")
+    command.add_argument("--bootstrap", action="store_true",
+                         help="планировочная первая миссия нового проекта: Reviewer читает черновые "
+                              "документы по путям из цели и возвращает план проекта (инварианты, "
+                              "варианты, фазы с гейтами, первую миссию); кодовые карточки запрещены")
+    command.add_argument("--id", help="id миссии; без него создаётся случайный")
+    command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
+                         help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
+
+    command = commands.add_parser(
+        "next-mission",
+        help="начать следующую миссию без цели владельца: база — принятый результат "
+             "последней completed-миссии, цель выбирает Reviewer в proposal")
+    _require_project(command)
+    command.add_argument("--parallel", action="store_true",
+                         help="явно включить параллельный режим, как у new-mission")
     command.add_argument("--id", help="id миссии; без него создаётся случайный")
     command.add_argument("--phase-id", "--phase", dest="phase_id", metavar="ID",
                          help="необязательный id открытой фазы этого проекта; миссия будет к ней привязана")
@@ -224,7 +239,9 @@ def build_parser() -> argparse.ArgumentParser:
 def _add_answer_source(command: argparse.ArgumentParser) -> None:
     """Источник ответа: файл, строка или stdin (одинаково для apply и validate)."""
     source = command.add_mutually_exclusive_group()
-    source.add_argument("--file", metavar="ФАЙЛ", help="файл с ответом; без --file и --json — stdin")
+    source.add_argument("--file", metavar="ФАЙЛ",
+                        help="файл с ответом; для bridge-проекта — только каноническое имя "
+                             "answer-<step_id>.json (D-010); без --file и --json — stdin")
     source.add_argument("--json", help="ответ одной строкой")
 
 
@@ -347,13 +364,20 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "new-mission":
         goal = args.goal if args.goal_file is None else _read_file(args.goal_file)
         return store.new_mission(args.project, goal, args.base_sha, args.id, parallel=args.parallel,
-                                 phase_id=args.phase_id)
+                                 phase_id=args.phase_id, bootstrap=args.bootstrap)
+    if args.command == "next-mission":
+        return store.next_mission(args.project, args.id, parallel=args.parallel,
+                                  phase_id=args.phase_id)
     if args.command == "apply":
-        return store.apply_result(parse_agent_answer(_read_answer(args)))
+        # Прямой --file bridge-проекта обязан называться канонически (D-010);
+        # stdin и --json имени файла не имеют, watch по inbox имя не проверяет.
+        return store.apply_result(parse_agent_answer(_read_answer(args)),
+                                  answer_filename=Path(args.file).name if args.file else None)
     if args.command == "validate":
         raw = _read_answer(args)
         try:
-            store.validate_result(parse_agent_answer(raw))
+            store.validate_result(parse_agent_answer(raw),
+                                  answer_filename=Path(args.file).name if args.file else None)
         except ValidationError as exc:
             raise add_error_context(raw, exc) from exc
         return "OK"
@@ -404,7 +428,10 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "history":
         result = _history(store, project_id, args)
     else:
-        result = store.next_prompt(project_id, step_id=args.step, card_id=args.card)
+        # Команда prompt — выдача, а не показ: страница интерфейса только
+        # показывает промпт (next_prompt, без записи в базу), а здесь пишется
+        # журнал prompt_issued — граница переиздания плана.
+        result = store.issue_prompt(project_id, step_id=args.step, card_id=args.card)
     return result if args.out is None else _save(_as_text(result), args.out)
 
 
@@ -485,9 +512,12 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         f"Полный технический промпт: {target}",
     ]
     # Direct сохраняет прежнюю карточку дословно; остальным режимам нужен путь
-    # для ответа, вычисленный от уже созданного файла промпта.
+    # для ответа, вычисленный от уже созданного файла промпта. Ожидаемый файл
+    # ответа (D-010) печатается сразу за путём техпромпта в outbox.
     if str(data.get("access_mode") or "").strip().casefold() != "direct":
-        lines.append(f"Inbox для JSON-ответов: {target.parent.with_name('inbox')}")
+        inbox = target.parent.with_name("inbox")
+        lines.append(f"Ожидаемый файл ответа: {inbox / answer_file_name(data['step_id'])}")
+        lines.append(f"Inbox для JSON-ответов: {inbox}")
     lines.append("Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.")
     if reused:
         lines.append("Файл техпромпта уже создан раньше с этим же содержимым и не перезаписывался.")

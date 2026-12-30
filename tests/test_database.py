@@ -809,5 +809,43 @@ class TestAtomicity(StoreTestCase):
         self.assertEqual(self.stage(), "awaiting_executor")
 
 
+class TestMigrationFromSchema6(TempDirTestCase):
+    """База схемы 6 (фазы, без реестра миноров): migrate добавляет minor_remarks,
+    данные целы, старая база до migrate программой не используется."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(database.initialize(self.db))
+        store = Store(self.db)
+        store.create_project("Проект", REPO, "proj-a")
+        store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("DROP TABLE minor_remarks")
+            conn.execute("PRAGMA user_version = 6")
+            conn.commit()
+
+    def test_schema6_requires_migrate_then_reads(self):
+        self.assertEqual(database.inspect(self.db), database.PREVIOUS6)
+        with self.assertRaisesRegex(DatabaseFileError, "migrate"):
+            database.require_current(self.db)
+
+        def rows(table):
+            with closing(sqlite3.connect(self.db)) as conn:
+                return conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+
+        projects, missions = rows("projects"), rows("missions")
+        report = database.migrate(self.db)
+        self.assertTrue(report["migrated"])
+        self.assertEqual(database.inspect(self.db), database.CURRENT)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM minor_remarks").fetchone()[0], 0)
+        # Миграция только добавила таблицу: прежние данные не тронуты.
+        self.assertEqual((rows("projects"), rows("missions")), (projects, missions))
+        store = Store(self.db)
+        self.assertEqual(store.status("proj-a")["mission"]["open_minors"], 0)
+        self.assertEqual(database.migrate(self.db), {"migrated": False, "database": str(self.db)})
+
+
 if __name__ == "__main__":
     unittest.main()

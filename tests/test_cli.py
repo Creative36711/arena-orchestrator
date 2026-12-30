@@ -754,7 +754,11 @@ class TestHandoff(CliTestCase):
         # Регистр и внешние пробелы обрабатываются так же, как в техпромпте.
         self.ok("project-set", "--project", "proj-a", "--host-name", "DESKTOP-TEST1",
                 "--access-mode", "  ThRoUgH ThE BrIdGe  ")
-        self.ok("apply", "--file", self.answer_file("предложение"))  # открытый шаг — Executor
+        # Bridge-проект принимает прямой apply --file только под каноническим именем (D-010).
+        proposal = fill(self.ok("prompt", "--project", "proj-a"))
+        proposal_file = self.dir / f"answer-{proposal['step_id']}.json"
+        proposal_file.write_text(json.dumps(proposal, ensure_ascii=False), encoding="utf-8")
+        self.ok("apply", "--file", proposal_file)  # открытый шаг — Executor
         tech = self.ok("prompt", "--project", "proj-a")
         step_id = re.search(r"Step \(step_id\): (\S+)", tech).group(1)
         file = self._prompt_file(step_id)

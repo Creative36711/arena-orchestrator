@@ -20,7 +20,7 @@ import json
 from typing import Any, Callable, Iterable
 
 from . import process
-from .answers import CODE, TEXT, UNCLEAR
+from .answers import CODE, TEXT, UNCLEAR, executor_feedback_template
 from .feedback import CRITICAL, FEEDBACK_DATA_WARNING_EN, feedback_owner_action
 from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
@@ -92,6 +92,17 @@ _PHASE_PROPOSAL = (
     "the project's open phase; gates for an existing phase and version cannot be changed silently.\n"
 )
 
+_PROPOSAL_V2 = (
+    "Optional mission criteria (proposal v2): leave \"criteria\": null (or omit it) for a legacy v1\n"
+    "plan. To use v2, replace null with a non-empty list of mission criteria c1, c2, … — objects\n"
+    "with fields \"id\" and \"text\", for example {\"id\": \"c1\", \"text\": \"...\"}. Then every card must also\n"
+    "declare \"covers\" (a non-empty list of those ids), \"negative_case\" (text), \"allowed_paths\" (a\n"
+    "list of path strings; non-empty for a code card) and \"context_files\" (a list, possibly empty);\n"
+    "\"commands\" (a list of strings), \"cost\" and \"risk\" (declared strings) are optional when present.\n"
+    "Validation layer 1 refuses a plan with an uncovered mission criterion by naming it, and leaves\n"
+    "the database unchanged.\n"
+)
+
 _ASK_FOR_DETAILS = (
     "If the description of the problem is too thin to check it, do not guess and do not\n"
     "return JSON: ask the owner for the output of `history --issue <id> --for-auditor`. It\n"
@@ -140,8 +151,19 @@ def _proposal(view: dict[str, Any]) -> list[str]:
         _header(view, "Reviewer — mission planning", _READ_ONLY,
                 f"Mission base SHA: {view['mission']['base_sha']} — work starts from it"),
         _DATA_NOTE,
-        _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"]),
+        _quoted("Owner request — the mission goal:", view["mission"]["owner_goal"] or ""),
+        ("" if view["mission"]["owner_goal"] and view["mission"]["owner_goal"].strip() else
+         "No owner goal: this mission was started with next-mission from the last accepted result. "
+         "Propose the next mission of the project's active phase; if none fits, register a new phase "
+         "with the optional phase block below and plan that phase's next mission."),
+        ("" if not view["mission"].get("bootstrap") else
+         "Bootstrap (planning-only) mission: read the draft documents at the paths named in the goal "
+         "above before planning. This mission writes no repository files: every card of this mission "
+         "must declare \"code_change\": false, and the program refuses a code card here. In \"plan\" "
+         "return the project plan: its invariants, the considered variants, its phases with gates, "
+         "and the first mission (goal and cards) that the owner starts afterwards."),
         _PHASE_PROPOSAL,
+        _PROPOSAL_V2,
         ("Split this request into cards and state the dependencies between them. Independent cards run\n"
          "at the same time by different agents. Do not invent another task and do not widen the request.\n"
          "If it is unclear or impossible, do not return JSON: ask the owner a question in plain text."
@@ -206,6 +228,65 @@ def _recovery(view: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _allowed_paths_note(record: dict[str, Any]) -> str:
+    """Разрешённые пути карточки v2: files_changed обязан остаться внутри них.
+
+    У legacy-карточек v1 поля нет — раздела нет, и промпт прежний байт-в-байт.
+    """
+    allowed = record["card"].get("allowed_paths")
+    if allowed is None:
+        return ""
+    lines = [
+        "Allowed paths for this card (proposal v2): every entry in \"files_changed\" must stay",
+        "inside one of these paths or globs, or the program refuses the answer:",
+        *(f"- {path}" for path in allowed),
+    ]
+    return "\n".join(lines)
+
+
+def _oracle_commands(record: dict[str, Any]) -> str:
+    """Объявленные oracle-команды карточки (proposal v2) для аудитора.
+
+    ``commands`` — это проверки, которые карточка объявила заранее; аудитор
+    подтверждает критерий только основой с реально запущенной командой. У
+    legacy-карточек v1 и у карточек без commands раздела нет: промпт прежний.
+    """
+    commands = record["card"].get("commands")
+    if not commands:
+        return ""
+    return "\n".join([
+        "Declared oracle commands of this card (proposal v2) — the checks the card promised.",
+        "Run them on this result and use their output as the basis; a criterion is confirmed",
+        "only by a command that was actually run:",
+        *(f"- {command}" for command in commands),
+    ])
+
+
+def _auditor_scope(record: dict[str, Any]) -> str:
+    """Скоуп карточки для аудитора: версия и разрешённые пути (proposal v2).
+
+    Ревизия карточки по scope_request создаёт новую версию с более широким
+    allowed_paths, и результат проверяется уже по ней: без этой секции
+    расширенный scope видел бы только исполнитель, и аудитор не отличил бы
+    файл в новом скоупе от файла вне его. Номер версии назван намеренно —
+    по нему видно, что проверяется новая карточка, а не карточка из плана.
+    У legacy-карточек v1 поля allowed_paths нет: раздела нет, и промпт остаётся
+    прежним байт-в-байт.
+    """
+    allowed = record["card"].get("allowed_paths")
+    if allowed is None:
+        return ""
+    version = record["card"].get("version", 1)
+    return "\n".join([
+        f"Allowed paths of this card, version {version} (proposal v2) — the scope this result is",
+        "checked against. The card can be revised during the step: this list is the current",
+        "version produced by revise_card (a scope request widens it), so check the result against",
+        "it, not against the version in the plan. Files outside these paths are a rework remark,",
+        "not a pass:",
+        *(f"- {path}" for path in allowed),
+    ])
+
+
 def _executor(view: dict[str, Any]) -> list[str | None]:
     record = view["current"]
     code_change = record["card"]["code_change"]
@@ -259,6 +340,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         _remarks("Auditor remarks to resolve:", record["remarks"]),
         _quoted_items("Criteria not confirmed by the last check:", failed),
         _clarifications(record),
+        _feedbacks(record),
         _issues("Open critical security issues:", here,
                 "Fix them in this same step even if the card description does not mention them: without\n"
                 "a confirmed closure the auditor cannot give pass.\n"
@@ -275,6 +357,12 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
                 "your text too, remove it from the text."),
         _check_types(view["open_issues"]),
         delivery,
+        _allowed_paths_note(record),
+        _executor_feedback_note(view),
+        "Plan revision: this prompt has been issued to you, so the whole-plan revision window\n"
+        "is already closed — the Reviewer can no longer replace the plan by returning a new\n"
+        "mission_proposal against this step (that was possible only before the first Executor\n"
+        "prompt was issued). From now on the plan changes only through revise_card resolutions.",
         _parallel_executor_note(view),
         'The "summary" field is kept in history, but the auditor does not see it: it checks the\n'
         "result itself, not explanations.",
@@ -294,6 +382,8 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         _DATA_NOTE,
         _NO_SHARED_CHECKOUT,
         *_task(view),
+        _auditor_scope(record),
+        _oracle_commands(record),
         _audited_result(view),
         _audit_steps(view) if sha else None,
         _rejected_commits(view),
@@ -301,6 +391,7 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                  record["remarks"],
                  "Check every point against the current result yourself. The executor's explanations\n"
                  "are deliberately not included here."),
+        _attempt_focus(view),
         _clarifications(record),
         _issues("Open critical security issues checked by this card:", here,
                 (f"Check each one on commit {sha}, not by the executor's\nwords," if sha else
@@ -328,8 +419,8 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         "  the executor and the next auditor get them verbatim.\n"
         '- "clarification" — the verdict cannot be given without a Reviewer answer. Ask the question\n'
         '  in "clarification_question"; this same result comes back for checking as a new step.\n'
-        f"  Clarifications used: {used} of {process.MAX_CLARIFICATIONS}; a request beyond the limit stops\n"
-        "  the mission.\n"
+        f"  Clarifications used: {used} of {process.MAX_CLARIFICATIONS}; a request beyond the limit blocks\n"
+        "  the mission instead of stopping it — the same step resumes after the owner unblocks it.\n"
         '- Record a new critical security issue in "critical_security_issues".\n'
         f"{_new_issue_rules(view)}\n"
         f'  Return a "{CODE if sha else TEXT}" or "{UNCLEAR}" problem together with rework or\n'
@@ -340,7 +431,11 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
            "  pass is possible with it. It stays open until the audit of a suitable card closes it.\n")
         + '- With rework and clarification the lists "resolved_remarks" and\n'
         '  "resolved_security_issues" must be empty: a closure is recorded only\n'
-        "  together with pass.",
+        "  together with pass.\n"
+        '- Remarks on a "pass" do not block it: the program registers each one as a minor\n'
+        "  remark (minor-N) in the project registry, and the Reviewer gives it a disposition\n"
+        '  at final acceptance. Put in "remarks" only what is genuinely minor; anything that\n'
+        "  must be fixed belongs in a rework remark instead.",
     ]
 
 
@@ -360,7 +455,54 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         "Answer the question substantively, relying on the goal and the criteria. You do not give\n"
         "the verdict: the auditor gets the question and your answer and continues checking the same\n"
         "result. If the answer implies that the result must be fixed, say so directly — the auditor\n"
-        "will issue rework. Only the auditor can close a critical issue.",
+        "will issue rework. Only the auditor can close a critical issue.\n"
+        "Set \"resolution\" to the outcome: \"answer\" (default) keeps checking the same result;\n"
+        "\"revise_card\" replaces the card with a new version — add the full card object to \"card\"\n"
+        "(same id and code_change, the same fields as in the proposal, no \"version\" field: the\n"
+        "program increments it) and the executor redoes the card as a new attempt; a card can be\n"
+        "revised once. \"physical_blocker\" moves the mission to blocked with your \"answer\" as the reason;\n"
+        "the owner resumes it with the resume command, and the same step continues.",
+    ]
+
+
+def _feedback(view: dict[str, Any]) -> list[str]:
+    record = view["current"]
+    card = record["card"]
+    pending = next((item for item in reversed(record.get("feedbacks") or [])
+                    if item.get("status") == "pending"), None)
+    lines = [f"- Card {card['id']} (version {int(card.get('version', 1))}, "
+             f"revisions used: {record.get('revisions', 0)} of 1): {card['title']}"]
+    if card.get("allowed_paths") is not None:
+        lines.append(f"- Card allowed_paths: {', '.join(card['allowed_paths']) or '(none)'}")
+    feedback_lines: list[str] = []
+    if pending is not None:
+        feedback_lines.append(f"Kind: {pending['kind']}")
+        if pending.get("requested_paths"):
+            feedback_lines.append(f"Requested paths: {', '.join(pending['requested_paths'])}")
+        if pending.get("finding_ids"):
+            feedback_lines.append(f"Finding ids: {', '.join(pending['finding_ids'])}")
+    return [
+        _header(view, "Reviewer — executor feedback", _READ_ONLY),
+        _DATA_NOTE,
+        _quoted("Executor's feedback (blocking):",
+                ((pending["message"] if pending else "(no pending feedback)"))),
+        *([f"| {' | '.join(feedback_lines)}"] if feedback_lines else []),
+        *_task(view),
+        "\n".join(lines),
+        _quoted("Card description:", card["description"]),
+        _criteria("Card criteria:", card["criteria"]),
+        _remarks("Auditor remarks on this card:", record["remarks"]),
+        _clarifications(record, answered_only=True),
+        "Resolve the executor's feedback with \"resolution\":\n"
+        "- \"answer\" — respond in \"answer\"; the executor continues the same attempt with the\n"
+        "  card unchanged.\n"
+        "- \"revise_card\" — add the full revised card object to \"card\" (same id, code_change,\n"
+        "  title/description/criteria and, for a v2 card, covers/negative_case/allowed_paths/\n"
+        "  context_files; no \"version\" field — the program increments it). A scope_request is\n"
+        "  granted only if the new allowed_paths include every requested path. One revision per\n"
+        "  card; the executor continues the same attempt under the new version.\n"
+        "- \"physical_blocker\" — the work cannot proceed for a physical reason: put that reason\n"
+        "  in \"answer\" and the mission moves to blocked until the owner resumes it.",
     ]
 
 
@@ -375,6 +517,7 @@ def _final(view: dict[str, Any]) -> list[str]:
             *_goals(mission),
             *(_accepted_card(record) for record in view["cards"]),
             _final_issues(view),
+            _open_minors_section(view),
             _parallel_integration(view),
             "Check the integrated result yourself: check out the integrated_sha you name, study\n"
             "the whole diff from the base SHA and run the checks on the integrated tree itself.\n"
@@ -395,6 +538,7 @@ def _final(view: dict[str, Any]) -> list[str]:
         *_goals(mission),
         *(_accepted_card(record) for record in view["cards"]),
         _final_issues(view),
+        _open_minors_section(view),
         "Check the result yourself: check out the final SHA"
         + (" and study the diff from the base.\n" if mission["result_sha"] != mission["base_sha"]
            else ". Code did not change in\nthis mission: compare the card texts with it.\n")
@@ -414,6 +558,7 @@ _BUILDERS: dict[str, Callable[[dict[str, Any]], list[str | None]]] = {
     process.EXECUTOR: _executor,
     process.AUDITOR: _auditor,
     process.CLARIFICATION: _clarification,
+    process.FEEDBACK: _feedback,
     process.FINAL: _final,
 }
 
@@ -759,6 +904,25 @@ def _how_to_close(view: dict[str, Any], issues: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
+def _open_minors_section(view: dict[str, Any]) -> str | None:
+    """Открытые миноры миссии в промпте финальной приёмки (D-11).
+
+    Reviewer обязан дать диспозицию по каждому: fix_by_card / defer (с
+    обоснованием, минор остаётся открытым) / dismiss. Нет миноров — раздела
+    нет, и промпт остаётся прежним байт-в-байт.
+    """
+    minors = view.get("open_minors", [])
+    if not minors:
+        return None
+    lines = [
+        'Open minor remarks of this mission — give each one a disposition in "minor_dispositions": '
+        "fix_by_card (a card will fix it), defer (postponed; \"basis\" is required and the minor "
+        "stays open) or dismiss. Accept and reject both require a disposition for every minor below.",
+        *[f"| {minor['id']} (card {minor['card_id']}): {minor['text']}" for minor in minors],
+    ]
+    return "\n".join(lines)
+
+
 def _final_issues(view: dict[str, Any]) -> str:
     if not view["open_issues"] and not view["closed_issues"]:
         return "Critical security issues: none recorded in the project."
@@ -805,8 +969,25 @@ def _tool_feedback(view: dict[str, Any]) -> str:
 
 def _answer_section(view: dict[str, Any]) -> str:
     template = json.dumps(process.answer_template(view), ensure_ascii=False, indent=2)
+    # D-010: bridge-проект получает точный ожидаемый путь файла ответа и правило
+    # «в чат — только подтверждение одной строкой». Прочие промпты прежние байт-в-байт.
+    answer_path = view.get("answer_file_path")
+    project = view.get("project") or {}
+    if answer_path and str(project.get("access_mode") or "").strip().casefold() == "through the bridge":
+        intro = (
+            "Write the answer as a single JSON object into the file\n"
+            f"{answer_path}\n"
+            "— the exact expected path; the file name is the canonical answer-<step_id>.json derived\n"
+            "from this step's id, with no variations by role or mission. Every answer is a new file:\n"
+            "never reuse or overwrite the file written for another step — its name belongs to that\n"
+            "step. Do not put the JSON in the\n"
+            "chat: in the chat return only a one-line confirmation that the file has been written.\n"
+            "Replace every\n"
+        )
+    else:
+        intro = "Answer with a single JSON object only, without any text around it. Replace every\n"
     return (
-        "Answer with a single JSON object only, without any text around it. Replace every\n"
+        f"{intro}"
         "«<<ЗАПОЛНИ: …>>» placeholder — it is a fixed program token, not a word to translate —\n"
         "because an answer with an unfilled placeholder is refused. Do not change the identifying\n"
         "values (project_id, mission_id, step_id, card_id, attempt): step_id binds the answer to\n"
@@ -831,6 +1012,40 @@ def _base(record: dict[str, Any]) -> str:
     return f"{record['base_sha']} ({source})"
 
 
+def _attempt_focus(view: dict[str, Any]) -> str | None:
+    """Claim-freeze lite (D-11 п.3): со второй попытки акцент — закрытие
+    прежних замечаний и регрессия по критериям карточки.
+
+    Валидация не меняется (pass по-прежнему требует met по всем критериям и
+    точный набор resolved_remarks): только промпт называет, что важно именно
+    сейчас. На первой попытке раздела нет — промпт прежний.
+    """
+    attempt = view["step"]["attempt"]
+    if attempt < 2:
+        return None
+    record = view["current"]
+    ids = ", ".join(item["id"] for item in record["remarks"])
+    names = f" ({ids})" if ids else ""
+    commands = record["card"].get("commands") or []
+    regression = (
+        "- regression: re-check every criterion of this card on the current result, not only\n"
+        "  the points the remarks name."
+    )
+    if commands:
+        # Oracle-команды карточки и есть регрессия: их запуск повторяется на новой попытке.
+        regression = (
+            "- regression: re-check every criterion of this card on the current result, not only\n"
+            "  the points the remarks name, and run the declared oracle commands again:\n"
+            + "\n".join(f"  - {command}" for command in commands)
+        )
+    return (
+        f"This is attempt {attempt} of this card. Focus now:\n"
+        f"- close every prior remark{names} in \"resolved_remarks\", each with a basis from your own\n"
+        "  check of the current result — a remark stays open until it is actually fixed here;\n"
+        f"{regression}"
+    )
+
+
 def _remarks(title: str, remarks: list[dict[str, Any]], note: str = "") -> str:
     items = [(f"{item['id']} (attempt {item['attempt']}):", item["text"]) for item in remarks]
     return _quoted_items(title, items, note)
@@ -843,6 +1058,41 @@ def _clarifications(record: dict[str, Any], *, answered_only: bool = False) -> s
         if item["answer"] is not None:
             items += [(f"Question {number}:", item["question"]), (f"Answer {number}:", item["answer"])]
     return _quoted_items(title, items)
+
+
+def _feedbacks(record: dict[str, Any]) -> str:
+    items = []
+    for number, item in enumerate(record.get("feedbacks") or [], start=1):
+        head = (f"Feedback {number} ({item['kind']}, attempt {item['attempt']}, "
+                f"{item['status']}):")
+        items.append((head, item["message"]))
+        if item.get("resolution") and item.get("answer"):
+            items.append((f"Resolution {number} ({item['resolution']}):", item["answer"]))
+    return _quoted_items("Executor feedback on the card:", items)
+
+
+def _executor_feedback_note(view: dict[str, Any]) -> str:
+    """Как задать вопрос Reviewer вместо результата (D-6).
+
+    Пример напечатан со сдвигом: единственный шаблон ответа в начале строки —
+    шаблон результата, его выделяют считыватели промпта.
+    """
+    step, record = view["step"], view["current"]
+    envelope = {"project_id": view["project"]["id"], "mission_id": view["mission"]["id"],
+                "step_id": step["id"], "card_id": record["card"]["id"], "attempt": step["attempt"]}
+    example = json.dumps(executor_feedback_template(envelope), ensure_ascii=False, indent=2)
+    indented = "\n".join(f"  {line}" for line in example.splitlines())
+    return (
+        "Feedback instead of a result:\n"
+        "If you cannot start or continue without the Reviewer — an unclear spec, a needed path\n"
+        "outside the card, a conflict with another instruction — return an executor_feedback\n"
+        "object instead of the result (same envelope fields): \"kind\" is one of question,\n"
+        "blocker, scope_request, spec_conflict, proposal, dispute; \"message\" states the problem;\n"
+        "\"blocking\": true opens a Reviewer step and does not consume the attempt; false only\n"
+        "records the note and you continue this attempt. scope_request must list\n"
+        "\"requested_paths\"; \"finding_ids\" may name remark ids it concerns. Example:\n"
+        f"{indented}"
+    )
 
 
 def _issues(title: str, issues: list[dict[str, Any]], note: str = "") -> str:

@@ -65,7 +65,14 @@ def read_paths(path: Path) -> list[str]:
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """SHA-256 содержимого без зависимости от конца строк.
+
+    git на Windows может выдать файл с CRLF (``core.autocrlf``), и тогда байтовый
+    хеш отличается от закреплённого при том же содержимом. Закрепляем нормаль-
+    ное представление: CRLF приводится к LF, поэтому проверка одна и та же на
+    Linux и Windows.
+    """
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 class TestApprovedPaths(unittest.TestCase):

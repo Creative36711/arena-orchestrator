@@ -1,6 +1,6 @@
 {
   "base_sha": "6964136ec382ea4f2eedc00b8e76eae6d3c5c959",
-  "note": "Замороженный интерфейс: ui.py и test_ui.py совпадают с версией базового коммита. Изменение этих файлов допускается только с явно записанной ревизией scope владельцем (tests/data/ui-scope-revision.json).",
+  "note": "Замороженный интерфейс: ui.py и test_ui.py совпадают с версией базового коммита. SHA-256 считается по содержимому с CRLF, приведённым к LF, поэтому значение одно и то же на Linux и Windows. Изменение этих файлов допускается только с явно записанной ревизией scope владельцем (tests/data/ui-scope-revision.json).",
   "paths": {
     "arena_orchestrator/ui.py": "14d458cfdae72d527f6b52bd81253bdb68963775a46c2e918d6885fe180a30e4",
     "tests/test_ui.py": "80cce1e2b65119f0896d2343fa3c76ed97d6aece3af9e6571b26f2b417bcc409"

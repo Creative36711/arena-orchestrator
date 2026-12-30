@@ -431,6 +431,9 @@ def _subject(view: dict[str, Any]) -> int:
 
 def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
+    # Ацикличность и покрытие критериев проверены внутри read_proposal; здесь —
+    # непересечение allowed_paths одновременно готовых карточек (D-014).
+    answers.require_disjoint_allowed_paths(proposal["cards"])
     deps = {card["id"]: list(card.get("depends_on") or []) for card in proposal["cards"]
             if card.get("depends_on")}
     details = {"goal": proposal["goal"], "cards": [card["id"] for card in proposal["cards"]],

@@ -634,6 +634,79 @@ def _require_valid_dependencies(cards: list[dict[str, Any]]) -> None:
             stack.append((dep, iter(graph[dep])))
 
 
+def require_disjoint_allowed_paths(cards: list[dict[str, Any]]) -> None:
+    """Параллельный план: allowed_paths несравнимых карточек не пересекаются (D-014).
+
+    Сравнимые карточки (зависимая идёт после своей зависимости) пересекаться
+    могут — они не готовятся одновременно. Несравнимые готовятся одновременно,
+    поэтому общий путь у них — отказ с именованием пары: разделите пути или
+    постройте зависимость между карточками. Карточки без ``allowed_paths``
+    (legacy v1) проверка пропускает: ограничивать нечего.
+    """
+    graph = {card["id"]: list(card.get("depends_on") or []) for card in cards}
+    ancestors: dict[str, set[str]] = {}
+    for card_id in graph:
+        seen: set[str] = set()
+        stack = list(graph[card_id])
+        while stack:
+            dep = stack.pop()
+            if dep in seen:
+                continue
+            seen.add(dep)
+            stack.extend(graph.get(dep) or [])
+        ancestors[card_id] = seen
+    for index, first in enumerate(cards):
+        if first.get("allowed_paths") is None:
+            continue
+        for second in cards[index + 1:]:
+            if second.get("allowed_paths") is None:
+                continue
+            if second["id"] in ancestors[first["id"]] or first["id"] in ancestors[second["id"]]:
+                continue
+            for left in first["allowed_paths"]:
+                for right in second["allowed_paths"]:
+                    if _path_patterns_overlap(str(left), str(right)):
+                        raise ValidationError(
+                            f"cards: allowed_paths карточек {first['id']} и {second['id']} пересекаются "
+                            f"({left} / {right}): несравнимые в графе зависимостей карточки готовятся "
+                            "одновременно и не должны трогать одни файлы. Разделите пути или "
+                            "добавьте зависимость между карточками.")
+
+
+def _path_patterns_overlap(first: str, second: str) -> bool:
+    """Пересекаются ли два шаблона allowed_paths в смысле ``_path_allowed``."""
+    left, right = _normalize_repo_path(first), _normalize_repo_path(second)
+    if not left or not right or left == ".." or right == ".." \
+            or left.startswith("../") or right.startswith("../"):
+        return False
+    if left == "**" or right == "**" or left == right:
+        return True
+    if fnmatch.fnmatchcase(right, left) or fnmatch.fnmatchcase(left, right):
+        return True
+    if left.startswith("**/") and fnmatch.fnmatchcase(right, left[3:]):
+        return True
+    if right.startswith("**/") and fnmatch.fnmatchcase(left, right[3:]):
+        return True
+
+    def directory(pattern: str) -> str:
+        return (pattern[:-3] if pattern.endswith("/**") else pattern).rstrip("/")
+
+    dl, dr = directory(left), directory(right)
+    if dl == dr or dl.startswith(dr + "/") or dr.startswith(dl + "/"):
+        return True
+
+    def literal_prefix(pattern: str) -> str:
+        cut = len(pattern)
+        for symbol in "*?[":
+            pos = pattern.find(symbol)
+            if pos != -1:
+                cut = min(cut, pos)
+        return pattern[:cut].rstrip("/")
+
+    pl, pr = literal_prefix(left), literal_prefix(right)
+    return bool(pl and pr and (pl == pr or pl.startswith(pr + "/") or pr.startswith(pl + "/")))
+
+
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
                  {"sha", "branch", "pushed", "result_text", "tool_feedback",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import uuid
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any, Iterable
 
 from . import process
 from .answers import (BOTH, CODE, TEXT, UNCLEAR, answer_file_name, audit_checks, fingerprint,
-                      read_envelope, require_criterion_coverage)
+                      read_envelope, require_criterion_coverage, require_disjoint_allowed_paths)
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
 from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
@@ -1005,6 +1006,10 @@ class Store:
         """
         with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            if _is_parallel(mission) and step["stage"] == process.EXECUTOR:
+                _require_clean_git_tree(
+                    _project(conn, project_id).get("repo_folder"),
+                    f"Старт карточки {_step_card_id(mission, step)} параллельной миссии")
             text = build_prompt(self._prompt_view(conn, mission, step))
             _record_prompt_issued(conn, step)
             return text
@@ -1027,6 +1032,10 @@ class Store:
         """
         with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            if _is_parallel(mission) and step["stage"] == process.EXECUTOR:
+                _require_clean_git_tree(
+                    _project(conn, project_id).get("repo_folder"),
+                    f"Старт карточки {_step_card_id(mission, step)} параллельной миссии")
             view = _view(conn, mission, step, lang=PROMPT_LANG)
             view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
             text = build_prompt(view)
@@ -1259,6 +1268,10 @@ def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> 
     cards = [revised_card if record["card"]["id"] == revised_card["id"] else record["card"]
              for record in view["cards"]]
     require_criterion_coverage(cards, view["mission"].get("criteria"))
+    # Ревизия не должна молча вернуть в параллельный план пересечение
+    # allowed_paths одновременно готовых карточек (D-014).
+    if _is_parallel(view["mission"]):
+        require_disjoint_allowed_paths(cards)
     return cards
 
 
@@ -1386,6 +1399,39 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     }
 
 
+def _require_clean_git_tree(folder: str | None, what: str) -> None:
+    """Отказ старта/синхронизации параллельной карточки при грязном дереве (D-014).
+
+    Проверяется только заданная папка репозитория проекта на этой машине:
+    нет папки, нет git или папка не рабочее дерево — проверять нечего (прежнее
+    поведение). Непустой ``git status --porcelain`` — отказ с именованием
+    файлов; force checkout/clean/reset программа не выполняет никогда —
+    владелец сам приводит дерево в порядок и повторяет действие.
+    """
+    if not folder or not Path(folder).is_dir():
+        return
+    try:
+        probe = subprocess.run(["git", "-C", folder, "rev-parse", "--is-inside-work-tree"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=30, check=False)
+        if probe.returncode != 0 or probe.stdout.strip() != "true":
+            return
+        shown = subprocess.run(["git", "-C", folder, "status", "--porcelain"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if shown.returncode != 0:
+        return
+    lines = [line for line in shown.stdout.splitlines() if line.strip()]
+    if lines:
+        raise ValidationError(
+            f"{what}: дерево {folder} не чистое (git status --porcelain):\n"
+            + "\n".join(lines)
+            + "\nПриведите дерево в порядок вручную и повторите: программа "
+              "force checkout/clean/reset не выполняет и чужие правки не трогает.")
+
+
 def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
                         opened: list[str], actually_closed: list[str], already_closed: list[str],
                         feedback_links: list[dict[str, str | None]],
@@ -1434,6 +1480,13 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
             # Перевыдача плана до первого промпта Executor: прежние открытые
             # executor-шаги закрываются отменой, карточки откроются заново.
             cancelled_ids = _cancel_open_steps(conn, mission_id)
+        # Старт карточек (proposal) и синхронизация зависимой карточки (pass
+        # зависимости) отказываются при грязном дереве — до открытия шагов,
+        # транзакция откатит и сам принятый ответ (D-014).
+        _require_clean_git_tree(
+            view["project"].get("repo_folder"),
+            "Старт карточек параллельной миссии" if transition.event == "mission_proposal_applied"
+            else "Синхронизация зависимой карточки параллельной миссии")
         fresh = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
         # Эпоха плана: шаги старого плана (номер <= шага, принявшего proposal)
         # не считаются при открытии карточек нового плана.
@@ -2454,6 +2507,17 @@ def _parallel_card_progress(conn: sqlite3.Connection, mission: sqlite3.Row,
     stepped = {row[0] for row in conn.execute(
         "SELECT DISTINCT card_index FROM steps WHERE mission_id = ? AND card_index IS NOT NULL",
         (mission["id"],))}
+    # integrated_sha после принятой итоговой приёмки фиксируется на каждой
+    # принятой карточке (D-014): карточка слита в общий результат миссии.
+    final_row = conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ?"
+        " AND event_type = 'final_acceptance_applied' ORDER BY id DESC LIMIT 1",
+        (mission["id"],)).fetchone()
+    integrated_sha = None
+    if final_row is not None:
+        final_details = json.loads(final_row["details_json"])
+        if final_details.get("decision") == "accept":
+            integrated_sha = final_details.get("integrated_sha")
     progress = []
     for index, record in enumerate(records):
         card = record["card"]
@@ -2472,6 +2536,8 @@ def _parallel_card_progress(conn: sqlite3.Connection, mission: sqlite3.Row,
             "id": card["id"], "title": card["title"], "depends_on": deps,
             "base_sha": record["base_sha"], "accepted": record["accepted"] is not None,
             "accepted_sha": record["accepted"]["sha"] if record["accepted"] else None,
+            "branch": record["accepted"].get("branch") if record["accepted"] else None,
+            "integrated_sha": integrated_sha if record["accepted"] else None,
             "status": card_status,
             "rejected_attempts": len(record["rejected"]),
             "clarifications_used": len(record["clarifications"]),

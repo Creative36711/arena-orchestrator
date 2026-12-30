@@ -18,6 +18,10 @@ scope. Восстановление возвращает ``arena_orchestrator/ui
 тогда же обновляются закреплённые SHA-256. Если git и базовый коммит всё-таки
 доступны, тест дополнительно сверяет закреплённый список с настоящим
 ``git diff`` — расхождение закреплённых данных с репозиторием не пройдёт молча.
+Сверка пинит исторический диапазон восстановления (согласованный базовый
+коммит Этапа 2 … итоговый коммит восстановления), а не текущий HEAD:
+после интеграции восстановления HEAD принадлежит следующим миссиям, и их
+файлы к границам восстановления отношения не имеют.
 """
 
 from __future__ import annotations
@@ -35,6 +39,9 @@ from support import ROOT
 
 # Согласованный базовый коммит Этапа 2: к его версиям возвращается интерфейс.
 BASE_SHA = "6964136ec382ea4f2eedc00b8e76eae6d3c5c959"
+# Итоговый коммит миссии восстановления (result stage2-recovery, влит в main):
+# исторические границы сверяются именно по диапазону BASE..RECOVERY_RESULT.
+RECOVERY_RESULT_SHA = "4f3c9dc216cf86612feb96308123307ecfb3d59c"
 UI_PATHS = ("arena_orchestrator/ui.py", "tests/test_ui.py")
 
 DATA = ROOT / "tests" / "data"
@@ -142,20 +149,21 @@ class TestAgainstGitHistory(unittest.TestCase):
         self.git = shutil.which("git")
         if self.git is None or not (ROOT / ".git").exists():
             self.skipTest("git или история репозитория недоступны")
-        check = subprocess.run([self.git, "cat-file", "-e", f"{BASE_SHA}^{{commit}}"], cwd=ROOT,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if check.returncode != 0:
-            self.skipTest(f"базового коммита {BASE_SHA} нет в этой истории")
+        for sha in (BASE_SHA, RECOVERY_RESULT_SHA):
+            check = subprocess.run([self.git, "cat-file", "-e", f"{sha}^{{commit}}"], cwd=ROOT,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if check.returncode != 0:
+                self.skipTest(f"коммита {sha} нет в этой истории")
 
     def changed_files(self) -> list[str]:
-        result = subprocess.run([self.git, "diff", "--name-only", BASE_SHA, "HEAD"], cwd=ROOT,
+        result = subprocess.run([self.git, "diff", "--name-only", BASE_SHA, RECOVERY_RESULT_SHA], cwd=ROOT,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         return sorted(line for line in result.stdout.decode("utf-8").splitlines() if line)
 
     def test_git_diff_matches_recovery_list(self):
-        # Закреплённый список — не вера на слово: если репозиторий разошёлся с ним,
-        # тест падает, а не показывает согласованный diff при другом содержимом.
+        # Закреплённый список — не вера на слово: исторический диапазон
+        # восстановления (а не текущий HEAD) обязан совпасть с ним в точности.
         self.assertEqual(sorted(read_paths(RECOVERY_LIST)), self.changed_files())
         for ui_path in UI_PATHS:
             self.assertNotIn(ui_path, self.changed_files(), "UI-файл попал в diff восстановления")

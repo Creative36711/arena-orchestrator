@@ -553,6 +553,11 @@ def _final(view: dict[str, Any]) -> list[str]:
             "name the integrated SHA, how conflicts were resolved and what exactly was run on it.\n"
             '- "reject" — list the remarks in "remarks". The mission stops and waits for\n'
             "  the owner's decision.\n"
+            '- "return_for_rework": true (with "reject" and non-empty "remarks") returns the\n'
+            "  mission for rework instead of stopping it: declare \"fix_cards\" — new cards\n"
+            "  (ordinary plan cards with fresh ids) whose \"covers_remarks\" lists the indexes\n"
+            "  of the remarks each one closes; every remark must be covered. At most 3 returns\n"
+            "  per mission over its whole life; the counter is never reset.\n"
             '- Record a new critical security issue in "critical_security_issues"\n'
             "  together with reject: it stays open and passes to the next mission.\n"
             f"{_new_issue_rules(view)}",
@@ -573,6 +578,11 @@ def _final(view: dict[str, Any]) -> list[str]:
         '  ("confirmed" with a basis) and there are no critical issues.\n'
         '- "reject" — list the remarks in "remarks". The mission stops and waits for\n'
         "  the owner's decision.\n"
+        '- "return_for_rework": true (with "reject" and non-empty "remarks") returns the\n'
+        "  mission for rework instead of stopping it: declare \"fix_cards\" — new cards\n"
+        "  (ordinary plan cards with fresh ids) whose \"covers_remarks\" lists the indexes\n"
+        "  of the remarks each one closes; every remark must be covered. At most 3 returns\n"
+        "  per mission over its whole life; the counter is never reset.\n"
         '- Record a new critical security issue in "critical_security_issues"\n'
         "  together with reject: it stays open and passes to the next mission.\n"
         f"{_new_issue_rules(view)}",

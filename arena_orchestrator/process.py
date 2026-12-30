@@ -119,6 +119,10 @@ class Transition:
     # Новая версия одной карточки (resolution revise_card): store заменяет её
     # в cards_json, не трогая остальные карточки и цель миссии.
     revised_card: dict[str, Any] | None = None
+    # D-016: fix-карточки возврата миссии на доработку: store дописывает их
+    # в конец cards_json и открывает работу с первой (последовательная) или
+    # со всех готовых (параллельная). covers_remarks в cards_json не хранится.
+    fix_cards: list[dict[str, Any]] | None = None
     # D-7: переход в blocked (физический блокер или исчерпан лимит вопросов).
     # Stage при этом — шаг-продолжение: store открывает его, но миссия в
     # blocked не выдаёт промпты и не принимает ответы до resume владельца;
@@ -497,15 +501,61 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
     )
 
 
+# D-016: возвратов финально отклонённой миссии на доработку — не более трёх
+# за всю жизнь миссии; счётчик (события final_return_applied) никогда не
+# сбрасывается, успешный повторный финал его не обнуляет.
+MAX_FINAL_RETURNS = 3
+
+
+def _final_return_or_reject(view: dict[str, Any], final: dict[str, Any],
+                            details: dict[str, Any], *, parallel: bool) -> Transition | None:
+    """Возврат миссии на доработку (D-016) или None, если нужен обычный reject.
+
+    Возврат возможен только с непустыми remarks и fix-карточками (проверено в
+    answers.read_final_acceptance) и только пока счётчик final_returns_used
+    не исчерпан: исчерпание превращает возврат в терминальный reject с
+    эскалацией владельцу.
+    """
+    if not final.get("return_for_rework"):
+        return None
+    used = int(view.get("final_returns_used") or 0)
+    card_count = len(view.get("cards") or [])
+    if used >= MAX_FINAL_RETURNS:
+        details.update({"return_for_rework": True, "final_returns_used": used,
+                        "final_returns_exhausted": True, "remarks": final["remarks"]})
+        warning = (
+            f"Эскалация владельцу: лимит возвратов миссии на доработку исчерпан "
+            f"(final_returns_used={used} из {MAX_FINAL_RETURNS}); миссия остановлена "
+            "как final_rejected, новые fix-карточки не создаются.")
+        typed = _type_warning(view, final["critical"])
+        return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
+                          opened_issues=final["critical"],
+                          warning=" ".join(part for part in (warning, typed) if part),
+                          stop_kind="final_rejected",
+                          stop_reason=("Reviewer отклонил миссию при итоговой приёмке; "
+                                       "возврат на доработку исчерпан (D-016)."))
+    details.update({"decision": "reject", "return_for_rework": True,
+                    "final_returns_used": used + 1, "remarks": final["remarks"],
+                    "fix_cards": final["fix_cards"]})
+    return Transition(event="final_return_applied",
+                      stage=PARALLEL if parallel else EXECUTOR, details=details,
+                      card_index=card_count, attempt=1, fix_cards=final["fix_cards"],
+                      opened_issues=final["critical"])
+
+
 def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     final = answers.read_final_acceptance(payload, card_ids=_card_ids(view),
                                           open_issue_ids=_ids(view["open_issues"]),
                                           concerns=possible_concerns(view),
-                                          open_minor_ids=_ids(view.get("open_minors", [])))
+                                          open_minor_ids=_ids(view.get("open_minors", [])),
+                                          mission_criteria=view["mission"].get("criteria"))
     details = {"decision": final["decision"], "sha": view["mission"]["result_sha"]}
     _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
+    returned = _final_return_or_reject(view, final, details, parallel=False)
+    if returned is not None:
+        return returned
     return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
                       opened_issues=final["critical"],
                       warning=_type_warning(view, final["critical"]),
@@ -668,13 +718,17 @@ def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Tra
         has_code=any(record["card"]["code_change"] for record in view["cards"]),
         base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code,
         rejected_code_shas=[item["sha"] for item in rejected_commits(view)],
-        open_minor_ids=_ids(view.get("open_minors", [])))
+        open_minor_ids=_ids(view.get("open_minors", [])),
+        mission_criteria=view["mission"].get("criteria"))
     details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
                "integrated_sha": final.get("integrated_sha"),
                "integration_basis": final.get("integration_basis")}
     _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
+    returned = _final_return_or_reject(view, final, details, parallel=True)
+    if returned is not None:
+        return returned
     return Transition(event="final_acceptance_applied", stage=STOPPED, details=details,
                       opened_issues=final["critical"],
                       warning=_type_warning(view, final["critical"]),

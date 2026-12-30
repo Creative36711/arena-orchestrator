@@ -1266,6 +1266,25 @@ def _has_executor_answer(conn: sqlite3.Connection, mission_id: str) -> bool:
         (mission_id, process.EXECUTOR)).fetchone() is not None
 
 
+def _cards_with_fix_cards(conn: sqlite3.Connection, mission_id: str,
+                          fix_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """cards_json принятого плана плюс fix-карточки возврата (D-016) в хвост.
+
+    Покрытие замечаний проверено на валидации ответа; здесь второй барьер:
+    id обязаны оставаться уникальными, а ``covers_remarks`` в хранение не
+    попадает (остаётся в деталях события final_return_applied).
+    """
+    row = conn.execute("SELECT cards_json FROM missions WHERE id = ?", (mission_id,)).fetchone()
+    cards = json.loads(row["cards_json"] or "[]")
+    ids = {card["id"] for card in cards}
+    for fix in fix_cards:
+        if fix["id"] in ids:
+            raise ValidationError(f"fix_cards: карточка {fix['id']} уже есть в принятом плане")
+        ids.add(fix["id"])
+        cards.append({key: value for key, value in fix.items() if key != "covers_remarks"})
+    return cards
+
+
 def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> list[dict[str, Any]]:
     """cards_json с одной заменённой карточкой (resolution revise_card).
 
@@ -1360,6 +1379,12 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         # уже несёт version+1); остальные и цель миссии не трогаются.
         changes["cards_json"] = json.dumps(
             _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
+    elif transition.fix_cards:
+        # D-016: fix-карточки дописываются в конец принятого плана; принятые
+        # карточки не меняются. covers_remarks хранится только в событии
+        # перехода, в cards_json карточка — обычная карточка плана.
+        changes["cards_json"] = json.dumps(
+            _cards_with_fix_cards(conn, mission_id, transition.fix_cards), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1469,6 +1494,11 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
     elif transition.revised_card:
         changes["cards_json"] = json.dumps(
             _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
+    elif transition.fix_cards:
+        # D-016 (параллельная ветка): fix-карточки дописываются в хвост плана;
+        # принятые карточки и их интегрированные результаты не меняются.
+        changes["cards_json"] = json.dumps(
+            _cards_with_fix_cards(conn, mission_id, transition.fix_cards), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1484,14 +1514,15 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         cancelled_ids = _cancel_open_steps(conn, mission_id)
     elif transition.stage == process.FINAL:
         next_step_ids = [_open_step(conn, project_id, mission_id, process.FINAL)]
-    elif transition.event in ("mission_proposal_applied", "auditor_pass"):
+    elif transition.event in ("mission_proposal_applied", "auditor_pass", "final_return_applied"):
         if transition.event == "mission_proposal_applied":
             # Перевыдача плана до первого промпта Executor: прежние открытые
             # executor-шаги закрываются отменой, карточки откроются заново.
             cancelled_ids = _cancel_open_steps(conn, mission_id)
         # Старт карточек (proposal) и синхронизация зависимой карточки (pass
         # зависимости) отказываются при грязном дереве — до открытия шагов,
-        # транзакция откатит и сам принятый ответ (D-014).
+        # транзакция откатит и сам принятый ответ (D-014). Возврат на доработку
+        # (D-016) открывает только новые fix-карточки, эпоха — текущий шаг.
         _require_clean_git_tree(
             view["project"].get("repo_folder"),
             "Старт карточек параллельной миссии" if transition.event == "mission_proposal_applied"
@@ -1499,8 +1530,8 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         fresh = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
         # Эпоха плана: шаги старого плана (номер <= шага, принявшего proposal)
         # не считаются при открытии карточек нового плана.
-        plan_after = step["number"] if transition.event == "mission_proposal_applied" \
-            else _plan_epoch(conn, mission_id)
+        plan_after = step["number"] if transition.event in (
+            "mission_proposal_applied", "final_return_applied") else _plan_epoch(conn, mission_id)
         next_step_ids = _open_ready_cards(conn, fresh, plan_after=plan_after)
     else:
         subject = transition.card_index
@@ -2697,6 +2728,11 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "executor_answers": conn.execute(
             "SELECT COUNT(*) FROM steps JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ?", (mission["id"], process.EXECUTOR)).fetchone()[0],
+        # D-016: сколько раз миссию возвращали на доработку с финальной приёмки;
+        # счётчик по журналу и никогда не сбрасывается (успешный финал не обнуляет).
+        "final_returns_used": conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
+            " AND event_type = 'final_return_applied'", (mission["id"],)).fetchone()[0],
         "rehearsal": _rehearsal_state(conn, mission["id"]),
         # Журнал выдачи: сколько промптов Executor уже выдано этой миссии (0 или 1 —
         # пишется только первая выдача). Граница переиздания плана (критерий 5).

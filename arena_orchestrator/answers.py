@@ -316,6 +316,8 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         ],
         "remarks": [placeholder("a remark; if there are none — an empty list []")],
         "critical_security_issues": _new_issues_template(concerns),
+        # D-016: опциональные return_for_rework/fix_cards в шаблон не входят —
+        # их форму и правила называет текст промпта финальной приёмки.
         "tool_feedback": [],
     }
     minors = list(minor_ids)
@@ -1245,15 +1247,100 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
                             mission_criteria=mission_criteria, sibling_cards=sibling_cards)
 
 
+def _read_fix_cards(raw: Any, remarks: list[str], existing_ids: list[str],
+                    mission_criteria: list[dict[str, str]] | None) -> list[dict[str, Any]]:
+    """Fix-карточки возврата миссии на доработку (D-016).
+
+    Каждая карточка — обычная карточка плана (при критериях миссии — со всеми
+    полями v2, включая обязательные commands) плюс ``covers_remarks``: непустые
+    индексы замечаний финала, которые карточка закрывает. Покрытие проверяется
+    здесь, на валидации финального ответа: непокрытое замечание делает ответ
+    невалидным. Id fix-карточек обязаны быть новыми относительно принятого плана.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise ValidationError("fix_cards: ожидается непустой список объектов")
+    v2 = mission_criteria is not None
+    required = _CARD_BASE_FIELDS | {"covers_remarks"} | (_CARD_V2_REQUIRED if v2 else set())
+    optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
+    criteria_ids = [item["id"] for item in mission_criteria] if v2 else []
+    known_ids = set(existing_ids)
+    covered: set[int] = set()
+    cards = []
+    for index, card in enumerate(raw):
+        where = f"fix_cards[{index}]"
+        if v2 and isinstance(card, dict) and "commands" not in card:
+            raise ValidationError(
+                f"{where} (карточка {card.get('id')}): отсутствует обязательное поле commands: "
+                "у карточки v2 обязан быть непустой список oracle-команд "
+                "(нет oracle — карточка невалидна)")
+        require_keys(card, required, optional, where)
+        parsed = {
+            "id": require_id(card["id"], f"{where}.id"),
+            "title": require_line(card["title"], f"{where}.title"),
+            "description": require_text(card["description"], f"{where}.description"),
+            "criteria": require_texts(card["criteria"], f"{where}.criteria", allow_empty=False),
+            "code_change": require_bool(card["code_change"], f"{where}.code_change"),
+        }
+        if parsed["id"] in known_ids:
+            raise ValidationError(
+                f"{where}.id: карточка {parsed['id']} уже есть в принятом плане — "
+                "fix-карточка обязана быть новой")
+        known_ids.add(parsed["id"])
+        if "depends_on" in card:
+            parsed["depends_on"] = _read_depends_on(card["depends_on"], where, parsed["id"])
+        cover_value = card["covers_remarks"]
+        if not isinstance(cover_value, list) or not cover_value:
+            raise ValidationError(f"{where}.covers_remarks: ожидается непустой список индексов замечаний")
+        covers = []
+        for item in cover_value:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValidationError(f"{where}.covers_remarks: индексы обязаны быть целыми числами")
+            if not 0 <= item < len(remarks):
+                raise ValidationError(
+                    f"{where}.covers_remarks: индекс {item} вне списка замечаний "
+                    f"(всего замечаний: {len(remarks)})")
+            if item in covers:
+                raise ValidationError(f"{where}.covers_remarks: индекс {item} указан дважды")
+            covers.append(item)
+        covered.update(covers)
+        parsed["covers_remarks"] = covers
+        if v2:
+            parsed["covers"] = _read_covers(card["covers"], f"{where}.covers")
+            unknown = [cid for cid in parsed["covers"] if cid not in criteria_ids]
+            if unknown:
+                raise ValidationError(
+                    f"{where}.covers: неизвестные критерии миссии: {', '.join(unknown)}")
+            parsed["negative_case"] = require_text(card["negative_case"], f"{where}.negative_case")
+            parsed["allowed_paths"] = _read_paths(card["allowed_paths"], f"{where}.allowed_paths",
+                                                  allow_empty=not parsed["code_change"])
+            parsed["context_files"] = _read_paths(card["context_files"], f"{where}.context_files",
+                                                  allow_empty=True)
+            parsed["commands"] = require_texts(
+                card["commands"], f"{where} (карточка {parsed['id']}).commands", allow_empty=False)
+            if "cost" in card:
+                parsed["cost"] = require_text(card["cost"], f"{where}.cost")
+            if "risk" in card:
+                parsed["risk"] = require_text(card["risk"], f"{where}.risk")
+        cards.append(parsed)
+    uncovered = [index for index in range(len(remarks)) if index not in covered]
+    if uncovered:
+        named = "; ".join(f"[{index}] {remarks[index]}" for index in uncovered)
+        raise ValidationError(
+            "fix_cards: замечания финала без fix-карточки (ответ невалиден): " + named)
+    return cards
+
+
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
                           concerns: tuple[str, ...], parallel: bool = False, has_code: bool = False,
                           base_sha: str | None = None,
                           accepted_code_shas: Iterable[str] = (),
                           rejected_code_shas: Iterable[str] = (),
-                          open_minor_ids: Iterable[str] = ()) -> dict[str, Any]:
+                          open_minor_ids: Iterable[str] = (),
+                          mission_criteria: list[dict[str, str]] | None = None) -> dict[str, Any]:
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
-                 | extra_required, {"tool_feedback", "minor_dispositions"}, "final_acceptance")
+                 | extra_required, {"tool_feedback", "minor_dispositions", "return_for_rework",
+                                    "fix_cards"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",
@@ -1285,7 +1372,28 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             )
     elif not remarks and not critical:
         raise ValidationError("reject требует хотя бы одно конкретное замечание в remarks")
+    # D-016: возврат миссии на доработку возможен только рядом с terminal reject,
+    # с непустыми remarks и fix-карточками, покрывающими каждое замечание.
+    return_for_rework = payload.get("return_for_rework", False)
+    if not isinstance(return_for_rework, bool):
+        raise ValidationError("return_for_rework: ожидается true или false")
+    fix_cards: list[dict[str, Any]] = []
+    if return_for_rework:
+        if decision != "reject":
+            raise ValidationError(
+                "return_for_rework возможен только вместе с reject: миссия возвращается "
+                "на доработку из финального отклонения, а не из приёмки")
+        if not remarks:
+            raise ValidationError(
+                "return_for_rework требует непустых remarks[]: каждое замечание обязано "
+                "получить fix-карточку")
+        fix_cards = _read_fix_cards(payload.get("fix_cards"), remarks, card_ids, mission_criteria)
+    elif payload.get("fix_cards"):
+        raise ValidationError(
+            "fix_cards допустимы только при return_for_rework=true: без возврата "
+            "миссии новые карточки движок не создаёт")
     return {"decision": decision, "critical": critical, "minor_dispositions": dispositions,
+            "remarks": remarks, "return_for_rework": return_for_rework, "fix_cards": fix_cards,
             **integration}
 
 

@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import process
 from .answers import (BOTH, CODE, TEXT, UNCLEAR, answer_file_name, audit_checks, fingerprint,
-                      read_envelope)
+                      read_envelope, require_criterion_coverage)
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
 from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
@@ -1249,9 +1249,17 @@ def _has_executor_answer(conn: sqlite3.Connection, mission_id: str) -> bool:
 
 
 def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> list[dict[str, Any]]:
-    """cards_json с одной заменённой карточкой (resolution revise_card)."""
-    return [revised_card if record["card"]["id"] == revised_card["id"] else record["card"]
-            for record in view["cards"]]
+    """cards_json с одной заменённой карточкой (resolution revise_card).
+
+    Покрытие критериев миссии перепроверяется здесь же — в той же транзакции,
+    что и замена cards_json: ревизия проверяется вместе со всеми карточками
+    миссии, и если после замены критерий остался без покрытия, отказ откатывает
+    всю запись (answers проверяет то же самое до записи — это второй барьер).
+    """
+    cards = [revised_card if record["card"]["id"] == revised_card["id"] else record["card"]
+             for record in view["cards"]]
+    require_criterion_coverage(cards, view["mission"].get("criteria"))
+    return cards
 
 
 def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
@@ -2503,6 +2511,22 @@ def _prompt_rejected_shas(conn: sqlite3.Connection, mission_id: str, step: sqlit
     return shas
 
 
+def _mission_criteria(conn: sqlite3.Connection, mission_id: str) -> list[dict[str, str]] | None:
+    """Критерии миссии v2 — из последнего применённого proposal; None для legacy v1.
+
+    Отдельного хранения нет: критерии живут в details_json события применения
+    плана, поэтому переиздание плана (reproposal) автоматически заменяет набор,
+    а миссия, применённая до v2, остаётся без критериев и без новых проверок.
+    """
+    row = conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ?"
+        " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
+        (mission_id,)).fetchone()
+    if row is None:
+        return None
+    return json.loads(row["details_json"]).get("criteria") or None
+
+
 def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
           lang: str = "ru") -> dict[str, Any]:
     """Всё, что нужно для промпта и проверки ответа на шаг.
@@ -2534,6 +2558,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
                     "execution_mode": (mission["execution_mode"]
                                        if "execution_mode" in mission.keys() else process.SEQUENTIAL),
                     "bootstrap": _mission_bootstrap(conn, mission["id"]),
+                    "criteria": _mission_criteria(conn, mission["id"]),
                     "result_sha": result_sha},
         "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index",
                                                "created_at", "number")},

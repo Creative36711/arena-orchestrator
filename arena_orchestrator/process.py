@@ -213,6 +213,17 @@ def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     )
 
 
+def _coverage_context(view: dict[str, Any]) -> dict[str, Any]:
+    """Критерии миссии и карточки-братья для проверки ревизии карточки.
+
+    Критерии известны только по применённому proposal v2; у legacy v1 их нет,
+    и ревизия идёт по прежним правилам. Проверка покрытия этими данными идёт
+    в decide, то есть до любой записи: неудачная ревизия не трогает базу.
+    """
+    return {"mission_criteria": view["mission"].get("criteria"),
+            "sibling_cards": [record["card"] for record in view["cards"]]}
+
+
 def _pending_feedback(record: dict[str, Any]) -> dict[str, Any] | None:
     """Блокирующий feedback карточки, ожидающий resolution Reviewer."""
     return next((item for item in reversed(record.get("feedbacks") or [])
@@ -267,7 +278,7 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
         raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
     resolved = answers.read_feedback_resolution(
         payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
-        pending_feedback=pending)
+        pending_feedback=pending, **_coverage_context(view))
     return _feedback_resolution_transition(view, resolved)
 
 
@@ -355,7 +366,8 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
     step, record = view["step"], view["current"]
     card = record["card"]
     resolved = answers.read_clarification_answer(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0))
+        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
@@ -508,7 +520,7 @@ def _decide_feedback_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
         raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
     resolved = answers.read_feedback_resolution(
         payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
-        pending_feedback=pending)
+        pending_feedback=pending, **_coverage_context(view))
     return _feedback_resolution_transition(view, resolved, parallel=True)
 
 
@@ -516,7 +528,8 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
     step, record = view["step"], view["current"]
     card = record["card"]
     resolved = answers.read_clarification_answer(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0))
+        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}

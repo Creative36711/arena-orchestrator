@@ -512,6 +512,46 @@ def _require_criterion_coverage(cards: list[dict[str, Any]], criteria: list[dict
             "Непокрытый критерий план не принимает: укажите его в covers хотя бы одной карточки.")
 
 
+def require_criterion_coverage(cards: list[dict[str, Any]],
+                               criteria: list[dict[str, str]] | None) -> None:
+    """Покрытие критериев миссии для готового списка карточек (без criteria — v1: пропуск).
+
+    Общая проверка слоя 1 в одном месте: ею закрывается и применение proposal,
+    и замена cards_json при resolution revise_card — ревизия одной карточки
+    проверяется на всей миссии, а не только на самой себе.
+    """
+    if not criteria:
+        return
+    prepared = [card if "covers" in card else {**card, "covers": []} for card in cards]
+    _require_criterion_coverage(prepared, criteria)
+
+
+def _require_revision_coverage(revised: dict[str, Any], cards: list[dict[str, Any]],
+                               criteria: list[dict[str, str]] | None) -> None:
+    """Ревизия карточки: её covers и покрытие всех братьев проверяются вместе.
+
+    ``cards`` — карточки миссии до ревизии; ``revised`` заменяет свою карточку
+    по id. Неизвестный критерий в covers новой версии и потеря покрытия любого
+    критерия миссии — отказ с именованной причиной. Проверка идёт до записи,
+    поэтому неудачная ревизия не меняет ни cards_json, ни состояние миссии.
+    """
+    if not criteria:
+        return
+    known = {item["id"] for item in criteria}
+    unknown = [criterion_id for criterion_id in revised.get("covers") or [] if criterion_id not in known]
+    if unknown:
+        raise ValidationError(
+            f"card.covers: ревизия карточки {revised['id']} ссылается на отсутствующие критерии "
+            f"миссии: {', '.join(unknown)}; критерии миссии — {', '.join(item['id'] for item in criteria)}")
+    post_revision = [revised if card["id"] == revised["id"] else card for card in cards]
+    try:
+        require_criterion_coverage(post_revision, criteria)
+    except ValidationError as error:
+        raise ValidationError(
+            f"card.covers: ревизия карточки {revised['id']} обязана сохранять покрытие всех "
+            f"критериев миссии. {error}") from error
+
+
 def _read_depends_on(value: Any, where: str, own_id: str) -> list[str]:
     if not isinstance(value, list):
         raise ValidationError(f"{where}.depends_on: ожидается список id карточек")
@@ -897,12 +937,16 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
-                     pending_feedback: dict[str, Any] | None = None) -> dict[str, Any]:
+                     pending_feedback: dict[str, Any] | None = None,
+                     mission_criteria: list[dict[str, str]] | None = None,
+                     sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Общий resolution Reviewer: feedback_resolution и clarification_answer.
 
     Отсутствующий resolution — прежний ответ «answer» (старые clarification
     без поля остаются валидны). Revise допускается один раз на карточку;
-    scope-запрос обязан получить запрошенные пути в новой версии.
+    scope-запрос обязан получить запрошенные пути в новой версии. Ревизия v2
+    проверяется на всей миссии: критерии из covers обязаны существовать, а
+    набор карточек после замены — покрывать все критерии миссии целиком.
     """
     resolution = require_choice(payload.get("resolution", "answer"), "resolution", RESOLUTIONS)
     resolved: dict[str, Any] = {
@@ -919,6 +963,7 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
             raise ValidationError(
                 "card: resolution revise_card обязан вернуть полную новую версию карточки")
         revised = _read_revised_card(payload["card"], card)
+        _require_revision_coverage(revised, list(sibling_cards or [card]), mission_criteria)
         if pending_feedback and pending_feedback.get("kind") == "scope_request":
             # Расширение scope — строгое надмножество прежнего: запрошенные пути
             # присутствуют, ни один прежний путь не отброшен, и набор стал шире.
@@ -951,20 +996,26 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
 
 def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
                              revisions_used: int = 0,
-                             pending_feedback: dict[str, Any] | None = None) -> dict[str, Any]:
+                             pending_feedback: dict[str, Any] | None = None,
+                             mission_criteria: list[dict[str, str]] | None = None,
+                             sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback", "resolution", "card"},
                  "feedback_resolution")
     _check_card(payload, card, attempt)
     return _read_resolution(payload, card, revisions_used=revisions_used,
-                            pending_feedback=pending_feedback)
+                            pending_feedback=pending_feedback, mission_criteria=mission_criteria,
+                            sibling_cards=sibling_cards)
 
 
 def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
-                              revisions_used: int = 0) -> dict[str, Any]:
+                              revisions_used: int = 0,
+                              mission_criteria: list[dict[str, str]] | None = None,
+                              sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"answer"},
                  {"tool_feedback", "resolution", "card"}, "clarification_answer")
     _check_card(payload, card, attempt)
-    return _read_resolution(payload, card, revisions_used=revisions_used)
+    return _read_resolution(payload, card, revisions_used=revisions_used,
+                            mission_criteria=mission_criteria, sibling_cards=sibling_cards)
 
 
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],

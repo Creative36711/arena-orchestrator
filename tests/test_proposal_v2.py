@@ -114,5 +114,118 @@ class TestProposalV2(StoreTestCase):
         self.assertNotIn("covers", self.stored_cards()[0])
 
 
+class TestReviseCardCoverage(StoreTestCase):
+    """Карточка 4 Этапа 2: revise_card перепроверяет критерии миссии целиком.
+
+    Ревизия карточки меняет covers, поэтому одного разбора новой карточки мало:
+    после замены в cards_json каждый критерий миссии обязан остаться покрытым,
+    а неизвестный id в covers — отказ. Проверка идёт в той же транзакции, что и
+    замена cards_json, поэтому неудачная ревизия не меняет базу.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.store.create_project("Проект", REPO, "proj-a")
+
+    def start_v2(self, cards=None, criteria=None):
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        self.store.apply_result(fill(
+            self.store.next_prompt("proj-a"),
+            cards=cards or [v2_card("card-1", covers=("c1",)), v2_card("card-2", covers=("c2",))],
+            criteria=criteria or mission_criteria()))
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def open_feedback(self):
+        """Executor присылает блокирующий feedback — открывается шаг Reviewer."""
+        template = template_of(self.store.next_prompt("proj-a"))
+        payload = {key: template[key] for key in
+                   ("type", "project_id", "mission_id", "step_id", "card_id", "attempt")}
+        payload.update(type="executor_feedback", kind="question",
+                       message="Какой формат выхода нужен?", blocking=True)
+        self.assertTrue(self.store.apply_result(payload)["applied"])
+        self.assertEqual(self.stage(), "awaiting_feedback")
+
+    def resolution(self, card):
+        template = template_of(self.store.next_prompt("proj-a"))
+        self.assertEqual(template["type"], "feedback_resolution")
+        return dict(template, resolution="revise_card", answer="Правлю карточку.", card=card)
+
+    def cards_in_db(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            row = conn.execute("SELECT cards_json FROM missions WHERE id = 'mission-a'").fetchone()
+        return json.loads(row[0])
+
+    def test_revise_card_with_unknown_criterion_is_refused(self):
+        self.start_v2()
+        self.open_feedback()
+        payload = self.resolution(v2_card("card-1", covers=("c999",)))
+        before = self.cards_in_db()
+
+        self.assert_answer_refused(payload, "c999", ValidationError)
+        self.assertEqual(self.cards_in_db(), before)
+        self.assertEqual(self.stage(), "awaiting_feedback")
+
+    def test_revise_card_with_criterion_that_does_not_exist_is_refused(self):
+        # Миссия объявила только c1: covers=[c2] — такой критерий не существует.
+        self.start_v2(cards=[v2_card("card-1", covers=("c1",))],
+                      criteria=mission_criteria()[:1])
+        self.open_feedback()
+        payload = self.resolution(v2_card("card-1", covers=("c2",)))
+
+        self.assert_answer_refused(payload, "c2", ValidationError)
+        self.assertEqual(self.cards_in_db()[0]["covers"], ["c1"])
+        self.assertEqual(self.stage(), "awaiting_feedback")
+
+    def test_revise_card_that_drops_mission_coverage_is_refused(self):
+        # card-1 покрывает c1, card-2 — c2. Ревизия card-1 на covers=[c2] оставила
+        # бы критерий c1 без покрытия, хотя сама новая карточка валидна.
+        self.start_v2()
+        self.open_feedback()
+        payload = self.resolution(v2_card("card-1", covers=("c2",)))
+        before_status = self.store.status("proj-a")
+        before = self.cards_in_db()
+
+        self.assert_answer_refused(payload, "c1", ValidationError)
+        self.assertEqual(self.cards_in_db(), before)
+        self.assertEqual(self.store.status("proj-a"), before_status)
+        self.assertEqual(self.stage(), "awaiting_feedback")
+
+    def test_failed_revision_is_refused_by_validate_without_changes(self):
+        self.start_v2()
+        self.open_feedback()
+        payload = self.resolution(v2_card("card-1", covers=("c2",)))
+        before = self.cards_in_db()
+
+        self.assert_refused(lambda: self.store.validate_result(payload), "c1", ValidationError)
+        self.assertEqual(self.cards_in_db(), before)
+
+    def test_valid_revision_is_stored_after_coverage_succeeds(self):
+        self.start_v2()
+        self.open_feedback()
+
+        applied = self.store.apply_result(self.resolution(v2_card("card-1", covers=("c1", "c2"))))
+        self.assertTrue(applied["applied"])
+        stored = self.cards_in_db()
+        self.assertEqual(stored[0]["version"], 2)
+        self.assertEqual(stored[0]["covers"], ["c1", "c2"])
+        self.assertEqual(stored[1]["covers"], ["c2"])
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_legacy_v1_revision_without_mission_criteria_still_works(self):
+        # Legacy v1: критериев миссии нет, covers у карточек тоже — ревизия идёт
+        # по прежним правилам и не требует покрытия.
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        self.store.apply_result(fill(self.store.next_prompt("proj-a"), cards=[card("card-1")]))
+        self.assertEqual(self.stage(), "awaiting_executor")
+        self.open_feedback()
+
+        applied = self.store.apply_result(
+            self.resolution(card("card-1", criteria=("Новое условие приёмки",))))
+        self.assertTrue(applied["applied"])
+        self.assertEqual(self.cards_in_db()[0]["criteria"], ["Новое условие приёмки"])
+        self.assertNotIn("covers", self.cards_in_db()[0])
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -153,6 +153,10 @@ def executor_template(envelope: dict[str, Any], card: dict[str, Any]) -> dict[st
         **envelope,
         "summary": placeholder("what was actually done"),
         "tool_feedback": [],
+        # Телеметрия проверок (D-11): необязательные поля с настоящими
+        # значениями по умолчанию — пустой список и 0; приёмку не гейтят.
+        "checks_run": [],
+        "checks_seconds": 0,
     }
     if card["code_change"]:
         return {
@@ -553,7 +557,8 @@ def _require_valid_dependencies(cards: list[dict[str, Any]]) -> None:
 
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
-                 {"sha", "branch", "pushed", "result_text", "tool_feedback"}, "executor_result")
+                 {"sha", "branch", "pushed", "result_text", "tool_feedback",
+                  "checks_run", "checks_seconds"}, "executor_result")
     _check_card(payload, card, attempt)
     require_text(payload["summary"], "summary")
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
@@ -568,13 +573,35 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
             "pushed": require_bool(payload.get("pushed"), "pushed"),
         }
         _require_files_changed_allowed(files, card)
+        result.update(_read_checks(payload))
         return result
     _require_absent(payload, ("sha", "branch", "pushed"),
                     "карточка не меняет код, поэтому поле должно отсутствовать или быть null")
     if files:
         raise ValidationError("files_changed: карточка не меняет код, список должен быть пустым")
     require_text(payload.get("result_text"), "result_text")
-    return {"sha": None, "branch": None, "pushed": None}
+    return {"sha": None, "branch": None, "pushed": None, **_read_checks(payload)}
+
+
+def _read_checks(payload: dict[str, Any]) -> dict[str, Any]:
+    """Необязательные поля executor_result о проверках (D-11 п.2).
+
+    checks_run — список строк с командами; checks_seconds — целое число
+    секунд от 0. Телеметрия без гейтинга: отсутствие полей (или null) ничего
+    не меняет, а присутствующие значения сохраняются в ответе и деталях
+    события. Отрицательные секунды и нецелые значения отклоняются.
+    """
+    checks: dict[str, Any] = {}
+    if payload.get("checks_run") is not None:
+        checks["checks_run"] = require_texts(payload["checks_run"], "checks_run", allow_empty=True)
+    if payload.get("checks_seconds") is not None:
+        value = payload["checks_seconds"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValidationError("checks_seconds: ожидается целое число секунд (0 или больше)")
+        if value < 0:
+            raise ValidationError("checks_seconds: значение не может быть отрицательным")
+        checks["checks_seconds"] = value
+    return checks
 
 
 def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> None:

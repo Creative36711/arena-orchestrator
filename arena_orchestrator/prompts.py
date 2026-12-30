@@ -346,6 +346,7 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                  record["remarks"],
                  "Check every point against the current result yourself. The executor's explanations\n"
                  "are deliberately not included here."),
+        _attempt_focus(view),
         _clarifications(record),
         _issues("Open critical security issues checked by this card:", here,
                 (f"Check each one on commit {sha}, not by the executor's\nwords," if sha else
@@ -962,6 +963,29 @@ def _base(record: dict[str, Any]) -> str:
     source = (f"accepted result of card {record['base_card_id']}" if record["base_card_id"]
               else "mission base SHA")
     return f"{record['base_sha']} ({source})"
+
+
+def _attempt_focus(view: dict[str, Any]) -> str | None:
+    """Claim-freeze lite (D-11 п.3): со второй попытки акцент — закрытие
+    прежних замечаний и регрессия по критериям карточки.
+
+    Валидация не меняется (pass по-прежнему требует met по всем критериям и
+    точный набор resolved_remarks): только промпт называет, что важно именно
+    сейчас. На первой попытке раздела нет — промпт прежний.
+    """
+    attempt = view["step"]["attempt"]
+    if attempt < 2:
+        return None
+    record = view["current"]
+    ids = ", ".join(item["id"] for item in record["remarks"])
+    names = f" ({ids})" if ids else ""
+    return (
+        f"This is attempt {attempt} of this card. Focus now:\n"
+        f"- close every prior remark{names} in \"resolved_remarks\", each with a basis from your own\n"
+        "  check of the current result — a remark stays open until it is actually fixed here;\n"
+        "- regression: re-check every criterion of this card on the current result, not only\n"
+        "  the points the remarks name."
+    )
 
 
 def _remarks(title: str, remarks: list[dict[str, Any]], note: str = "") -> str:

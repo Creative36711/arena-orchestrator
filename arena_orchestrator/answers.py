@@ -48,9 +48,10 @@ RESOLUTIONS = ("answer", "revise_card", "physical_blocker")
 # попыток (revision считается по принятым ответам в replay, а не по попыткам).
 MAX_CARD_REVISIONS = 1
 # Репетиция B0 (Этап 3, слой 2): между принятым планом и первым промптом
-# Executor оракул запускается на base_sha во временной копии не более чем по
-# пяти карточкам (ready-now); остальные карточки получают future-card-ready —
-# проверено только наличие инструмента. blocked запрещает старт миссии.
+# Executor оракул запускается на base_sha во временной копии; реально
+# выполненных прогонов (ready-now и blocked с ran=true) — не более пяти,
+# остальные карточки получают future-card-ready — проверено только наличие
+# инструмента. blocked запрещает старт миссии.
 REHEARSAL_STATUSES = ("ready-now", "future-card-ready", "blocked")
 MAX_REHEARSAL_RUNS = 5
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
@@ -356,8 +357,8 @@ def read_envelope(payload: Any) -> dict[str, str]:
 
 
 _CARD_BASE_FIELDS = {"id", "title", "description", "criteria", "code_change"}
-_CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files"}
-_CARD_V2_OPTIONAL = {"commands", "cost", "risk"}
+_CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files", "commands"}
+_CARD_V2_OPTIONAL = {"cost", "risk"}
 
 
 def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[str, Any]:
@@ -375,10 +376,11 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
     # изменений. Поля карточек v2 сохраняются в cards_json как есть после
     # проверки формы; их исполнение (allowed_paths у executor-ответа, команды
     # и роли) — следующие карточки Этапа 2, здесь не добавляются.
-    # B0 слой 1: объявленный список команд оракула не может быть пустым —
-    # карточка без поля допустима (наследие Этапа 2: аудитору тогда виден
-    # только список файлов, а репетиция не сможет дать ей ready-now), но
-    # пустой список или пустая строка — дефект формы с именованной ошибкой.
+    # B0 слой 1: у карточки v2 oracle-команды обязательны — поля commands нет,
+    # список пуст или строка пуста: отказ называет карточку и поле, базу не
+    # трогает (условие миссии «нет oracle — карточка невалидна»). Наследие
+    # Этапа 2 в промптах (запасная строка регрессии без команд) остаётся
+    # только для legacy v1-карточек, у которых поля commands нет по определению.
     require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria", "plan"},
                  "mission_proposal")
     goal = require_text(payload["goal"], "goal")
@@ -399,6 +401,11 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
     cards = []
     for index, card in enumerate(raw_cards):
         where = f"cards[{index}]"
+        if v2 and isinstance(card, dict) and "commands" not in card:
+            raise ValidationError(
+                f"{where} (карточка {card.get('id')}): отсутствует обязательное поле commands: "
+                "у карточки v2 обязан быть непустой список oracle-команд "
+                "(нет oracle — карточка невалидна)")
         # depends_on необязателен для совместимости: старые ответы его не содержат
         # и означают отсутствие зависимостей. Режим миссии проверяет process.
         require_keys(card, required, optional, where)
@@ -418,9 +425,8 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
                                                   allow_empty=not parsed["code_change"])
             parsed["context_files"] = _read_paths(card["context_files"], f"{where}.context_files",
                                                   allow_empty=True)
-            if "commands" in card:
-                parsed["commands"] = require_texts(card["commands"], f"{where}.commands",
-                                                   allow_empty=False)
+            parsed["commands"] = require_texts(
+                card["commands"], f"{where} (карточка {parsed['id']}).commands", allow_empty=False)
             if "cost" in card:
                 parsed["cost"] = require_text(card["cost"], f"{where}.cost")
             if "risk" in card:
@@ -462,10 +468,15 @@ def read_rehearsal_result(payload: Any, cards: list[dict[str, Any]], *, base_sha
     промпта Executor. Оракулы во временной копии на ``base_sha``
     запускает агент/оператор; программа команды из результата не исполняет —
     ответ есть только данные, как у всех ответов агентов. Запись нужна по
-    каждой карточке плана; реально запускаются (``ready-now``) не более пяти
-    карточек, остальные — ``future-card-ready`` (проверен только инструмент).
-    Статус ``ready-now`` требует объявленных команд оракула. ``blocked`` запись
-    не отменяет: он запрещает старт (гейт в cli/process слой 2, критерий 3).
+    каждой карточке плана; реально выполненных прогонов — не более пяти
+    (``ready-now`` и ``blocked`` с ``ran=true``), остальные —
+    ``future-card-ready`` (проверен только инструмент, ``ran=false``).
+    ``detail`` обязателен для ``ready-now`` (что запускалось и с каким
+    итогом, включая пробную правку из allowed_paths) и для ``blocked``
+    (причина и был ли прогон — поле ``ran``), чтобы аудитор мог перепроверить
+    результат. Статус ``ready-now`` требует объявленных команд оракула и
+    выполненного прогона. ``blocked`` запись не отменяет: он запрещает старт
+    (гейт ядра, слой 2, критерий 3).
     """
     if not isinstance(payload, dict):
         raise ValidationError("rehearsal_result: ожидается JSON-объект")
@@ -489,7 +500,7 @@ def read_rehearsal_result(payload: Any, cards: list[dict[str, Any]], *, base_sha
     runs = 0
     for index, item in enumerate(raw):
         where = f"rehearsal_result.results[{index}]"
-        require_keys(item, {"card_id", "status"}, {"detail"}, where)
+        require_keys(item, {"card_id", "status"}, {"detail", "ran"}, where)
         card_id = require_id(item["card_id"], f"{where}.card_id")
         if card_id not in by_id:
             raise ValidationError(f"{where}.card_id: карточки {card_id} нет в принятом плане миссии")
@@ -497,14 +508,33 @@ def read_rehearsal_result(payload: Any, cards: list[dict[str, Any]], *, base_sha
             raise ValidationError(f"rehearsal_result.results: карточка {card_id} указана дважды")
         seen.add(card_id)
         status = require_choice(item["status"], f"{where}.status", REHEARSAL_STATUSES)
+        ran_declared = item.get("ran")
+        if ran_declared is not None and not isinstance(ran_declared, bool):
+            raise ValidationError(f"{where}.ran: ожидается true или false")
         if status == "ready-now":
-            runs += 1
+            if ran_declared is False:
+                raise ValidationError(
+                    f"{where}: статус ready-now означает выполненный прогон оракула, "
+                    "а ran=false это отрицает")
             if not by_id[card_id].get("commands"):
                 raise ValidationError(
                     f"{where}: статус ready-now требует объявленных команд оракула у карточки "
                     f"{card_id}, а карточка их не объявляет: запускать нечего")
-        entry = {"card_id": card_id, "status": status}
-        detail = require_optional_text(item.get("detail"), f"{where}.detail")
+            detail = require_text(item.get("detail"), f"{where}.detail")
+            ran = True
+        elif status == "blocked":
+            detail = require_text(item.get("detail"), f"{where}.detail")
+            ran = bool(ran_declared)
+        else:  # future-card-ready: запуска не было, проверен только инструмент
+            if ran_declared:
+                raise ValidationError(
+                    f"{where}: статус future-card-ready означает, что oracle не запускался, "
+                    "а ran=true это отрицает")
+            detail = require_optional_text(item.get("detail"), f"{where}.detail")
+            ran = False
+        if ran:
+            runs += 1
+        entry = {"card_id": card_id, "status": status, "ran": ran}
         if detail is not None:
             entry["detail"] = detail
         results.append(entry)
@@ -515,8 +545,8 @@ def read_rehearsal_result(payload: Any, cards: list[dict[str, Any]], *, base_sha
             f"{', '.join(missing)} (статус нужен по каждой карточке)")
     if runs > MAX_REHEARSAL_RUNS:
         raise ValidationError(
-            f"rehearsal_result.results: оракул реально запускается не более чем по "
-            f"{MAX_REHEARSAL_RUNS} карточкам (ready-now), получено {runs}")
+            f"rehearsal_result.results: реально выполнено прогонов oracle {runs} "
+            f"(ready-now и blocked с ran=true), максимум {MAX_REHEARSAL_RUNS}")
     return {"project_id": project_id, "mission_id": mission_id, "base_sha": sha, "results": results}
 
 
@@ -1088,6 +1118,11 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
     v2 = "covers" in old_card
     required = _CARD_BASE_FIELDS | (_CARD_V2_REQUIRED if v2 else set())
     optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
+    if v2 and isinstance(value, dict) and "commands" not in value:
+        raise ValidationError(
+            f"card (карточка {old_card['id']}): отсутствует обязательное поле commands: "
+            "у карточки v2 обязан быть непустой список oracle-команд "
+            "(нет oracle — карточка невалидна)")
     require_keys(value, required, optional, "card")
     parsed = {
         "id": require_id(value["id"], "card.id"),
@@ -1118,8 +1153,8 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
                                               allow_empty=not parsed["code_change"])
         parsed["context_files"] = _read_paths(value["context_files"], "card.context_files",
                                               allow_empty=True)
-        if "commands" in value:
-            parsed["commands"] = require_texts(value["commands"], "card.commands", allow_empty=True)
+        parsed["commands"] = require_texts(
+            value["commands"], f"card (карточка {old_card['id']}).commands", allow_empty=False)
         if "cost" in value:
             parsed["cost"] = require_text(value["cost"], "card.cost")
         if "risk" in value:

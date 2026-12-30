@@ -11,6 +11,7 @@ import unittest
 
 from arena_orchestrator.answers import _path_allowed
 from arena_orchestrator.errors import ValidationError
+from arena_orchestrator.store import _add_event
 from support import BASE, REPO, StoreTestCase, card, dump, fill
 
 
@@ -21,6 +22,7 @@ def v2_card(allowed_paths):
         "negative_case": "Негативный случай: файл вне allowed_paths отклоняется",
         "allowed_paths": list(allowed_paths),
         "context_files": ["docs/process/PLAN.md"],
+        "commands": ["python3 -m unittest tests.test_allowed_paths"],
     }
 
 
@@ -37,6 +39,14 @@ class TestAllowedPaths(StoreTestCase):
             criteria=[{"id": "c1", "text": "Файлы только внутри allowed_paths"}],
         )
         self.store.apply_result(proposal)
+        # B0 слой 2 (гейт ядра): чистая репетиция открывает старт миссии.
+        with self.store._write() as conn:
+            _add_event(conn, "proj-a", "mission-a", "rehearsal_result",
+                       "awaiting_executor", "awaiting_executor",
+                       {"base_sha": BASE,
+                        "results": [{"card_id": "card-1", "status": "ready-now", "ran": True,
+                                     "detail": "oracle зелён на base_sha и после пробной правки"}],
+                        "blocked": []})
         self.assertEqual(self.stage(), "awaiting_executor")
 
     def executor_answer(self, files_changed):

@@ -717,18 +717,20 @@ def _mission_rehearsal_context(store: Store, project_id: str) -> dict[str, Any] 
     """
     with store._read() as conn:
         mission = conn.execute(
-            "SELECT id, base_sha, stage, cards_json FROM missions"
+            "SELECT id, base_sha, stage, cards_json, paused FROM missions"
             " WHERE project_id = ? AND status = 'active' ORDER BY rowid DESC LIMIT 1",
             (project_id,)).fetchone()
         if mission is None:
             return None
         mission_id = mission["id"]
         criteria = None
+        plan_event_id = None
         row = conn.execute(
-            "SELECT details_json FROM events WHERE mission_id = ?"
+            "SELECT id, details_json FROM events WHERE mission_id = ?"
             " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
             (mission_id,)).fetchone()
         if row is not None:
+            plan_event_id = row["id"]
             criteria = json.loads(row["details_json"]).get("criteria") or None
         bootstrap = False
         row = conn.execute(
@@ -737,11 +739,17 @@ def _mission_rehearsal_context(store: Store, project_id: str) -> dict[str, Any] 
         if row is not None:
             bootstrap = bool(json.loads(row["details_json"]).get("bootstrap"))
         latest = None
+        rehearsal_event_id = None
         row = conn.execute(
-            "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'rehearsal_result'"
+            "SELECT id, details_json FROM events WHERE mission_id = ? AND event_type = 'rehearsal_result'"
             " ORDER BY id DESC LIMIT 1", (mission_id,)).fetchone()
         if row is not None:
+            rehearsal_event_id = row["id"]
             latest = json.loads(row["details_json"])
+        # Замечание 3: запись репетиции старше последнего принятого плана
+        # недействительна (перевыдача обнуляет прежнюю запись).
+        rehearsal_stale = (rehearsal_event_id is not None and plan_event_id is not None
+                           and rehearsal_event_id <= plan_event_id)
         prompts_issued = conn.execute(
             "SELECT COUNT(*) FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
             (mission_id,)).fetchone()[0]
@@ -759,23 +767,29 @@ def _mission_rehearsal_context(store: Store, project_id: str) -> dict[str, Any] 
         "cards": cards if isinstance(cards, list) else [],
         "required": bool(criteria) and not bootstrap,
         "latest_rehearsal": latest,
+        "rehearsal_stale": rehearsal_stale,
+        "paused": bool(mission["paused"]),
         "prompts_issued": prompts_issued,
         "executor_results": executor_results,
     }
 
 
 def _rehearsal_missing_text() -> str:
-    return ("Репетиция B0 не записана: до первого промпта Executor выполните слой 2 — "
-            "запустите оракулы карточек на base_sha во временной копии (не более 5 запусков "
-            "ready-now) и запишите результат ответом rehearsal_result через apply "
-            "(поля: type, project_id, mission_id, base_sha, results по карточкам плана).")
+    return (process.rehearsal_refusal_text({"required": True, "clear": False, "stale": False,
+                                            "blocked": []})
+            + " Запишите результат ответом rehearsal_result через apply "
+              "(конверт: type, project_id, mission_id, base_sha; записи — по карточкам плана).")
 
 
 def _require_latest_rehearsal_clear(context: dict[str, Any]) -> None:
-    """Актуальная запись репетиции обязана существовать и не содержать blocked."""
+    """Актуальная запись репетиции обязана существовать, быть после последнего
+    принятого плана и не содержать blocked (тот же текст, что у гейта ядра)."""
     latest = context["latest_rehearsal"]
     if latest is None:
         raise _StartGateRefused(_rehearsal_missing_text())
+    if context.get("rehearsal_stale"):
+        raise _StartGateRefused(process.rehearsal_refusal_text(
+            {"stale": True, "blocked": process.blocked_cards(latest.get("results") or [])}))
     try:
         process.require_rehearsal_clear(latest.get("results") or [])
     except ValidationError as exc:
@@ -785,14 +799,17 @@ def _require_latest_rehearsal_clear(context: dict[str, Any]) -> None:
 def _require_rehearsal_before_start(store: Store, project_id: str) -> None:
     """B0 слой 2 у выдачи первого промпта Executor (команды prompt и handoff).
 
-    Гейт действует только до старта: обычная миссия v2, этап Executor и промпт
-    ещё ни разу не выдавался. После первого промпта репетиция старт уже не
-    гейтит; отсутствующая запись и любой blocked запрещают выдачу.
+    Гейт действует только до старта: обычная миссия v2 с применённым планом и
+    ни разу не выданным промптом Executor — в обоих режимах исполнения
+    (последовательном и параллельном: этап миссии там разный, а старт один).
+    После первого промпта репетиция старт уже не гейтит (миссия с выданным
+    промптом не застревает); отсутствующая/устаревшая запись и любой blocked
+    запрещают выдачу.
     """
     context = _mission_rehearsal_context(store, project_id)
-    if context is None or not context["required"]:
+    if context is None or not context["required"] or not context["cards"]:
         return
-    if context["stage"] != process.EXECUTOR or context["prompts_issued"]:
+    if context["prompts_issued"]:
         return
     _require_latest_rehearsal_clear(context)
 
@@ -864,8 +881,9 @@ def _record_rehearsal_result(store: Store, payload: Any) -> dict[str, Any]:
     inbox). Оракулы во временной копии base_sha запускает оператор/агент;
     программа команды из результата не исполняет — ответ есть только данные.
     Запись осмысленна только до первого промпта Executor и только для обычной
-    миссии v2: принятый план уже известен, старт ещё не начался. Все отказы —
-    _StartGateRefused: это не дефект ответа шага, карантина не будет.
+    миссии v2: принятый план уже известен, старт ещё не начался. Состоятельные
+    отказы (нет миссии, старт уже был, пауза) — _StartGateRefused без карантина;
+    ошибка формата — ValidationError как у остальных ответов: caller её карантинит.
     """
     project_id = payload.get("project_id") if isinstance(payload, dict) else None
     if not isinstance(project_id, str) or not project_id:
@@ -885,10 +903,14 @@ def _record_rehearsal_result(store: Store, payload: Any) -> dict[str, Any]:
         raise _StartGateRefused(
             "rehearsal_result: репетиция выполняется до первого промпта Executor, а миссия уже "
             "стартовала — поздняя запись репетиции не пишется.")
-    try:
-        result = read_rehearsal_result(payload, context["cards"], base_sha=context["base_sha"])
-    except ValidationError as exc:
-        raise _StartGateRefused(str(exc)) from exc
+    if context.get("paused"):
+        # Замечание 8: пауза действует и на запись репетиции, как на ответы шагов.
+        raise _StartGateRefused(
+            "rehearsal_result: процесс приостановлен, запись не выполнена. "
+            "После resume эту же запись можно применить повторно.")
+    # Ошибка формата ответа — ValidationError как у остальных ответов (D-015):
+    # caller карантинит файл с причиной. Состоятельные отказы выше — без карантина.
+    result = read_rehearsal_result(payload, context["cards"], base_sha=context["base_sha"])
     if result["mission_id"] != context["mission_id"]:
         raise _StartGateRefused(
             f"rehearsal_result: миссия {result['mission_id']} не соответствует "
@@ -927,7 +949,7 @@ def _apply_answer(store: Store, args: argparse.Namespace) -> Any:
             # Репетиция B0 — не шаг-ответ: записывается в журнал напрямую.
             return _record_rehearsal_result(store, payload)
         result = store.apply_result(payload, answer_filename=source.name if source else None)
-    except _StartGateRefused:
+    except (_StartGateRefused, process.StartRefused):
         raise
     except (ConcurrencyError, UnconfirmedWriteError):
         raise
@@ -1314,6 +1336,13 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
         except _StartGateRefused as exc:
             return (f"{path.name}: репетиция не записана ({exc}); "
                     "файл оставлен в inbox для повторной попытки.")
+        except (ConcurrencyError, UnconfirmedWriteError) as exc:
+            # Замечание 8: занятая база не останавливает watch — файл остаётся в inbox.
+            return f"{path.name}: репетиция не записана ({exc}); файл оставлен в inbox для повторной попытки."
+        except ValidationError as exc:
+            # Ошибка формата записи — карантин с причиной (D-015), файл уходит из inbox.
+            return _reject_invalid_answer(store, path, rejected, raw, payload,
+                                          str(add_error_context(raw, exc)))
         destination = _unique_path(applied, path.name)
         _save(json.dumps(recorded, ensure_ascii=False, indent=2),
               str(applied / f"{destination.stem}.result.json"), prefix="result")
@@ -1325,7 +1354,7 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
         _require_plan_revision_budget(store, payload)
         _require_rehearsal_before_first_result(store, payload)
         result = store.apply_result(payload)
-    except _StartGateRefused as exc:
+    except (_StartGateRefused, process.StartRefused) as exc:
         return f"{path.name}: не применён ({exc}); файл оставлен в inbox для повторной попытки."
     except (ConcurrencyError, UnconfirmedWriteError) as exc:
         # Исход перехода неизвестен или база временно занята: файл не отклоняем

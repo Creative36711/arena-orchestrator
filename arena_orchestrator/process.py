@@ -91,6 +91,15 @@ _NEXT_ACTION = {
 }
 
 
+class StartRefused(ValidationError):
+    """Отказ гейта старта B0: миссия ещё не стартовала, ответ не дефектен.
+
+    Отдельный тип нужен, чтобы операторские пути (cli apply/watch) не
+    карантинили годный ответ: образец — _StartGateRefused в cli, поднятый до
+    уровня ядра, чтобы apply, watch, validate и интерфейс отвечали одинаково.
+    """
+
+
 @dataclass(frozen=True)
 class Transition:
     """Переход, который вызывает принятый ответ.
@@ -285,9 +294,23 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
 # Репетиция B0 (Этап 3): до первого промпта Executor план можно перевыдать не
 # более трёх раз. Перевыдача идёт ответом на ещё не начатый шаг Executor, у
 # карточек попытки ещё нет, поэтому revise-петля попытки карточек не тратит
-# (критерий 4 B0); лимит соблюдает операторский путь cli (apply), для которого
-# счётчик применённых планов читается из журнала.
+# (критерий 4 B0). Лимит держит ядро: до старта в executor_answers хранятся
+# только ответы-перевыдачи, поэтому их число и есть счётчик петли; повтор уже
+# принятого ответа распознаётся раньше (store._repeat_of_closed_step до decide).
 MAX_PLAN_REVISIONS = 3
+
+# Порядок репетиции словами для того, кто её проводит (замечание 6): отказ
+# гейта обязан называть поля записи и статусы, а не только запрещать старт.
+REHEARSAL_ORDER = (
+    "Порядок репетиции (запись — ответ rehearsal_result через apply; поля каждой записи: "
+    "card_id, status, ran, detail): 1) в эфемерной копии base_sha запустите oracle карточки — "
+    "красный результат или ошибка запуска: status=blocked (detail: что запускалось и что упало, ran=true); "
+    "2) в той же копии сделайте пробную правку в файле из allowed_paths карточки и запустите oracle снова — "
+    "красный: status=blocked (проверка на неизменённом дереве этого не видит; именно так ловится инцидент "
+    "замороженного scope-списка из v3); 3) оба прогона зелёные: status=ready-now (detail: команды, итоги "
+    "обоих прогонов и какая пробная правка была); oracle не запускался (не входит в бюджет прогонов): "
+    "status=future-card-ready, ran=false. Реально выполненных прогонов (ready-now и blocked с ran=true) — не более 5."
+)
 
 
 def blocked_cards(results: list[dict[str, Any]]) -> list[str]:
@@ -295,22 +318,61 @@ def blocked_cards(results: list[dict[str, Any]]) -> list[str]:
     return [item["card_id"] for item in results if item.get("status") == "blocked"]
 
 
-def require_rehearsal_clear(results: list[dict[str, Any]]) -> None:
-    """Любой blocked в репетиции запрещает старт миссии (B0, критерий 3).
+def execution_started(view: dict[str, Any]) -> bool:
+    """Началась ли работа миссии: выдан промпт Executor или есть след исполнения.
 
-    Вызывается операторскими путями cli у выдачи первого промпта Executor и у
-    приёмки первого результата: пока в актуальной записи репетиции есть
-    blocked, миссия не стартует — план правят перевыдачей (не более
-    MAX_PLAN_REVISIONS раз, попытки не тратятся) либо миссию останавливают.
+    Единое определение старта для всех гейтов B0 (репетиция, перевыдачи плана):
+    журнал выдачи ``prompt_issued`` либо любой настоящий результат/след
+    исполнения в записях карточек (принятый результат, принятая карточка,
+    замечания, уточнения, feedback). Сами ответы-перевыдачи плана следом не
+    считаются — иначе петля правки до старта разрешилась бы ровно один раз.
     """
+    records = view.get("cards") or []
+    return bool(
+        view.get("executor_prompts", 0)
+        or view.get("executor_results")
+        or any(record.get("accepted") or record.get("remarks") or record.get("clarifications")
+               or record.get("feedbacks") for record in records))
+
+
+def rehearsal_refusal_text(rehearsal: dict[str, Any], card_id: str | None = None) -> str:
+    """Причина запрета старта из состояния репетиции во view (B0, замечание 6)."""
+    if rehearsal.get("blocked"):
+        head = ("Репетиция B0 запрещает старт миссии: заблокированы карточки "
+                + ", ".join(rehearsal["blocked"]) + ".")
+    elif rehearsal.get("stale"):
+        head = ("Репетиция B0 недействительна: она записана до последнего принятого плана "
+                "(перевыдача плана обнуляет прежнюю запись).")
+    else:
+        head = "Репетиция B0 не записана."
+    who = f" карточки {card_id}" if card_id else ""
+    return (f"{head} Первый промпт Executor{who} выдавать нельзя, первый результат миссии "
+            "не принимается. " + REHEARSAL_ORDER +
+            f" План чинится перевыдачей (не более {MAX_PLAN_REVISIONS} перевыдач до старта, "
+            "попытки карточек не тратятся; каждая перевыдача требует новой репетиции), "
+            "либо миссию останавливают командой stop.")
+
+
+def require_rehearsal_clear(results: list[dict[str, Any]], card_id: str | None = None) -> None:
+    """Любой blocked в записи репетиции запрещает старт миссии (B0, критерий 3)."""
     blocked = blocked_cards(results)
     if blocked:
-        raise ValidationError(
-            "Репетиция B0: карточки заблокированы до запуска: " + ", ".join(blocked) +
-            ". Первый промпт Executor выдавать нельзя: исправьте план перевыдачей "
-            f"proposal (не более {MAX_PLAN_REVISIONS} перевыдач до старта) и запишите "
-            "новую репетицию ответом rehearsal_result через apply, либо остановите "
-            "миссию командой stop.")
+        raise ValidationError(rehearsal_refusal_text({"blocked": blocked}, card_id))
+
+
+def require_rehearsal_for_start(view: dict[str, Any], card_id: str) -> None:
+    """Гейт старта B0 в ядре: до старта обычная миссия v2 требует чистой репетиции.
+
+    Один и тот же отказ для apply, watch, validate и интерфейса (все идут
+    через Store/process): пока работа не началась, первый результат Executor
+    принимается только при актуальной (после последнего принятого плана)
+    записи без blocked. Если старт уже начался (промпт выдан прежней версией
+    или есть настоящий результат), гейт не применяется — миссия не застревает.
+    """
+    rehearsal = view.get("rehearsal") or {}
+    if not rehearsal.get("required") or rehearsal.get("clear") or execution_started(view):
+        return
+    raise StartRefused(rehearsal_refusal_text(rehearsal, card_id))
 
 
 def _require_reproposal_allowed(view: dict[str, Any]) -> None:
@@ -324,25 +386,21 @@ def _require_reproposal_allowed(view: dict[str, Any]) -> None:
     через revise_card (feedback-канал) или stop с новой миссией.
 
     B0 (Этап 3, критерий 4): петля правки плана до старта допускает до
-    MAX_PLAN_REVISIONS перевыдач, поэтому сами ответы-перевыдачи границей быть
-    не могут (иначе разрешилась бы ровно одна). Работа начата, когда есть
-    выданный промпт либо любой след настоящего исполнения: принятый результат
-    с коммитом (executor_results), принятая карточка, замечания аудитора,
-    уточнения или feedback исполнителя. Лимит числа перевыдач до старта
-    соблюдает операторский путь cli (apply/watch), считая события журнала.
+    MAX_PLAN_REVISIONS перевыдач; счётчик — executor_answers (до старта там
+    только ответы-перевыдачи на шагах Executor). Лимит держит ядро, поэтому
+    validate и интерфейс отказывают так же, как apply. Повтор уже принятого
+    ответа распознаётся в store до decide и лимитом не затрагивается.
     """
-    records = view.get("cards") or []
-    started = (
-        view.get("executor_prompts", 0)
-        or view.get("executor_results")
-        or any(record.get("accepted") or record.get("remarks") or record.get("clarifications")
-               or record.get("feedbacks") for record in records)
-    )
-    if started:
+    if execution_started(view):
         raise ValidationError(
             "mission_proposal: план можно перевыдать только до первого промпта Executor; "
             "работа уже начата — дальше изменения только через revise_card (feedback-канал) "
             "или stop с новой миссией")
+    if view.get("executor_answers", 0) >= MAX_PLAN_REVISIONS:
+        raise ValidationError(
+            f"mission_proposal: лимит перевыдач плана до старта исчерпан "
+            f"({MAX_PLAN_REVISIONS} перевыдачи уже применены): дальше — только stop с новой "
+            "миссией; попытки карточек петля не тратила и не тратит")
 
 
 def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
@@ -353,6 +411,7 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
         return _decide_proposal(view, payload)
     if payload.get("type") == "executor_feedback":
         return _decide_executor_feedback(view, payload)
+    require_rehearsal_for_start(view, card["id"])
     result = answers.read_executor_result(payload, card, step["attempt"])
     if card["code_change"]:
         _require_new_commit(view, result["sha"])
@@ -505,6 +564,7 @@ def _decide_executor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
         return _decide_proposal_parallel(view, payload)
     if payload.get("type") == "executor_feedback":
         return _decide_executor_feedback(view, payload, parallel=True)
+    require_rehearsal_for_start(view, card["id"])
     result = answers.read_executor_result(payload, card, step["attempt"])
     if card["code_change"]:
         _require_new_commit(view, result["sha"])

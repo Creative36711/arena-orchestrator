@@ -42,6 +42,7 @@ def v2card(card_id, deps=None, allowed=(), covers=("c1",)):
         "negative_case": "Негатив: путь за пределами allowed_paths отклоняется",
         "allowed_paths": list(allowed),
         "context_files": [],
+        "commands": ["python3 -m unittest tests.test_parallel"],
     })
     return parsed
 

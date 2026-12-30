@@ -1010,15 +1010,23 @@ class Store:
                 _require_clean_git_tree(
                     _project(conn, project_id).get("repo_folder"),
                     f"Старт карточки {_step_card_id(mission, step)} параллельной миссии")
-            text = build_prompt(self._prompt_view(conn, mission, step))
+            text = build_prompt(self._prompt_view(conn, mission, step, issued=True))
             _record_prompt_issued(conn, step)
             return text
 
     def _prompt_view(self, conn: sqlite3.Connection, mission: sqlite3.Row,
-                     step: sqlite3.Row) -> dict[str, Any]:
-        """Данные промпта для ``build_prompt``: общая часть показа и выдачи."""
+                     step: sqlite3.Row, *, issued: bool = False) -> dict[str, Any]:
+        """Данные промпта для ``build_prompt``: общая часть показа и выдачи.
+
+        ``issued=True`` — промпт выдаётся (``issue_prompt``/``handoff_prompt``):
+        гейт репетиции B0 добавляется в view как ``start_blockers`` (показывает
+        промпт это или выдаёт — решает mocks.md note 2/6 ниже в prompts.py;
+        показ ``next_prompt`` в журнал не пишет, но причину запрета старта
+        показывает так же).
+        """
         view = _view(conn, mission, step, lang=PROMPT_LANG)
         view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+        _append_start_blockers(view, issued=issued)
         return view
 
     def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
@@ -1038,6 +1046,7 @@ class Store:
                     f"Старт карточки {_step_card_id(mission, step)} параллельной миссии")
             view = _view(conn, mission, step, lang=PROMPT_LANG)
             view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+            _append_start_blockers(view, issued=True)
             text = build_prompt(view)
             _record_prompt_issued(conn, step)
             label = view.get("session_label")
@@ -2593,6 +2602,62 @@ def _mission_criteria(conn: sqlite3.Connection, mission_id: str) -> list[dict[st
     return json.loads(row["details_json"]).get("criteria") or None
 
 
+def _rehearsal_state(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
+    """Состояние репетиции B0 для гейта ядра и промптов.
+
+    ``required`` — миссия принята по proposal v2 (есть критерии миссии);
+    ``clear`` — последняя запись ``rehearsal_result`` новее последнего
+    применённого плана и без blocked; ``stale`` — запись есть, но старше
+    последнего плана (перевыдача обнуляет прежнюю).
+    """
+    plan_row = conn.execute(
+        "SELECT id FROM events WHERE mission_id = ?"
+        " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
+        (mission_id,)).fetchone()
+    rehearsal_row = conn.execute(
+        "SELECT id, details_json FROM events WHERE mission_id = ?"
+        " AND event_type = 'rehearsal_result' ORDER BY id DESC LIMIT 1",
+        (mission_id,)).fetchone()
+    required = _mission_criteria(conn, mission_id) is not None
+    if rehearsal_row is None:
+        return {"required": required, "clear": False, "stale": False, "blocked": []}
+    blocked = process.blocked_cards(json.loads(rehearsal_row["details_json"]).get("results") or [])
+    stale = plan_row is not None and rehearsal_row["id"] <= plan_row["id"]
+    return {"required": required, "clear": not stale and not blocked,
+            "stale": stale, "blocked": blocked}
+
+
+def _append_start_blockers(view: dict[str, Any], *, issued: bool) -> None:
+    """Гейт репетиции B0 в данных промпта Executor (замечание 8).
+
+    Пока работа не началась и актуальной чистой репетиции нет, в промпт —
+    и в показ (``next_prompt``), и в выдачу (``issue_prompt``/``handoff``) —
+    добавляется ``start_blockers`` с причиной и бюджетом перевыдач плана.
+    Показ стартом не считается: журнал не пишется, поэтому просмотр страницы
+    интерфейса план не замораживает (бюджет и started не меняются).
+    """
+    if (view.get("step") or {}).get("stage") != process.EXECUTOR:
+        return
+    rehearsal = view.get("rehearsal") or {}
+    if not rehearsal.get("required") or rehearsal.get("clear") or process.execution_started(view):
+        return
+    card_id = (view.get("current") or {}).get("card", {}).get("id")
+    if rehearsal.get("blocked"):
+        kind, budget = "blocked", None
+    elif rehearsal.get("stale"):
+        kind = "stale"
+        budget = max(0, process.MAX_PLAN_REVISIONS - int(view.get("executor_answers") or 0))
+    else:
+        kind = "missing"
+        budget = max(0, process.MAX_PLAN_REVISIONS - int(view.get("executor_answers") or 0))
+    view["start_blockers"] = [{
+        "kind": kind,
+        "issued": issued,
+        "budget": budget,
+        "message": process.rehearsal_refusal_text(rehearsal, card_id),
+    }]
+
+
 def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
           lang: str = "ru") -> dict[str, Any]:
     """Всё, что нужно для промпта и проверки ответа на шаг.
@@ -2632,6 +2697,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "executor_answers": conn.execute(
             "SELECT COUNT(*) FROM steps JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ?", (mission["id"], process.EXECUTOR)).fetchone()[0],
+        "rehearsal": _rehearsal_state(conn, mission["id"]),
         # Журнал выдачи: сколько промптов Executor уже выдано этой миссии (0 или 1 —
         # пишется только первая выдача). Граница переиздания плана (критерий 5).
         "executor_prompts": conn.execute(

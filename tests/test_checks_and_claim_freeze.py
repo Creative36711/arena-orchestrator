@@ -11,6 +11,7 @@ from __future__ import annotations
 import unittest
 
 from arena_orchestrator.errors import ValidationError
+from arena_orchestrator.store import _add_event
 from support import BASE, REPO, StoreTestCase, card, fill, template_of
 from test_proposal_v2 import mission_criteria, v2_card
 
@@ -113,6 +114,14 @@ class TestOracleCommands(StoreTestCase):
         self.store.apply_result(fill(self.store.next_prompt("proj-a"),
                                      cards=[v2_card(**changes)],
                                      criteria=mission_criteria()[:1]))
+        # B0 слой 2 (гейт ядра): чистая репетиция открывает старт миссии.
+        with self.store._write() as conn:
+            _add_event(conn, "proj-a", "mission-a", "rehearsal_result",
+                       "awaiting_executor", "awaiting_executor",
+                       {"base_sha": BASE,
+                        "results": [{"card_id": "card-1", "status": "ready-now", "ran": True,
+                                     "detail": "oracle зелён на base_sha и после пробной правки"}],
+                        "blocked": []})
 
     def test_auditor_prompt_lists_declared_oracle_commands(self):
         self.start_v2(self.COMMANDS)
@@ -138,7 +147,9 @@ class TestOracleCommands(StoreTestCase):
         self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
 
     def test_card_without_commands_keeps_the_plain_regression_line(self):
-        self.start_v2()
+        # B0 критерий 1: у v2-карточки без commands proposal отклоняется, поэтому
+        # запасная строка живёт только у legacy v1-карточек (поля oracle нет).
+        self.start()
         self.apply(files_changed=[self.ALLOWED])
         self.apply(verdict="rework", remarks=["Шаг не воспроизводится"])
         self.apply(files_changed=[self.ALLOWED])

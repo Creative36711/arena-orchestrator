@@ -97,8 +97,9 @@ _PROPOSAL_V2 = (
     "plan. To use v2, replace null with a non-empty list of mission criteria c1, c2, … — objects\n"
     "with fields \"id\" and \"text\", for example {\"id\": \"c1\", \"text\": \"...\"}. Then every card must also\n"
     "declare \"covers\" (a non-empty list of those ids), \"negative_case\" (text), \"allowed_paths\" (a\n"
-    "list of path strings; non-empty for a code card) and \"context_files\" (a list, possibly empty);\n"
-    "\"commands\" (a list of strings), \"cost\" and \"risk\" (declared strings) are optional when present.\n"
+    "list of path strings; non-empty for a code card), \"context_files\" (a list, possibly empty) and\n"
+    "\"commands\" (a non-empty list of oracle command strings: on every v2 card an oracle is\n"
+    "mandatory — no oracle, no valid card); \"cost\" and \"risk\" (declared strings) are optional when present.\n"
     "Validation layer 1 refuses a plan with an uncovered mission criterion by naming it, and leaves\n"
     "the database unchanged.\n"
 )
@@ -287,6 +288,30 @@ def _auditor_scope(record: dict[str, Any]) -> str:
     ])
 
 
+def _start_blockers(view: dict[str, Any]) -> str | None:
+    """Гейт старта B0 в тексте промпта Executor (замечание 8).
+
+    Пока репетиция не чиста, промпт называет причину запрета старта, порядок
+    репетиции и остаток бюджета перевыдач плана — и в выдаче, и в показе:
+    показ не выдаёт промпт (выдача пишется отдельно) и стартом не считается.
+    """
+    blockers = view.get("start_blockers") or []
+    if not blockers:
+        return None
+    blocker = blockers[0]
+    lines = [f"START BLOCKED (rehearsal B0): {blocker['message']}"]
+    if blocker.get("kind") == "blocked":
+        lines.append("Plan revisions left before start: blocked record — fix the plan "
+                     "(re-issue proposal) or stop the mission.")
+    else:
+        lines.append(f"Plan revisions left before start: {blocker.get('budget')}.")
+    lines.append(process.REHEARSAL_ORDER)
+    if not blocker.get("issued"):
+        lines.append("This prompt is only shown (next_prompt); showing it is not issuing it "
+                     "and does not start the mission or spend the budget.")
+    return "\n".join(lines)
+
+
 def _executor(view: dict[str, Any]) -> list[str | None]:
     record = view["current"]
     code_change = record["card"]["code_change"]
@@ -334,6 +359,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         _header(view, "Executor", "Mode: write access to the project repository only, and only in your own\n"
                 "working branch." if code_change else "Mode: READ-ONLY — this card does not change code."),
         _DATA_NOTE,
+        _start_blockers(view),
         *_task(view),
         "Where to start:\n" + "\n".join(start),
         rejected_text,

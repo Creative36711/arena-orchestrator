@@ -13,7 +13,12 @@ import sqlite3
 import unittest
 from contextlib import closing
 
-from arena_orchestrator.errors import ValidationError
+from unittest import mock
+
+from arena_orchestrator import cli
+from arena_orchestrator.errors import ConcurrencyError, ValidationError
+from arena_orchestrator.process import StartRefused
+from arena_orchestrator.store import Store, _add_event
 from support import BASE, REPO, StoreTestCase, card, fill, run_cli, template_of
 
 
@@ -25,6 +30,8 @@ def v2_card(card_id="card-1", *, covers=("c1",), code_change=True, **changes):
         "allowed_paths": ["arena_orchestrator/answers.py", "tests/test_proposal_v2.py"]
         if code_change else [],
         "context_files": ["docs/process/PLAN.md"],
+        # B0 критерий 1: у карточки v2 oracle-команды обязательны.
+        "commands": ["python3 -m unittest tests.test_proposal_v2"],
     }
     parsed.update(changes)
     return parsed
@@ -303,7 +310,8 @@ class TestB0Rehearsal(StoreTestCase):
         return run_cli(self.db, "apply", "--json", json.dumps(payload, ensure_ascii=False))
 
     def ready(self, *card_ids):
-        return [{"card_id": card_id, "status": "ready-now"} for card_id in card_ids]
+        return [{"card_id": card_id, "status": "ready-now",
+                 "detail": "oracle запущен на base_sha и зелён; пробная правка в allowed_paths зелена"} for card_id in card_ids]
 
     def events(self, event_type, mission=None):
         mission = mission or "mission-proj-a"
@@ -339,7 +347,8 @@ class TestB0Rehearsal(StoreTestCase):
     def test_blocked_rehearsal_forbids_start_until_plan_fixed(self):
         recorded = self.rehearse([
             {"card_id": "card-1", "status": "blocked", "detail": "нет инструмента X"},
-            {"card_id": "card-2", "status": "ready-now"},
+            {"card_id": "card-2", "status": "ready-now",
+             "detail": "oracle запущен на base_sha и зелён; пробная правка в allowed_paths зелена"},
         ])
         self.assertEqual(recorded.returncode, 0, recorded.stderr)
         self.assertEqual(json.loads(recorded.stdout)["blocked"], ["card-1"])
@@ -365,7 +374,8 @@ class TestB0Rehearsal(StoreTestCase):
         self.assertTrue(json.loads(applied.stdout)["applied"])
 
     def test_status_required_for_every_card(self):
-        refused = self.rehearse([{"card_id": "card-1", "status": "ready-now"}])
+        refused = self.rehearse([{"card_id": "card-1", "status": "ready-now",
+                                  "detail": "oracle зелён на base_sha и после пробной правки"}])
 
         self.assertEqual(refused.returncode, 2)
         self.assertIn("card-2", refused.stderr)
@@ -379,18 +389,25 @@ class TestB0Rehearsal(StoreTestCase):
         self.assertEqual(self.events("rehearsal_result"), [])
 
     def test_ready_now_requires_declared_oracle_commands(self):
-        self.start_plan("proj-b", [
+        # Замечание 1: у карточки v2 commands обязательны уже в proposal —
+        # пустой список отклоняется с именованием карточки и поля, до репетиции.
+        self.store.create_project("Проект", f"{REPO}-proj-b", "proj-b")
+        self.store.new_mission("proj-b", "Цель", BASE, "mission-proj-b")
+        payload = fill(self.store.next_prompt("proj-b"), cards=[
             v2_card("card-1", covers=("c1",), commands=list(self.COMMANDS)),
-            v2_card("card-2", covers=("c1",)),
-        ], mission_criteria()[:1])
+            v2_card("card-2", covers=("c1",), commands=[]),
+        ], criteria=mission_criteria()[:1])
+        with self.assertRaisesRegex(ValidationError, "card-2.*commands"):
+            self.store.apply_result(payload)
 
-        refused = self.rehearse(self.ready("card-1", "card-2"), project="proj-b",
-                                mission="mission-proj-b")
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("команд оракула", refused.stderr)
+        self.store.apply_result(fill(self.store.next_prompt("proj-b"), cards=[
+            v2_card("card-1", covers=("c1",), commands=list(self.COMMANDS)),
+            v2_card("card-2", covers=("c1",), commands=list(self.COMMANDS)),
+        ], criteria=mission_criteria()[:1]))
 
         accepted = self.rehearse(
-            [{"card_id": "card-1", "status": "ready-now"},
+            [{"card_id": "card-1", "status": "ready-now",
+              "detail": "oracle зелён на base_sha и после пробной правки"},
              {"card_id": "card-2", "status": "future-card-ready"}],
             project="proj-b", mission="mission-proj-b")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
@@ -403,9 +420,10 @@ class TestB0Rehearsal(StoreTestCase):
 
         refused = self.rehearse(self.ready(*ids), project="proj-c", mission="mission-proj-c")
         self.assertEqual(refused.returncode, 2)
-        self.assertIn("не более чем по 5", refused.stderr)
+        self.assertIn("максимум 5", refused.stderr)
 
-        five_runs = ([{"card_id": card_id, "status": "ready-now"} for card_id in ids[:5]]
+        five_runs = ([{"card_id": card_id, "status": "ready-now",
+                       "detail": "oracle зелён на base_sha и после пробной правки"} for card_id in ids[:5]]
                      + [{"card_id": ids[5], "status": "future-card-ready"}])
         accepted = self.rehearse(five_runs, project="proj-c", mission="mission-proj-c")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
@@ -444,6 +462,181 @@ class TestB0Rehearsal(StoreTestCase):
         self.assertEqual(len(self.events("mission_proposal_applied")), 4)
         template = template_of(self.store.next_prompt("proj-a"))
         self.assertEqual((template["card_id"], template["attempt"]), ("card-1", 1))
+
+    # --- Замечания аудитора этапа 14 (попытка 2): гейт в ядре, актуальность,
+    # бюджет перевыдач в ядре, порядок репетиции, приёмка записи. ---
+
+    def executor_answer(self, project="proj-a", **changes):
+        changes.setdefault("files_changed", ["arena_orchestrator/answers.py"])
+        return fill(self.store.next_prompt(project), **changes)
+
+    def reproposal_payload(self, cards, project="proj-a"):
+        template = template_of(self.store.next_prompt(project))
+        payload = {key: template[key] for key in
+                   ("project_id", "mission_id", "step_id")}
+        payload.update(type="mission_proposal", goal="Та же цель", cards=cards,
+                       criteria=mission_criteria())
+        return payload
+
+    def repropose_store(self, cards, project="proj-a"):
+        return self.store.apply_result(self.reproposal_payload(cards, project))
+
+    def test_core_gate_refuses_first_result_and_validate_until_rehearsal(self):
+        # Замечание 4: гейт живёт в ядре — Store.apply_result и validate_result
+        # отказывают одинаково ещё до записи репетиции; после неё тот же ответ
+        # принимается (повтор не дефектен, попытка не потрачена).
+        answer = self.executor_answer()
+        with self.assertRaises(StartRefused):
+            self.store.apply_result(answer)
+        with self.assertRaises(StartRefused):
+            self.store.validate_result(answer)
+        self.assertEqual(self.events("invalid_answer_detected"), [])
+
+        self.assertEqual(self.rehearse(self.ready("card-1", "card-2")).returncode, 0)
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+
+    def test_rehearsal_stale_after_cards_replaced(self):
+        # Замечание 3: перевыдача плана обнуляет прежнюю запись репетиции.
+        self.assertEqual(self.rehearse(self.ready("card-1", "card-2")).returncode, 0)
+        self.repropose_store([
+            v2_card("card-x", covers=("c1",), commands=list(self.COMMANDS)),
+            v2_card("card-y", covers=("c2",), commands=list(self.COMMANDS)),
+        ])
+
+        with self.assertRaisesRegex(StartRefused, "недействительна"):
+            self.store.apply_result(self.executor_answer())
+        prompt = run_cli(self.db, "prompt", "--project", "proj-a")
+        self.assertEqual(prompt.returncode, 2)
+        self.assertIn("недействительна", prompt.stderr)
+
+        recorded = self.rehearse(self.ready("card-x", "card-y"))
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertTrue(self.store.apply_result(self.executor_answer())["applied"])
+
+    def test_rehearsal_stale_after_commands_only_change(self):
+        # Замечание 3: изменились только commands — прежняя репетиция недействительна.
+        self.assertEqual(self.rehearse(self.ready("card-1", "card-2")).returncode, 0)
+        self.repropose_store([
+            v2_card("card-1", covers=("c1",), commands=["python -m unittest test_other"]),
+            v2_card("card-2", covers=("c2",), commands=list(self.COMMANDS)),
+        ])
+
+        with self.assertRaises(StartRefused):
+            self.store.apply_result(self.executor_answer())
+
+    def test_duplicate_of_accepted_reproposal_after_budget_exhausted(self):
+        # Замечание 5: 4-я перевыдача отклоняется ядром; повтор уже принятого
+        # плана распознаётся раньше лимита и даёт duplicate, а не отказ.
+        def reproposal_payload():
+            return self.reproposal_payload([
+                v2_card("card-1", covers=("c1",), commands=list(self.COMMANDS)),
+                v2_card("card-2", covers=("c2",), commands=list(self.COMMANDS)),
+            ])
+
+        accepted_payloads = []
+        for _ in range(3):
+            payload = reproposal_payload()
+            self.assertTrue(self.store.apply_result(payload)["applied"])
+            accepted_payloads.append(payload)
+
+        with self.assertRaisesRegex(ValidationError, "лимит"):
+            self.store.apply_result(reproposal_payload())
+        with self.assertRaisesRegex(ValidationError, "лимит"):
+            self.store.validate_result(reproposal_payload())
+
+        duplicate = self.store.apply_result(accepted_payloads[-1])
+        self.assertTrue(duplicate.get("duplicate"), duplicate)
+        self.assertFalse(duplicate.get("applied", True))
+
+    def test_parallel_mission_core_gate_and_issued_prompt_escape(self):
+        # Замечание 2: параллельная миссия гейтится так же; миссия с выданным
+        # промптом (выдан до обновления или прежним путём) не застревает.
+        self.store.create_project("Проект", f"{REPO}-proj-p", "proj-p")
+        self.store.new_mission("proj-p", "Цель", BASE, "mission-proj-p", parallel=True)
+        parallel_cards = [
+            {**v2_card("card-1", covers=("c1",), commands=list(self.COMMANDS),
+                       allowed_paths=["arena_orchestrator/answers.py"]), "depends_on": []},
+            {**v2_card("card-2", covers=("c2",), commands=list(self.COMMANDS),
+                       allowed_paths=["tests/test_proposal_v2.py"]), "depends_on": []},
+        ]
+        self.store.apply_result(fill(self.store.next_prompt("proj-p"), cards=parallel_cards,
+                                     criteria=mission_criteria()))
+
+        answer = fill(self.store.next_prompt("proj-p", card_id="card-1"),
+                      files_changed=["arena_orchestrator/answers.py"])
+        with self.assertRaises(StartRefused):
+            self.store.apply_result(answer)
+
+        # Промпт выдан прежней версией (журнал есть) — старт не гейтится.
+        self.store.issue_prompt("proj-p", card_id="card-1")
+        self.assertTrue(self.store.apply_result(answer)["applied"])
+
+    def test_start_blocker_text_names_rehearsal_order(self):
+        # Замечания 6 и 8 (сторона Store): показ промпта называет шаг порядка
+        # репетиции и бюджет перевыдач; сам показ выдачей не считается.
+        shown = self.store.next_prompt("proj-a")
+        self.assertIn("START BLOCKED", shown)
+        self.assertIn("Plan revisions left before start: 3", shown)
+        for fragment in ("card_id, status, ran, detail", "пробную правку",
+                         "future-card-ready", "ready-now", "blocked"):
+            self.assertIn(fragment, shown)
+        self.assertEqual(self.events("prompt_issued"), [])
+
+        prompt = run_cli(self.db, "prompt", "--project", "proj-a")
+        self.assertEqual(prompt.returncode, 2)
+        for fragment in ("card_id", "пробную правку", "future-card-ready"):
+            self.assertIn(fragment, prompt.stderr)
+
+    def test_pause_blocks_rehearsal_recording(self):
+        # Замечание 8: пауза действует и на запись репетиции, как на ответы шагов.
+        self.store.pause("proj-a")
+        refused = self.rehearse(self.ready("card-1", "card-2"))
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("приостановлен", refused.stderr)
+        self.assertEqual(self.events("rehearsal_result"), [])
+
+        self.store.resume("proj-a")
+        self.assertEqual(self.rehearse(self.ready("card-1", "card-2")).returncode, 0)
+
+    def test_watch_quarantines_malformed_rehearsal(self):
+        # Замечание 8: ошибка формата записи — карантин с причиной (D-015),
+        # файл уходит из inbox, а не перечитывается каждый проход вечно.
+        base = self.db.absolute().parent
+        inbox = base / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        malformed = {"type": "rehearsal_result", "project_id": "proj-a",
+                     "mission_id": "mission-proj-a", "base_sha": BASE,
+                     "results": [
+                         {"card_id": "card-1", "status": "redy-now", "detail": "опечатка"},
+                         {"card_id": "card-2", "status": "future-card-ready"}]}
+        (inbox / "rehearsal.json").write_text(
+            json.dumps(malformed, ensure_ascii=False), encoding="utf-8")
+
+        messages = cli.process_inbox_once(self.store, inbox)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("отклонён", messages[0])
+        self.assertFalse((inbox / "rehearsal.json").exists())
+        rejected_files = [p for p in (base / "rejected").rglob("*") if p.is_file()]
+        self.assertTrue(any(p.name.startswith("rehearsal") for p in rejected_files), rejected_files)
+        self.assertEqual(self.events("rehearsal_result"), [])
+
+    def test_watch_keeps_rehearsal_file_when_database_busy(self):
+        # Замечание 8: занятая база не останавливает watch — файл остаётся в inbox.
+        base = self.db.absolute().parent
+        inbox = base / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        payload = {"type": "rehearsal_result", "project_id": "proj-a",
+                   "mission_id": "mission-proj-a", "base_sha": BASE,
+                   "results": self.ready("card-1", "card-2")}
+        (inbox / "rehearsal.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        with mock.patch.object(cli, "_record_rehearsal_result",
+                               side_effect=ConcurrencyError("database is locked")):
+            messages = cli.process_inbox_once(self.store, inbox)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("оставлен в inbox", messages[0])
+        self.assertTrue((inbox / "rehearsal.json").exists())
 
 
 if __name__ == "__main__":

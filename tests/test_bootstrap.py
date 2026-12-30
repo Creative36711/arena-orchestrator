@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import unittest
+from contextlib import closing, contextmanager
 
 from arena_orchestrator.errors import StateError, ValidationError
 from support import BASE, REPO, StoreTestCase, card, fill, run_cli, template_of
@@ -28,7 +29,44 @@ def bootstrap_plan():
     }
 
 
-class TestBootstrap(StoreTestCase):
+@contextmanager
+def tracked_connections():
+    """Перехватить открытия sqlite3 на время блока и удержать ссылки на соединения.
+
+    Ссылки удерживаются намеренно: sqlite3 закрывает соединение при сборке мусора,
+    поэтому без удержания проверка «все закрыты» была бы зелёной случайно, а не
+    потому, что код закрыл соединение сам.
+    """
+    original = sqlite3.connect
+    opened = []
+
+    def connect(*args, **options):
+        connection = original(*args, **options)
+        opened.append(connection)
+        return connection
+
+    sqlite3.connect = connect
+    try:
+        yield opened
+    finally:
+        sqlite3.connect = original
+
+
+def still_open(connections):
+    """Номера соединений, которые не закрыты: закрытое соединение отвергает запрос."""
+    result = []
+    for number, connection in enumerate(connections):
+        try:
+            connection.execute("select 1")
+        except sqlite3.ProgrammingError:  # «Cannot operate on a closed database»
+            continue
+        result.append(number)
+    return result
+
+
+class BootstrapCase(StoreTestCase):
+    """Проект proj-a и общий планировочный поток bootstrap для нескольких проверок."""
+
     def setUp(self):
         super().setUp()
         self.store.create_project("Проект", REPO, "proj-a")
@@ -44,7 +82,8 @@ class TestBootstrap(StoreTestCase):
     def text_card(self):
         return card(code_change=False)
 
-    def test_bootstrap_flow_is_planning_only_and_changes_no_files(self):
+    def run_bootstrap_flow(self):
+        """Планировочный поток целиком: от цели миссии до завершённой миссии."""
         self.start_bootstrap()
         prompt = self.store.next_prompt("proj-a")
         self.assertIn("Bootstrap (planning-only) mission", prompt)
@@ -72,14 +111,22 @@ class TestBootstrap(StoreTestCase):
         self.assertEqual(mission["status"], "completed")
         self.assertEqual(mission["result_sha"], BASE)
 
-        # План сохранён в событии принятого proposal и в самом ответе.
-        with sqlite3.connect(self.db) as conn:
+        # План сохранён в событии принятого proposal и в самом ответе. Соединение
+        # закрывается явно: `with sqlite3.connect(...)` коммитит, но не закрывает,
+        # а Windows не удаляет orch.db, пока файл открыт (WinError 32 в очистке
+        # TemporaryDirectory после теста).
+        with closing(sqlite3.connect(self.db)) as conn:
             event = conn.execute(
                 "SELECT details_json FROM events WHERE mission_id = 'mission-a'"
                 " AND event_type = 'mission_proposal_applied'").fetchone()[0]
             expected_plan = bootstrap_plan()
             expected_plan["phases"][0]["gates_version"] = 1  # фаза плана разбирается как phase-create
             self.assertEqual(json.loads(event)["plan"], expected_plan)
+
+
+class TestBootstrap(BootstrapCase):
+    def test_bootstrap_flow_is_planning_only_and_changes_no_files(self):
+        self.run_bootstrap_flow()
 
     def test_bootstrap_proposal_requires_plan(self):
         self.start_bootstrap()
@@ -142,6 +189,39 @@ class TestBootstrap(StoreTestCase):
         mission = self.store.status("proj-a")["mission"]
         self.assertTrue(mission["bootstrap"])
         self.assertEqual(mission["stage"], "mission_proposal")
+
+
+class TestBootstrapConnectionLifetime(BootstrapCase):
+    """Регрессия по замечанию приёмки: Windows не удаляет orch.db, пока файл открыт.
+
+    Утёкшее соединение роняло очистку TemporaryDirectory (PermissionError
+    [WinError 32]) уже после теста, поэтому падал не тот тест, в котором была
+    ошибка, и только на Windows. Проверки ниже одинаковы на всех платформах:
+    соединения перехватываются и удерживаются, а закрытость спрашивается у самого
+    соединения. Со старым `with sqlite3.connect(...)` (коммит без закрытия) обе
+    проверки краснеют и на Linux, где удаление открытого файла молча удаётся.
+    """
+
+    def test_bootstrap_flow_closes_every_connection(self):
+        with tracked_connections() as opened:
+            self.run_bootstrap_flow()
+        self.assertNotEqual(opened, [])  # соединения действительно открывались
+        self.assertEqual(still_open(opened), [], "соединение осталось открытым до очистки каталога")
+
+    def test_refused_bootstrap_proposal_closes_every_connection(self):
+        # Отказ — тоже путь планировочного потока: соединения закрываются и на ошибке.
+        with tracked_connections() as opened:
+            self.start_bootstrap()
+            payload = self.proposal(cards=[self.text_card()])
+            del payload["plan"]
+            self.assert_answer_refused(payload, "plan", ValidationError)
+        self.assertEqual(still_open(opened), [], "соединение осталось открытым после отказа")
+
+    def test_bootstrap_flow_leaves_database_deletable(self):
+        # Прямой аналог WinError 32: на Windows удаление открытого файла не проходит.
+        # Без удержания соединений проверка ловит именно незакрытый файл, а не GC.
+        self.run_bootstrap_flow()
+        self.db.unlink()
 
 
 if __name__ == "__main__":

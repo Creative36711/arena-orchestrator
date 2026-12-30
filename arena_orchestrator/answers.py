@@ -28,6 +28,7 @@ from .validation import (
     require_keys,
     require_line,
     require_objects,
+    require_optional_text,
     require_sha,
     require_text,
     require_texts,
@@ -46,6 +47,12 @@ RESOLUTIONS = ("answer", "revise_card", "physical_blocker")
 # Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
 # попыток (revision считается по принятым ответам в replay, а не по попыткам).
 MAX_CARD_REVISIONS = 1
+# Репетиция B0 (Этап 3, слой 2): между принятым планом и первым промптом
+# Executor оракул запускается на base_sha во временной копии не более чем по
+# пяти карточкам (ready-now); остальные карточки получают future-card-ready —
+# проверено только наличие инструмента. blocked запрещает старт миссии.
+REHEARSAL_STATUSES = ("ready-now", "future-card-ready", "blocked")
+MAX_REHEARSAL_RUNS = 5
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
 _CARD_ENVELOPE = _ENVELOPE | {"card_id", "attempt"}
 _IF_NOT_PASS = "on pass — how it was confirmed; on rework and clarification replace the whole list with []"
@@ -113,6 +120,10 @@ def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
                                "tool_feedback", "minor_dispositions"})
         if parallel:
             fields |= {"integrated_sha", "integration_basis"}
+    elif answer_type == "rehearsal_result":
+        # Репетиция B0 записывается оператором через apply, а не ответом на
+        # шаг: step_id у неё нет, конверт уже остального (см. read_rehearsal_result).
+        fields = {"type", "project_id", "mission_id", "base_sha", "results"}
     else:
         fields = set(_ENVELOPE)
     return sorted(fields)
@@ -364,6 +375,10 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
     # изменений. Поля карточек v2 сохраняются в cards_json как есть после
     # проверки формы; их исполнение (allowed_paths у executor-ответа, команды
     # и роли) — следующие карточки Этапа 2, здесь не добавляются.
+    # B0 слой 1: объявленный список команд оракула не может быть пустым —
+    # карточка без поля допустима (наследие Этапа 2: аудитору тогда виден
+    # только список файлов, а репетиция не сможет дать ей ready-now), но
+    # пустой список или пустая строка — дефект формы с именованной ошибкой.
     require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria", "plan"},
                  "mission_proposal")
     goal = require_text(payload["goal"], "goal")
@@ -405,7 +420,7 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
                                                   allow_empty=True)
             if "commands" in card:
                 parsed["commands"] = require_texts(card["commands"], f"{where}.commands",
-                                                   allow_empty=True)
+                                                   allow_empty=False)
             if "cost" in card:
                 parsed["cost"] = require_text(card["cost"], f"{where}.cost")
             if "risk" in card:
@@ -437,6 +452,72 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
             "plan: поле плана допустимо только в планировочной (bootstrap) миссии; "
             "начните её командой new-mission --bootstrap")
     return {"goal": goal, "cards": cards, "phase": phase, "criteria": mission_criteria, "plan": plan}
+
+
+def read_rehearsal_result(payload: Any, cards: list[dict[str, Any]], *, base_sha: str) -> dict[str, Any]:
+    """Проверить результат репетиции B0 (слой 2) по карточкам принятого плана.
+
+    Репетиция — не ответ на шаг: оператор записывает её ответом
+    ``rehearsal_result`` через обычную приёмку (``apply``/watch) до первого
+    промпта Executor. Оракулы во временной копии на ``base_sha``
+    запускает агент/оператор; программа команды из результата не исполняет —
+    ответ есть только данные, как у всех ответов агентов. Запись нужна по
+    каждой карточке плана; реально запускаются (``ready-now``) не более пяти
+    карточек, остальные — ``future-card-ready`` (проверен только инструмент).
+    Статус ``ready-now`` требует объявленных команд оракула. ``blocked`` запись
+    не отменяет: он запрещает старт (гейт в cli/process слой 2, критерий 3).
+    """
+    if not isinstance(payload, dict):
+        raise ValidationError("rehearsal_result: ожидается JSON-объект")
+    require_keys(payload, {"type", "project_id", "mission_id", "base_sha", "results"}, set(),
+                 "rehearsal_result")
+    if payload["type"] != "rehearsal_result":
+        raise ValidationError("rehearsal_result.type: ожидается «rehearsal_result»")
+    project_id = require_text(payload["project_id"], "rehearsal_result.project_id")
+    mission_id = require_text(payload["mission_id"], "rehearsal_result.mission_id")
+    sha = require_sha(payload["base_sha"], "rehearsal_result.base_sha")
+    if sha != base_sha:
+        raise ValidationError(
+            f"rehearsal_result.base_sha: ожидается базовый SHA миссии {base_sha}, получен {sha}: "
+            "репетиция запускается во временной копии именно этого коммита")
+    raw = payload["results"]
+    if not isinstance(raw, list) or not raw:
+        raise ValidationError("rehearsal_result.results: ожидается непустой список записей по карточкам плана")
+    by_id = {card["id"]: card for card in cards}
+    results = []
+    seen: set[str] = set()
+    runs = 0
+    for index, item in enumerate(raw):
+        where = f"rehearsal_result.results[{index}]"
+        require_keys(item, {"card_id", "status"}, {"detail"}, where)
+        card_id = require_id(item["card_id"], f"{where}.card_id")
+        if card_id not in by_id:
+            raise ValidationError(f"{where}.card_id: карточки {card_id} нет в принятом плане миссии")
+        if card_id in seen:
+            raise ValidationError(f"rehearsal_result.results: карточка {card_id} указана дважды")
+        seen.add(card_id)
+        status = require_choice(item["status"], f"{where}.status", REHEARSAL_STATUSES)
+        if status == "ready-now":
+            runs += 1
+            if not by_id[card_id].get("commands"):
+                raise ValidationError(
+                    f"{where}: статус ready-now требует объявленных команд оракула у карточки "
+                    f"{card_id}, а карточка их не объявляет: запускать нечего")
+        entry = {"card_id": card_id, "status": status}
+        detail = require_optional_text(item.get("detail"), f"{where}.detail")
+        if detail is not None:
+            entry["detail"] = detail
+        results.append(entry)
+    missing = [card["id"] for card in cards if card["id"] not in seen]
+    if missing:
+        raise ValidationError(
+            "rehearsal_result.results: нет статуса для карточек принятого плана: "
+            f"{', '.join(missing)} (статус нужен по каждой карточке)")
+    if runs > MAX_REHEARSAL_RUNS:
+        raise ValidationError(
+            f"rehearsal_result.results: оракул реально запускается не более чем по "
+            f"{MAX_REHEARSAL_RUNS} карточкам (ready-now), получено {runs}")
+    return {"project_id": project_id, "mission_id": mission_id, "base_sha": sha, "results": results}
 
 
 def _read_bootstrap_plan(value: Any) -> dict[str, Any]:

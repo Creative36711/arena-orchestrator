@@ -282,6 +282,37 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     return _feedback_resolution_transition(view, resolved)
 
 
+# Репетиция B0 (Этап 3): до первого промпта Executor план можно перевыдать не
+# более трёх раз. Перевыдача идёт ответом на ещё не начатый шаг Executor, у
+# карточек попытки ещё нет, поэтому revise-петля попытки карточек не тратит
+# (критерий 4 B0); лимит соблюдает операторский путь cli (apply), для которого
+# счётчик применённых планов читается из журнала.
+MAX_PLAN_REVISIONS = 3
+
+
+def blocked_cards(results: list[dict[str, Any]]) -> list[str]:
+    """Карточки со статусом blocked в записи репетиции B0."""
+    return [item["card_id"] for item in results if item.get("status") == "blocked"]
+
+
+def require_rehearsal_clear(results: list[dict[str, Any]]) -> None:
+    """Любой blocked в репетиции запрещает старт миссии (B0, критерий 3).
+
+    Вызывается операторскими путями cli у выдачи первого промпта Executor и у
+    приёмки первого результата: пока в актуальной записи репетиции есть
+    blocked, миссия не стартует — план правят перевыдачей (не более
+    MAX_PLAN_REVISIONS раз, попытки не тратятся) либо миссию останавливают.
+    """
+    blocked = blocked_cards(results)
+    if blocked:
+        raise ValidationError(
+            "Репетиция B0: карточки заблокированы до запуска: " + ", ".join(blocked) +
+            ". Первый промпт Executor выдавать нельзя: исправьте план перевыдачей "
+            f"proposal (не более {MAX_PLAN_REVISIONS} перевыдач до старта) и запишите "
+            "новую репетицию ответом rehearsal_result через apply, либо остановите "
+            "миссию командой stop.")
+
+
 def _require_reproposal_allowed(view: dict[str, Any]) -> None:
     """Перевыдача плана допустима только до первого промпта Executor (D-D7/критерий 5):
 
@@ -291,8 +322,23 @@ def _require_reproposal_allowed(view: dict[str, Any]) -> None:
     записи нет, план ещё не у исполнителя — перевыдать можно. Как только промпт
     выдан (хоть ответ ещё и не принят), работу уже начали: дальше изменения только
     через revise_card (feedback-канал) или stop с новой миссией.
+
+    B0 (Этап 3, критерий 4): петля правки плана до старта допускает до
+    MAX_PLAN_REVISIONS перевыдач, поэтому сами ответы-перевыдачи границей быть
+    не могут (иначе разрешилась бы ровно одна). Работа начата, когда есть
+    выданный промпт либо любой след настоящего исполнения: принятый результат
+    с коммитом (executor_results), принятая карточка, замечания аудитора,
+    уточнения или feedback исполнителя. Лимит числа перевыдач до старта
+    соблюдает операторский путь cli (apply/watch), считая события журнала.
     """
-    if view.get("executor_prompts", 0) or view.get("executor_answers", 0):
+    records = view.get("cards") or []
+    started = (
+        view.get("executor_prompts", 0)
+        or view.get("executor_results")
+        or any(record.get("accepted") or record.get("remarks") or record.get("clarifications")
+               or record.get("feedbacks") for record in records)
+    )
+    if started:
         raise ValidationError(
             "mission_proposal: план можно перевыдать только до первого промпта Executor; "
             "работа уже начата — дальше изменения только через revise_card (feedback-канал) "

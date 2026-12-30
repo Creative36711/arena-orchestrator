@@ -12,6 +12,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import re
 from typing import Any
 
 from .errors import ValidationError
@@ -615,6 +616,13 @@ def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> No
     """
     if "allowed_paths" not in card or card["allowed_paths"] is None:
         return
+    # До нормализации и glob: путь файловой системы (абсолютный, с буквой диска,
+    # UNC) или выход за корень репозитория — отказ, а не совпадение с разрешённым
+    # путём. Иначе `/docs/secret.py` и `C:/outside/secret.py` выглядели бы как
+    # файлы карточки: первый — потому что нормализация молча снимает ведущий
+    # разделитель, второй — потому что шаблон `**` совпадает с чем угодно.
+    for path in files:
+        _require_repo_relative(path)
     allowed = [str(item) for item in card["allowed_paths"]]
     outside = [path for path in files if not _path_allowed(path, allowed)]
     if outside:
@@ -625,8 +633,10 @@ def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> No
 
 
 def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
+    if _is_filesystem_path(path):
+        return False
     normalized = _normalize_repo_path(path)
-    if normalized == ".." or normalized.startswith("../"):
+    if not normalized or normalized == ".." or normalized.startswith("../"):
         return False
     for raw_pattern in allowed_paths:
         pattern = _normalize_repo_path(raw_pattern)
@@ -642,6 +652,48 @@ def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
         if directory and (normalized == directory or normalized.startswith(directory + "/")):
             return True
     return False
+
+
+# Буква диска с разделителем или без: `C:`, `C:/outside`, `C:\\outside`.
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:($|[\\/])")
+
+
+def _is_filesystem_path(value: str) -> bool:
+    """Путь файловой системы, а не путь репозитория: абсолютный, drive-letter или UNC.
+
+    Проверка смотрит на исходную запись, до нормализации: нормализация отбрасывает
+    пустые сегменты и поэтому стирает признак (`/docs/x.py` становится
+    `docs/x.py`). Такой путь нельзя принимать молча — он называет файл вне
+    репозитория, которого карточка не разрешала.
+    """
+    return value.startswith(("/", "\\")) or _DRIVE_PATH.match(value) is not None
+
+
+def _require_repo_relative(path: str) -> None:
+    """`files_changed` называет только относительные пути внутри репозитория.
+
+    Отказ до сопоставления с `allowed_paths`: абсолютные пути, пути с буквой
+    диска и UNC-пути отклоняются всегда, даже против шаблона `**`, а ведущий
+    разделитель не снимается молча. Путь, уходящий сегментом `..` выше корня
+    репозитория, — тоже отказ: он адресует файл вне репозитория.
+    """
+    if path.startswith(("/", "\\")):
+        raise ValidationError(
+            f"files_changed: путь «{path}» начинается с разделителя: абсолютные и UNC-пути не разрешены. "
+            "files_changed называет файлы относительно корня репозитория, и ведущий разделитель молча "
+            "не снимается: иначе /docs/secret.py выглядел бы как разрешённый docs.")
+    if _DRIVE_PATH.match(path) is not None:
+        raise ValidationError(
+            f"files_changed: путь «{path}» с буквой диска не разрешён. files_changed называет файлы "
+            "относительно корня репозитория, а не пути файловой системы (C:/outside/secret.py).")
+    normalized = _normalize_repo_path(path)
+    if not normalized:
+        raise ValidationError(
+            f"files_changed: путь «{path}» не называет файл репозитория после нормализации.")
+    if normalized == ".." or normalized.startswith("../"):
+        raise ValidationError(
+            f"files_changed: путь «{path}» выходит за корень репозитория: сегмент «..» выше корня "
+            "не разрешён.")
 
 
 def _normalize_repo_path(value: str) -> str:

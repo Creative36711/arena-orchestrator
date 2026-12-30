@@ -11,7 +11,7 @@ import unittest
 
 from arena_orchestrator.answers import _path_allowed
 from arena_orchestrator.errors import ValidationError
-from support import BASE, REPO, StoreTestCase, card, fill
+from support import BASE, REPO, StoreTestCase, card, dump, fill
 
 
 def v2_card(allowed_paths):
@@ -93,6 +93,72 @@ class TestAllowedPaths(StoreTestCase):
         self.assertTrue(applied["applied"])
         self.assertEqual(self.stage(), "awaiting_auditor")
 
+    def test_absolute_path_is_refused_even_when_it_looks_in_scope(self):
+        # Замечание приёмки: нормализация молча снимала ведущий разделитель, и
+        # /docs/secret.py считался файлом внутри разрешённого docs.
+        self.start_v2(["docs"])
+        payload = self.executor_answer(["/docs/secret.py"])
+
+        self.assert_answer_refused(payload, "/docs/secret.py", ValidationError)
+        self.assert_answer_refused(payload, "начинается с разделителя", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_leading_separator_variants_are_refused_before_matching(self):
+        self.start_v2(["docs"])
+        for path in ("/docs/secret.py", "\\docs\\secret.py", "//docs/secret.py",
+                     "\\\\server\\share\\secret.py"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "начинается с разделителя",
+                                           ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_drive_letter_path_is_refused_against_wildcard(self):
+        self.start_v2(["**"])
+        for path in ("C:/outside/secret.py", "C:\\outside\\secret.py", "c:/outside/secret.py", "D:"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "буквой диска", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_unc_path_is_refused_against_wildcard(self):
+        self.start_v2(["**"])
+        for path in ("//server/share/secret.py", "\\\\server\\share\\secret.py"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "начинается с разделителя",
+                                           ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_escaping_the_repository_root_is_refused_against_wildcard(self):
+        self.start_v2(["**"])
+        for path in ("../secret.py", "docs/../../secret.py", "..\\secret.py"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "выходит за корень репозитория",
+                                           ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_every_refused_path_leaves_the_database_and_position_untouched(self):
+        # Критерий приёмки: отказ ничего не меняет — ни миссию, ни шаг, ни карточку.
+        self.start_v2(["docs", "**/keep.py"])
+        before_status = self.store.status("proj-a")
+        for path in ("/docs/secret.py", "//server/share/secret.py", "C:/outside/secret.py",
+                     "docs/../../secret.py"):
+            with self.subTest(path=path):
+                payload = self.executor_answer([path])
+                before = dump(self.db)
+                with self.assertRaises(ValidationError):
+                    self.store.apply_result(payload)
+                self.assertEqual(dump(self.db), before)
+                with self.assertRaises(ValidationError):
+                    self.store.validate_result(payload)
+                self.assertEqual(dump(self.db), before)
+                self.assertEqual(self.store.status("proj-a"), before_status)
+
+    def test_relative_in_scope_paths_are_still_accepted(self):
+        self.start_v2(["docs"])
+        applied = self.store.apply_result(
+            self.executor_answer(["docs/secret.py", "docs/sub/../file.py"]))
+        self.assertTrue(applied["applied"])
+        self.assertEqual(self.stage(), "awaiting_auditor")
+
     def test_legacy_v1_card_without_allowed_paths_keeps_old_rules(self):
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
         self.store.apply_result(fill(self.store.next_prompt("proj-a"), cards=[card()]))
@@ -119,6 +185,18 @@ class TestPathAllowedDotSegments(unittest.TestCase):
         self.assertTrue(_path_allowed("docs/file.py", ["docs/./**"]))
         self.assertTrue(_path_allowed("docs/process/PLAN.md", ["docs/sub/../process"]))
         self.assertFalse(_path_allowed("outside/file.py", ["../outside/**"]))
+
+    def test_filesystem_paths_are_never_allowed(self):
+        # Ни абсолютный, ни drive-letter, ни UNC путь не совпадает ни с одним
+        # разрешённым путём — даже с шаблоном «**».
+        self.assertFalse(_path_allowed("/docs/secret.py", ["docs"]))
+        self.assertFalse(_path_allowed("/docs/secret.py", ["**"]))
+        self.assertFalse(_path_allowed("\\docs\\secret.py", ["docs"]))
+        self.assertFalse(_path_allowed("//server/share/secret.py", ["**"]))
+        self.assertFalse(_path_allowed("\\\\server\\share\\secret.py", ["**"]))
+        self.assertFalse(_path_allowed("C:/outside/secret.py", ["**"]))
+        self.assertFalse(_path_allowed("C:\\outside\\secret.py", ["**"]))
+        self.assertFalse(_path_allowed("C:", ["**"]))
 
 
 if __name__ == "__main__":

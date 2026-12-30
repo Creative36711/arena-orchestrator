@@ -428,7 +428,10 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "history":
         result = _history(store, project_id, args)
     else:
-        result = store.next_prompt(project_id, step_id=args.step, card_id=args.card)
+        # Команда prompt — выдача, а не показ: страница интерфейса только
+        # показывает промпт (next_prompt, без записи в базу), а здесь пишется
+        # журнал prompt_issued — граница переиздания плана.
+        result = store.issue_prompt(project_id, step_id=args.step, card_id=args.card)
     return result if args.out is None else _save(_as_text(result), args.out)
 
 

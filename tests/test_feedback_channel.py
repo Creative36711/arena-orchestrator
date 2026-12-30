@@ -41,7 +41,9 @@ class FeedbackCase(StoreTestCase):
         if issue:
             # Выдача первого промпта Executor фиксируется в журнале
             # (prompt_issued): граница переиздания плана проходит именно здесь.
-            self.store.next_prompt("proj-a")
+            # Показ промпта (next_prompt) журнала не пишет — база нужна прежней
+            # для читающей страницы интерфейса.
+            self.store.issue_prompt("proj-a")
 
     def feedback_payload(self, kind="question", message="Какой формат выхода нужен?", blocking=True,
                          **extra):

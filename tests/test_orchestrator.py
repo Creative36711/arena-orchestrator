@@ -543,11 +543,16 @@ class TestHistoryStopAndPause(StoreTestCase):
         self.store.create_project("Проект", REPO, "proj-a")
         self.store.new_mission("proj-a", "Исходный запрос", BASE, "mission-a")
         sent = []
-        for changes in ({}, {"summary": "Подробный рассказ"},
-                        {**REWORK, "critical_security_issues": [new_issue(LEAK)]}, {},
-                        QUESTION, {"answer": "Пояснение"}, {"remarks": ["Можно короче"]}, {}):
+        for index, changes in enumerate(({}, {"summary": "Подробный рассказ"},
+                                         {**REWORK, "critical_security_issues": [new_issue(LEAK)]}, {},
+                                         QUESTION, {"answer": "Пояснение"}, {"remarks": ["Можно короче"]}, {})):
             sent.append(self.answer(**changes))
             self.store.apply_result(sent[-1])
+            if index == 0:
+                # План принят, открыт шаг Executor: его промпт выдаётся (issue_prompt),
+                # и сама выдача остаётся событием журнала. Показ промпта (next_prompt)
+                # в журнал не пишется — база интерфейса должна остаться прежней.
+                self.store.issue_prompt("proj-a")
         events = self.store.history("proj-a")[::-1]
         self.assertEqual([event["answer"] for event in events if event["answer"]], sent)
         self.assertEqual([event["event_type"] for event in events], [

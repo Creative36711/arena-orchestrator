@@ -128,7 +128,7 @@ class TestReproposal(FeedbackCase):
         # Регрессия по замечанию аудитора (критерий 5): окно «промпт выдан,
         # ответ ещё не принят» — proposal отказывается в apply и validate,
         # состояние базы без изменений. start_v2() уже выдала промпт всем
-        # карточкам плана; шаг всё ещё открыт с прежним планом.
+        # карточкам плана (issue_prompt); шаг всё ещё открыт с прежним планом.
         self.start_v2()
         step_id = self.store.status("proj-a")["mission"]["step_id"]
         payload = self.proposal_payload(step_id)
@@ -140,7 +140,7 @@ class TestReproposal(FeedbackCase):
 
     def test_reproposal_after_handoff_issuance_is_refused(self):
         # Выдача через карточку владельца (handoff_prompt) — та же граница:
-        # первый выданный промпт фиксируется в журнале и без next_prompt.
+        # первый выданный промпт фиксируется в журнале и без issue_prompt.
         self.start_v2(issue=False)
         handoff = self.store.handoff_prompt("proj-a")
         self.assertEqual(template_of(handoff["prompt"])["type"], "executor_result")

@@ -982,22 +982,48 @@ class Store:
         миссии с несколькими открытыми шагами выбор «первого» был бы угадыванием:
         владелец называет шаг (``--step``) или карточку (``--card``), а отказ
         перечисляет готовые шаги, чтобы решение было из чего принять.
+
+        Показ промпта — не выдача: база не меняется, журнал ``prompt_issued`` не
+        пишется. Так страница промпта замороженного интерфейса остаётся
+        читающей (её собственный тест требует неизменной базы), а границу
+        переиздания плана фиксирует выдача — ``issue_prompt`` или
+        ``handoff_prompt``.
+        """
+        with self._read() as conn:
+            mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            return build_prompt(self._prompt_view(conn, mission, step))
+
+    def issue_prompt(self, project_id: str, *, step_id: str | None = None,
+                     card_id: str | None = None) -> str:
+        """Выдать промпт агенту: тот же текст, что у ``next_prompt``, плюс журнал.
+
+        Запись ``prompt_issued`` — граница переиздания плана (критерий 5): после
+        первой выдачи ``mission_proposal`` отклоняется даже в окне «промпт выдан,
+        ответ ещё не принят». Выдача бывает командой ``prompt`` и карточкой
+        ``handoff``; страница интерфейса только показывает промпт и базу не
+        трогает, поэтому журнала не пишет.
         """
         with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
-            view = _view(conn, mission, step, lang=PROMPT_LANG)
-            view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
-            text = build_prompt(view)
+            text = build_prompt(self._prompt_view(conn, mission, step))
             _record_prompt_issued(conn, step)
             return text
+
+    def _prompt_view(self, conn: sqlite3.Connection, mission: sqlite3.Row,
+                     step: sqlite3.Row) -> dict[str, Any]:
+        """Данные промпта для ``build_prompt``: общая часть показа и выдачи."""
+        view = _view(conn, mission, step, lang=PROMPT_LANG)
+        view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+        return view
 
     def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
                        card_id: str | None = None) -> dict[str, Any]:
         """Промпт открытого шага и его приметы — для карточки владельца (``handoff``).
 
         Тот же отбор шага и ``build_prompt``, что у ``next_prompt``, и та же
-        запись о выдаче: карточка владельца тоже выдаёт промпт. Публикацию
-        файла техпромпта и показ карточки делает командная строка.
+        запись о выдаче, что у ``issue_prompt``: карточка владельца выдаёт
+        промпт. Публикацию файла техпромпта и показ карточки делает командная
+        строка.
         """
         with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)

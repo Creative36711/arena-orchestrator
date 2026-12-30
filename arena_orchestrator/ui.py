@@ -60,7 +60,6 @@ _STAGE_LABELS = {
     process.EXECUTOR: "Исполнение",
     process.AUDITOR: "Проверка аудитором",
     process.CLARIFICATION: "Разъяснение Reviewer",
-    process.FEEDBACK: "Feedback исполнителя Reviewer",
     process.FINAL: "Итоговая приёмка",
     process.PARALLEL: "Параллельное выполнение карточек",
     process.COMPLETED: "Завершена",
@@ -75,7 +74,6 @@ _MISSION_STATUS_LABELS = {
     "active": "Активна",
     "completed": "Завершена",
     "stopped": "Остановлена",
-    "blocked": "Заблокирована (resume)",
 }
 _MODE_LABELS = {
     process.SEQUENTIAL: "Последовательный",
@@ -832,9 +830,6 @@ class _UIHandler(BaseHTTPRequestHandler):
         step_id = require_id(step_raw, "id шага") if step_raw else None
         card_id = require_id(card_raw, "id карточки") if card_raw else None
         prompt = store.next_prompt(project_id, step_id=step_id, card_id=card_id)
-        # Просмотр промпта на этой странице — тоже выдача: следующий шаг может
-        # перевыдать mission_proposal только до первого промпта Executor, и
-        # журнал prompt_issued пишется тем же Store.next_prompt (см. store.py).
         status_query = urlencode({"project": project_id})
         answer_params: dict[str, Any] = {"project": project_id}
         if step_id:

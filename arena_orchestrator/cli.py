@@ -19,12 +19,13 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from . import process
-from .answers import BOTH, CODE, TEXT, answer_file_name
+from .answers import ANSWER_TYPES, BOTH, CODE, TEXT, answer_allowed_fields, answer_file_name
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
 from .files import PROMPT_PART_CHARS, PROMPT_SPLIT_CHARS, publish, sha256_hex, split_prompt
-from .store import Store
+from .prompts import build_correction_prompt
+from .store import Store, _add_event
 from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer, parse_json
 
 EXIT_REFUSED = 2      # отказ: состояние не изменено
@@ -381,10 +382,7 @@ def _run(args: argparse.Namespace) -> Any:
         return store.next_mission(args.project, args.id, parallel=args.parallel,
                                   phase_id=args.phase_id)
     if args.command == "apply":
-        # Прямой --file bridge-проекта обязан называться канонически (D-010);
-        # stdin и --json имени файла не имеют, watch по inbox имя не проверяет.
-        return store.apply_result(parse_agent_answer(_read_answer(args)),
-                                  answer_filename=Path(args.file).name if args.file else None)
+        return _apply_answer(store, args)
     if args.command == "validate":
         raw = _read_answer(args)
         try:
@@ -692,12 +690,327 @@ def _prompt_check(args: argparse.Namespace) -> str:
     return f"OK: {args.manifest}: частей {len(parts)} проверено, {whole_note}"
 
 
+INVALID_ANSWER_MAX_CORRECTIONS = 3  # коррекций на шаг — и дальше пауза+эскалация (D-015)
+
+
+def _apply_answer(store: Store, args: argparse.Namespace) -> Any:
+    """Ручной apply: отказ валидации карантинит ответ и выдаёт коррекцию (D-015).
+
+    Прямой ``--file`` bridge-проекта обязан называться канонически (D-010);
+    stdin и ``--json`` имени файла не имеют. Ошибка чтения входа — отказ как
+    раньше: карантинить нечего. Занятая база и неподтверждённая запись — тоже
+    не карантин: исход неизвестен, файл остаётся для повторной попытки.
+    """
+    raw = _read_answer(args)
+    source = Path(args.file) if args.file else None
+    payload = None
+    try:
+        payload = parse_agent_answer(raw)
+        result = store.apply_result(payload, answer_filename=source.name if source else None)
+    except (ConcurrencyError, UnconfirmedWriteError):
+        raise
+    except OrchestratorError as exc:
+        error = add_error_context(raw, exc) if isinstance(exc, ValidationError) else exc
+        try:
+            info = _quarantine_invalid_answer(store, raw=raw, payload=payload,
+                                              error=str(error), source=source)
+        except (OSError, ValidationError) as quarantine_error:
+            raise ValidationError(
+                f"{error}\nКарантин не выполнен ({quarantine_error}); исходный файл оставлен на месте."
+            ) from exc
+        if info is None:  # пауза/blocked: отказ не о содержимом ответа — файл не трогаем
+            raise
+        raise ValidationError(f"{error}\n{_invalid_answer_note(info)}") from exc
+    if result.get("applied"):
+        _record_invalid_answer_corrected(store, payload)
+    return result
+
+
+_STEP_CONTEXT_SQL = (
+    "SELECT steps.id AS step_id, steps.project_id AS project_id, steps.mission_id AS mission_id,"
+    " steps.stage AS stage, steps.status AS step_status, steps.card_index AS card_index,"
+    " steps.attempt AS attempt, missions.status AS mission_status, missions.paused AS paused,"
+    " missions.execution_mode AS execution_mode, missions.cards_json AS cards_json"
+    " FROM steps JOIN missions ON missions.id = steps.mission_id"
+)
+
+
+def _context_from_row(row: Any) -> dict[str, Any]:
+    card_id = None
+    code_change = None
+    if row["card_index"] is not None:
+        try:
+            cards = json.loads(row["cards_json"] or "[]")
+        except (TypeError, ValueError):
+            cards = []
+        if isinstance(cards, list) and 0 <= row["card_index"] < len(cards) \
+                and isinstance(cards[row["card_index"]], dict):
+            card = cards[row["card_index"]]
+            card_id = card.get("id")
+            code_change = bool(card["code_change"]) if "code_change" in card else None
+    return {
+        "step_id": row["step_id"],
+        "project_id": row["project_id"],
+        "mission_id": row["mission_id"],
+        "stage": row["stage"],
+        "step_status": row["step_status"],
+        "attempt": row["attempt"],
+        "card_id": card_id,
+        "code_change": code_change,
+        "parallel": row["execution_mode"] == process.PARALLEL_MODE,
+        "paused": bool(row["paused"]) and row["mission_status"] == "active",
+        "blocked": row["mission_status"] == "blocked",
+    }
+
+
+def _invalid_answer_context(store: Store, payload: Any) -> dict[str, Any] | None:
+    """Шаг, на который претендовал ответ, либо единственный открытый шаг (D-015).
+
+    Битый JSON и чужой ``step_id`` шага не называют — тогда коррекция выдаётся
+    на единственный открытый шаг (миссия последовательная), а в параллельной
+    без точного шага коррекцию некому адресовать: ответ всё равно уходит в
+    карантин с причиной.
+    """
+    payload_step = payload.get("step_id") if isinstance(payload, dict) else None
+    payload_project = payload.get("project_id") if isinstance(payload, dict) else None
+    payload_mission = payload.get("mission_id") if isinstance(payload, dict) else None
+    with store._read() as conn:
+        row = None
+        if isinstance(payload_step, str) and payload_step:
+            row = conn.execute(f"{_STEP_CONTEXT_SQL} WHERE steps.id = ?", (payload_step,)).fetchone()
+        if row is None:
+            candidates = conn.execute(
+                f"{_STEP_CONTEXT_SQL} WHERE steps.status = 'open'"
+                " AND missions.status IN ('active', 'blocked') ORDER BY steps.number").fetchall()
+            if isinstance(payload_mission, str) and \
+                    any(item["mission_id"] == payload_mission for item in candidates):
+                candidates = [item for item in candidates if item["mission_id"] == payload_mission]
+            elif isinstance(payload_project, str) and \
+                    any(item["project_id"] == payload_project for item in candidates):
+                candidates = [item for item in candidates if item["project_id"] == payload_project]
+            if len(candidates) == 1:
+                row = candidates[0]
+        if row is not None:
+            return _context_from_row(row)
+        # Шаг не определён: события привяжем к миссии/проекту из ответа, если они есть в базе.
+        if isinstance(payload_mission, str):
+            mission = conn.execute(
+                "SELECT id, project_id, execution_mode, status, paused FROM missions WHERE id = ?",
+                (payload_mission,)).fetchone()
+            if mission is not None:
+                return {
+                    "step_id": None, "project_id": mission["project_id"], "mission_id": mission["id"],
+                    "stage": None, "step_status": None, "attempt": None, "card_id": None,
+                    "code_change": None,
+                    "parallel": mission["execution_mode"] == process.PARALLEL_MODE,
+                    "paused": bool(mission["paused"]) and mission["status"] == "active",
+                    "blocked": mission["status"] == "blocked",
+                }
+        if isinstance(payload_project, str) and conn.execute(
+                "SELECT 1 FROM projects WHERE id = ?", (payload_project,)).fetchone():
+            return {
+                "step_id": None, "project_id": payload_project, "mission_id": None, "stage": None,
+                "step_status": None, "attempt": None, "card_id": None, "code_change": None,
+                "parallel": False, "paused": False, "blocked": False,
+            }
+    return None
+
+
+def _invalid_answer_note(info: dict[str, Any]) -> str:
+    """Одна строка для подателя и владельца: куда ушёл ответ и где коррекция."""
+    parts = [f"ответ в карантине rejected/: {info['quarantined_file']}; "
+             f"машинная причина: {info['error_json']}"]
+    if info["correction_file"]:
+        parts.append(f"исправляющий промпт: {info['correction_file']} "
+                     f"(коррекция {info['correction_number']} из {INVALID_ANSWER_MAX_CORRECTIONS}, "
+                     "попытка не потрачена)")
+    if info["paused"]:
+        parts.append("шаг поставлен на паузу с эскалацией владельцу")
+    return " ".join(parts) + "."
+
+
+def _quarantine_invalid_answer(store: Store, *, raw: str, payload: Any, error: str,
+                               source: Path | None, rejected_dir: Path | None = None) -> dict[str, Any] | None:
+    """Невалидный ответ: rejected/ с машинной причиной и коррекция подателю (D-015).
+
+    Возвращает сведения для сообщения либо ``None``, когда отказ вызван паузой
+    или блокировкой миссии: такой ответ не бракуется — после resume он
+    применим как есть, шаг и попытка сохранены.
+    """
+    context = _invalid_answer_context(store, payload)
+    if context is not None and (context["paused"] or context["blocked"]):
+        return None
+    rejected_dir = rejected_dir or store.path.absolute().parent / "rejected"
+    rejected_dir.mkdir(parents=True, exist_ok=True)
+    step_id = context["step_id"] if context else None
+    payload_step = payload.get("step_id") if isinstance(payload, dict) else None
+    known_step = step_id or (payload_step if isinstance(payload_step, str) and payload_step else None)
+    expected_type = None
+    if context is not None and context["stage"]:
+        expected_type = process.EXPECTED_ANSWER.get(context["stage"])
+    if expected_type is None and isinstance(payload, dict) and payload.get("type") in ANSWER_TYPES:
+        expected_type = payload["type"]
+    allowed_fields = answer_allowed_fields(
+        expected_type, code_change=context["code_change"] if context else None,
+        parallel=bool(context and context["parallel"])) if expected_type else []
+    expected_filename = answer_file_name(known_step) if known_step else None
+    first_error = error.splitlines()[0] if error.splitlines() else error
+
+    correction_number = None
+    correction_path = None
+    paused_after = False
+    if context is not None and step_id and context["step_status"] == "open":
+        with store._read() as conn:
+            issued = len(_correction_ids(conn, step_id))
+        if issued + 1 > INVALID_ANSWER_MAX_CORRECTIONS:
+            paused_after = True  # лимит исчерпан: коррекции больше нет, сразу пауза+эскалация
+        else:
+            correction_number = issued + 1
+            paused_after = correction_number == INVALID_ANSWER_MAX_CORRECTIONS
+            outbox = store.path.absolute().parent / "outbox"
+            outbox.mkdir(parents=True, exist_ok=True)
+            correction_path = _unique_path(outbox, f"correction-{step_id}-{correction_number}.txt")
+            _save(build_correction_prompt(
+                step_id=step_id, project_id=context["project_id"], mission_id=context["mission_id"],
+                card_id=context["card_id"], attempt=context["attempt"], expected_type=expected_type,
+                expected_filename=expected_filename, allowed_fields=allowed_fields, error_text=error,
+                correction_number=correction_number,
+                max_corrections=INVALID_ANSWER_MAX_CORRECTIONS, paused_after=paused_after),
+                str(correction_path), prefix="correction")
+
+    source_name = source.name if source else (expected_filename or "answer-unknown.json")
+    destination = _unique_path(rejected_dir, source_name)
+    reason = {
+        "reason": first_error,
+        "error": error,
+        "expected_filename": expected_filename,
+        "expected_type": expected_type,
+        "allowed_fields": allowed_fields,
+        "step_id": known_step,
+        "source_file": source_name,
+        "quarantined_file": destination.name,
+        "correction_number": correction_number,
+        "max_corrections": INVALID_ANSWER_MAX_CORRECTIONS,
+        "correction_file": correction_path.name if correction_path else None,
+        "attempt_consumed": False,
+        "paused_after_correction": paused_after,
+        "escalation": "owner" if paused_after else None,
+    }
+    suffix = [
+        f"Машинно-читаемая причина: {destination.stem}.error.json",
+        f"Ожидаемое имя файла: {expected_filename or '—'}",
+        f"Ожидаемый тип ответа: {expected_type or '—'}",
+        f"Допустимые поля: {', '.join(allowed_fields) or '—'}",
+        f"Шаг: {known_step or '—'}",
+        "Коррекция: " + (f"{correction_number} из {INVALID_ANSWER_MAX_CORRECTIONS}"
+                         f" ({correction_path.name})" if correction_path else "не выдавалась"),
+    ]
+    if correction_path:
+        suffix.append("Попытка не потрачена: шаг остаётся открытым.")
+    _save(error.rstrip() + "\n\n" + "\n".join(suffix),
+          str(rejected_dir / f"{destination.stem}.error.txt"), prefix="error")
+    _save(json.dumps(reason, ensure_ascii=False, indent=2),
+          str(rejected_dir / f"{destination.stem}.error.json"), prefix="error")
+    if source is not None:
+        _move_without_overwrite(source, destination)
+    else:
+        _save(raw, str(destination), prefix="answer")
+
+    if context is not None and context["project_id"] and context["mission_id"]:
+        # answer_step_id ссылается на answers(step_id): у открытого (или уже
+        # закрытого чужим ответом) шага сослаться на него нельзя, поэтому шаг
+        # назван в details; событие видно в истории проекта.
+        with store._write() as conn:
+            _add_event(conn, context["project_id"], context["mission_id"], "invalid_answer_detected",
+                       context["stage"], context["stage"],
+                       {"reason": first_error, "source_file": source_name,
+                        "expected_filename": expected_filename, "expected_type": expected_type,
+                        "allowed_fields": allowed_fields, "step_id": known_step,
+                        "correction_number": correction_number,
+                        "max_corrections": INVALID_ANSWER_MAX_CORRECTIONS,
+                        "attempt_consumed": False})
+            if correction_path:
+                _add_event(conn, context["project_id"], context["mission_id"], "correction_issued",
+                           context["stage"], context["stage"],
+                           {"correction_number": correction_number,
+                            "max_corrections": INVALID_ANSWER_MAX_CORRECTIONS,
+                            "correction_file": correction_path.name, "step_id": step_id,
+                            "expected_filename": expected_filename, "allowed_fields": allowed_fields,
+                            "attempt_consumed": False, "paused_after_correction": paused_after,
+                            "escalation": "owner" if paused_after else None})
+    if paused_after and context is not None:
+        try:
+            store.pause(context["project_id"])
+        except OrchestratorError:
+            pass  # уже на паузе (гонка): эскалация уже записана событиями выше
+    return {
+        "quarantined_file": str(destination),
+        "error_json": str(rejected_dir / f"{destination.stem}.error.json"),
+        "correction_file": str(correction_path) if correction_path else None,
+        "correction_number": correction_number,
+        "paused": paused_after,
+        "step_id": known_step,
+    }
+
+
+def _correction_ids(conn: Any, step_id: str) -> list[int]:
+    """События correction_issued шага в порядке журнала.
+
+    ``answer_step_id`` у них пуст (FK на answers, а ответа ещё нет), поэтому
+    шаг берётся из ``details``.
+    """
+    ids = []
+    for row in conn.execute(
+            "SELECT id, details_json FROM events WHERE event_type = 'correction_issued' ORDER BY id"):
+        try:
+            details = json.loads(row["details_json"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(details, dict) and details.get("step_id") == step_id:
+            ids.append(row["id"])
+    return ids
+
+
+def _record_invalid_answer_corrected(store: Store, payload: Any) -> None:
+    """После применённого исправления — событие ``invalid_answer_corrected`` (D-015).
+
+    Применённый ответ уже в базе: сбой записи этого события не должен
+    превращать успех в отказ, поэтому исключение здесь только глушится.
+    """
+    step_id = payload.get("step_id") if isinstance(payload, dict) else None
+    if not isinstance(step_id, str) or not step_id:
+        return
+    try:
+        with store._write() as conn:
+            row = conn.execute(
+                "SELECT project_id, mission_id, stage FROM steps WHERE id = ?", (step_id,)).fetchone()
+            if row is None:
+                return
+            correction_ids = _correction_ids(conn, step_id)
+            if not correction_ids:
+                return
+            last_corrected = conn.execute(
+                "SELECT MAX(id) FROM events WHERE event_type = 'invalid_answer_corrected'"
+                " AND answer_step_id = ?", (step_id,)).fetchone()[0]
+            if last_corrected is not None and last_corrected > correction_ids[-1]:
+                return
+            corrections = len(correction_ids)
+            _add_event(conn, row["project_id"], row["mission_id"], "invalid_answer_corrected",
+                       row["stage"], row["stage"],
+                       {"corrections": corrections, "step_id": step_id}, answer_step_id=step_id)
+    except Exception:
+        return
+
+
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
     """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C, SIGTERM или паузы миссии.
 
     Применённый ответ уходит в соседнюю applied/ с файлом результата, отклонённый —
-    в rejected/ с файлом точной ошибки; повтор уже применённого ответа отмечает
-    duplicate и второй раз не применяется (как apply). В паузе приёмка не работает:
+    в rejected/ с точной ошибкой (текст и машинный JSON: ожидаемое имя файла,
+    допустимые поля), а подателю выдаётся исправляющий промпт на тот же открытый
+    шаг без траты попытки (D-015, не более трёх коррекций — дальше пауза);
+    повтор уже применённого ответа отмечает duplicate и второй раз не
+    применяется (как apply). В паузе приёмка не работает:
     watch останавливается сам, файлы остаются в inbox до resume и нового запуска.
     """
     if not math.isfinite(interval) or interval <= 0:
@@ -766,21 +1079,24 @@ def process_inbox_once(store: Store, inbox: Path) -> list[str]:
 def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path) -> str:
     """Применить один файл из inbox ровно как apply; исходник уходит в applied/ или rejected/."""
     raw = ""
+    payload = None
     try:
         raw = _read_file(str(path))
         payload = parse_agent_answer(raw)
     except ValidationError as exc:
-        return _reject_answer(path, rejected, str(add_error_context(raw, exc)))
+        return _reject_invalid_answer(store, path, rejected, raw, payload,
+                                      str(add_error_context(raw, exc)))
     try:
         result = store.apply_result(payload)
     except (ConcurrencyError, UnconfirmedWriteError) as exc:
         # Исход перехода неизвестен или база временно занята: файл не отклоняем
         # окончательно, следующий проход повторит попытку.
         return f"{path.name}: не применён ({exc}); файл оставлен в inbox для повторной попытки."
-    except ValidationError as exc:
-        return _reject_answer(path, rejected, str(add_error_context(raw, exc)))
     except OrchestratorError as exc:
-        return _reject_answer(path, rejected, str(exc))
+        error = add_error_context(raw, exc) if isinstance(exc, ValidationError) else exc
+        return _reject_invalid_answer(store, path, rejected, raw, payload, str(error))
+    if result.get("applied"):
+        _record_invalid_answer_corrected(store, payload)
     destination = _unique_path(applied, path.name)
     _save(json.dumps(result, ensure_ascii=False, indent=2), str(applied / f"{destination.stem}.result.json"),
           prefix="result")
@@ -790,13 +1106,15 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
     return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}."
 
 
-def _reject_answer(path: Path, rejected: Path, reason: str) -> str:
-    """Отклонённый ответ и точная первая ошибка — файлами в rejected/."""
-    destination = _unique_path(rejected, path.name)
-    _save(reason, str(rejected / f"{destination.stem}.error.txt"), prefix="error")
-    _move_without_overwrite(path, destination)
-    first = reason.splitlines()[0] if reason.splitlines() else reason
-    return f"{path.name}: отклонён — {first}"
+def _reject_invalid_answer(store: Store, path: Path, rejected: Path, raw: str, payload: Any,
+                           error_text: str) -> str:
+    """Отклонённый ответ: карантин rejected/ с машинной причиной и коррекция подателю (D-015)."""
+    info = _quarantine_invalid_answer(store, raw=raw, payload=payload, error=error_text,
+                                     source=path, rejected_dir=rejected)
+    first = error_text.splitlines()[0] if error_text.splitlines() else error_text
+    if info is None:  # пауза/blocked посреди прохода: файл остаётся в inbox до resume
+        return f"{path.name}: не применён ({first}); файл оставлен в inbox для повторной попытки."
+    return f"{path.name}: отклонён — {first} {_invalid_answer_note(info)}"
 
 
 def _unique_path(directory: Path, name: str) -> Path:

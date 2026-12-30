@@ -80,6 +80,44 @@ def answer_file_name(step_id: str) -> str:
     return f"answer-{step_id}.json"
 
 
+def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
+                          parallel: bool = False) -> list[str]:
+    """Допустимые поля ответа заданного типа — те же наборы, что проверяют ``read_*``.
+
+    Нужно коррекции невалидного ответа (D-015): карантинная причина называет не
+    только первую ошибку, но и полный список полей, которые примет повторная
+    подача. ``code_change`` различает два вида ``executor_result`` (коммит или
+    текст): при ``None`` возвращается объединение обоих вариантов.
+    """
+    if answer_type == "mission_proposal":
+        fields = _ENVELOPE | {"goal", "cards", "tool_feedback", "phase", "criteria", "plan"}
+    elif answer_type == "executor_result":
+        fields = _CARD_ENVELOPE | {"summary", "files_changed", "tool_feedback", "checks_run",
+                                   "checks_seconds"}
+        if code_change is not False:
+            fields |= {"sha", "branch", "pushed"}
+        if code_change is not True:
+            fields |= {"result_text"}
+    elif answer_type == "auditor_result":
+        fields = (_CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
+                                    "critical_security_issues", "resolved_security_issues"}
+                  | {"sha", "clarification_question", "unavailable_commits", "compared_commits",
+                     "tool_feedback"})
+    elif answer_type == "executor_feedback":
+        fields = (_CARD_ENVELOPE | {"kind", "message", "blocking"}
+                  | {"tool_feedback", "requested_paths", "finding_ids"})
+    elif answer_type in ("feedback_resolution", "clarification_answer"):
+        fields = _CARD_ENVELOPE | {"answer", "tool_feedback", "resolution", "card"}
+    elif answer_type == "final_acceptance":
+        fields = (_ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues",
+                               "tool_feedback", "minor_dispositions"})
+        if parallel:
+            fields |= {"integrated_sha", "integration_basis"}
+    else:
+        fields = set(_ENVELOPE)
+    return sorted(fields)
+
+
 def fingerprint(payload: dict[str, Any]) -> str:
     """Отпечаток ответа: порядок полей и пробелы в JSON значения не имеют."""
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

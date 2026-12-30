@@ -94,9 +94,11 @@ class TestManualScenario(CliTestCase):
         self.ok("apply", "--file", self.answer_file("попытка 2"))
 
         stale = self.answer_file("старый pass")
+        stale_bytes = stale.read_bytes()  # после отказа файл уходит в rejected/ (D-015)
         self.ok("apply", "--file", self.answer_file("вопрос", **QUESTION))
         self.refused("apply", "--file", stale, text="устарел")
         self.ok("apply", "--file", self.answer_file("разъяснение"))
+        stale.write_bytes(stale_bytes)
         self.refused("apply", "--file", stale, text="устарел")
         repeated = self.ok_json("apply", "--file", rework)
         self.assertEqual((repeated["applied"], repeated["duplicate"]), (False, True))
@@ -108,7 +110,8 @@ class TestManualScenario(CliTestCase):
         status = self.ok_json("status")
         self.assertEqual((status["mission"]["status"], status["security_issues"][0]["status"]), ("completed", "closed"))
         history = self.ok_json("history", "--limit", "1000")
-        self.assertEqual(sum(event["answer"] is not None for event in history), 8)
+        # 8 применённых ответов + событие invalid_answer_corrected проверки pass (D-015).
+        self.assertEqual(sum(event["answer"] is not None for event in history), 9)
 
         self.ok("new-mission", "--project", "proj-a", "--goal", "Дальше", "--base-sha", status["mission"]["result_sha"])
         self.ok("stop", "--project", "proj-a", "--reason", "Проверка остановки")
@@ -155,7 +158,11 @@ class TestCompetingProcesses(StoreTestCase):
         self.assertEqual(stop.returncode, 0, stop.stderr)
         self.assertIn(answer.returncode, (0, 2))
         self.assertEqual(self.stage(), "stopped")
-        self.assertEqual(self.store.history("proj-a")[0]["event_type"], "stopped_by_owner")
+        # Проигравший стопу ответ после остановки уходит в карантин уже после
+        # stopped_by_owner (D-015), поэтому свежее событие может быть его отказом.
+        kinds = [event["event_type"] for event in self.store.history("proj-a")]
+        self.assertIn(kinds[0], ("stopped_by_owner", "invalid_answer_detected"))
+        self.assertIn("stopped_by_owner", kinds)
 
     def test_projects_advance_side_by_side(self):
         for project in ("proj-a", "proj-b", "proj-c"):
@@ -282,7 +289,6 @@ class TestInputAndOutput(CliTestCase):
 
     def test_bad_answer_files_are_refused_without_traceback(self):
         self.prepare()
-        before = dump(self.db)
         answer = json.dumps(fill(self.ok("prompt", "--project", "proj-a"), goal="@"))
         (self.dir / "deep.json").write_text(answer.replace('"@"', "[" * 200_000 + "]" * 200_000), encoding="utf-8")
         (self.dir / "number.json").write_text('{"attempt": ' + "9" * 6000 + "}", encoding="utf-8")
@@ -291,7 +297,18 @@ class TestInputAndOutput(CliTestCase):
         for name in ("нет.json", "", "deep.json", "number.json", "surrogate.json", "fence.json"):
             with self.subTest(name=name):
                 self.refused("apply", "--file", self.dir / name, text="Отказ")
-        self.assertEqual(dump(self.db), before)
+        # D-015: битые файлы уходят в rejected/ с коррекциями (≤3 — дальше пауза,
+        # поэтому fence.json остался на месте), но ни один ответ не применён и
+        # шаг не продвинулся.
+        rejected = self.dir / "rejected"
+        for name in ("deep.json", "number.json", "surrogate.json"):
+            self.assertTrue((rejected / name).is_file(), name)
+        self.assertTrue((self.dir / "fence.json").is_file())
+        history = self.ok_json("history", "--project", "proj-a", "--limit", "1000")
+        self.assertTrue(all(event["answer"] is None for event in history))
+        self.assertTrue(self.ok_json("status", "--project", "proj-a")["mission"]["paused"])
+        self.ok("resume", "--project", "proj-a")
+        self.assertIn('"type": "mission_proposal"', self.ok("prompt", "--project", "proj-a"))
 
     def test_bad_database_paths_are_refused_without_traceback(self):
         notes = self.dir / "notes.txt"
@@ -687,6 +704,100 @@ class TestValidate(CliTestCase):
         self.assertEqual(run_cli(self.db, "validate", stdin=raw.encode("utf-8")).stdout, "OK\n")
         self.assertEqual(self._db_bytes(), before)
         self.assertTrue(self.ok_json("apply", "--json", raw)["applied"])
+
+
+class TestInvalidAnswerCorrection(CliTestCase):
+    """D-015: отказ валидации в ручном apply — карантин rejected/ и коррекция без попытки."""
+
+    def _executor_step(self):
+        self.prepare()
+        self.ok("apply", "--file", self.answer_file("предложение"))
+        return fill(self.ok("prompt", "--project", "proj-a"))
+
+    def _write_answer(self, name, payload):
+        path = self.dir / name
+        text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _events(self, event_type):
+        history = self.ok_json("history", "--project", "proj-a", "--limit", "1000")
+        return [event for event in history if event["event_type"] == event_type]
+
+    def _rejected(self):
+        return self.db.absolute().parent / "rejected"
+
+    def _outbox(self):
+        return self.db.absolute().parent / "outbox"
+
+    def test_invalid_apply_quarantines_and_issues_correction(self):
+        valid = self._executor_step()
+        step_id = valid["step_id"]
+        invalid = {**valid, "unexpected_field": 1}
+        path = self._write_answer("executor.json", invalid)
+        self.refused("apply", "--file", path, text="неизвестные поля: unexpected_field")
+        self.assertFalse(path.exists())  # файл ушёл в карантин, а не остался молча в inbox
+        quarantined = self._rejected() / "executor.json"
+        self.assertEqual(json.loads(quarantined.read_text(encoding="utf-8")), invalid)
+        reason = json.loads((self._rejected() / "executor.error.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("неизвестные поля: unexpected_field", reason["reason"])
+        self.assertEqual(reason["expected_filename"], f"answer-{step_id}.json")
+        self.assertEqual(reason["expected_type"], "executor_result")
+        self.assertIn("summary", reason["allowed_fields"])
+        self.assertIn("sha", reason["allowed_fields"])
+        self.assertNotIn("result_text", reason["allowed_fields"])
+        self.assertEqual(reason["step_id"], step_id)
+        self.assertEqual(reason["correction_number"], 1)
+        self.assertFalse(reason["attempt_consumed"])
+        error_text = (self._rejected() / "executor.error.txt").read_text(encoding="utf-8-sig")
+        self.assertIn(f"Ожидаемое имя файла: answer-{step_id}.json", error_text)
+        self.assertIn("Допустимые поля:", error_text)
+        correction = self._outbox() / f"correction-{step_id}-1.txt"
+        text = correction.read_text(encoding="utf-8-sig")
+        self.assertIn("Correction 1 of 3", text)
+        self.assertIn("неизвестные поля: unexpected_field", text)  # ошибка из валидации, не слова владельца
+        self.assertIn(f"answer-{step_id}.json", text)
+        self.assertIn(step_id, text)
+        detected, issued = self._events("invalid_answer_detected"), self._events("correction_issued")
+        self.assertEqual((len(detected), len(issued)), (1, 1))
+        self.assertEqual(issued[0]["details"]["correction_number"], 1)
+        self.assertFalse(issued[0]["details"]["attempt_consumed"])
+        # Шаг и попытка те же: исправленный ответ принимается следующим apply.
+        self.assertEqual(fill(self.ok("prompt", "--project", "proj-a"))["step_id"], step_id)
+        applied = self.ok_json("apply", "--file", self._write_answer("good.json", valid))
+        self.assertTrue(applied["applied"])
+        self.assertEqual(len(self._events("invalid_answer_corrected")), 1)
+
+    def test_broken_json_apply_quarantines_and_issues_correction(self):
+        valid = self._executor_step()
+        path = self._write_answer("broken.json", '{\n  "summary": "незакрытая строка\n}\n')
+        self.refused("apply", "--file", path, text="Некорректный JSON")
+        self.assertTrue((self._rejected() / "broken.json").is_file())
+        reason = json.loads((self._rejected() / "broken.error.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(reason["step_id"], valid["step_id"])  # единственный открытый шаг
+        self.assertEqual(reason["correction_number"], 1)
+        self.assertTrue((self._outbox() / f"correction-{valid['step_id']}-1.txt").is_file())
+
+    def test_third_correction_pauses_step_with_escalation(self):
+        valid = self._executor_step()
+        invalid = {**valid, "unexpected_field": 1}
+        for number in (1, 2, 3):
+            self.refused("apply", "--file", self._write_answer("executor.json", invalid),
+                         text="коррекция 3 из 3" if number == 3 else "неизвестные поля")
+        for number in (1, 2, 3):
+            self.assertTrue((self._outbox() / f"correction-{valid['step_id']}-{number}.txt").is_file())
+        third = sorted(self._events("correction_issued"), key=lambda event: event["id"])[-1]
+        self.assertTrue(third["details"]["paused_after_correction"])
+        self.assertEqual(third["details"]["escalation"], "owner")
+        self.assertTrue(self.ok_json("status", "--project", "proj-a")["mission"]["paused"])
+        # В паузе валидный ответ не карантинится: файл на месте, после resume применяется.
+        good = self._write_answer("executor.json", valid)
+        self.refused("apply", "--file", good, text="приостановлен")
+        self.assertTrue(good.is_file())
+        self.assertEqual(len(self._events("invalid_answer_detected")), 3)
+        self.ok("resume", "--project", "proj-a")
+        self.assertTrue(self.ok_json("apply", "--file", good)["applied"])
+        self.assertEqual(len(self._events("invalid_answer_corrected")), 1)
 
 
 class TestHandoff(CliTestCase):

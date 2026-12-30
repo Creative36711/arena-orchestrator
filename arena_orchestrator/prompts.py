@@ -244,6 +244,31 @@ def _allowed_paths_note(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _auditor_scope(record: dict[str, Any]) -> str:
+    """Скоуп карточки для аудитора: версия и разрешённые пути (proposal v2).
+
+    Ревизия карточки по scope_request создаёт новую версию с более широким
+    allowed_paths, и результат проверяется уже по ней: без этой секции
+    расширенный scope видел бы только исполнитель, и аудитор не отличил бы
+    файл в новом скоупе от файла вне его. Номер версии назван намеренно —
+    по нему видно, что проверяется новая карточка, а не карточка из плана.
+    У legacy-карточек v1 поля allowed_paths нет: раздела нет, и промпт остаётся
+    прежним байт-в-байт.
+    """
+    allowed = record["card"].get("allowed_paths")
+    if allowed is None:
+        return ""
+    version = record["card"].get("version", 1)
+    return "\n".join([
+        f"Allowed paths of this card, version {version} (proposal v2) — the scope this result is",
+        "checked against. The card can be revised during the step: this list is the current",
+        "version produced by revise_card (a scope request widens it), so check the result against",
+        "it, not against the version in the plan. Files outside these paths are a rework remark,",
+        "not a pass:",
+        *(f"- {path}" for path in allowed),
+    ])
+
+
 def _executor(view: dict[str, Any]) -> list[str | None]:
     record = view["current"]
     code_change = record["card"]["code_change"]
@@ -339,6 +364,7 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         _DATA_NOTE,
         _NO_SHARED_CHECKOUT,
         *_task(view),
+        _auditor_scope(record),
         _audited_result(view),
         _audit_steps(view) if sha else None,
         _rejected_commits(view),

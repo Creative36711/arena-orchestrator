@@ -151,6 +151,36 @@ class TestFeedbackChannel(FeedbackCase):
         self.assertTrue(applied["applied"])
         self.assertEqual(self.stage(), "awaiting_auditor")
 
+    def test_revised_scope_is_visible_to_the_auditor(self):
+        # Критерий 2: расширенный scope_request — новая версия карточки, и аудитор
+        # видит её вместе с номером версии, а не только карточку из плана.
+        self.start_v2(("widget.py",))
+        self.apply_blocking_feedback(kind="scope_request", message="Нужна документация",
+                                     requested_paths=["docs/guide.md"])
+        self.apply_resolution(resolution="revise_card", answer="Расширяю scope.",
+                              card=v2_card(("widget.py", "docs/guide.md")))
+        applied = self.store.apply_result(fill(self.store.next_prompt("proj-a"),
+                                               files_changed=["docs/guide.md"]))
+        self.assertTrue(applied["applied"])
+        self.assertEqual(self.stage(), "awaiting_auditor")
+
+        audit = self.store.next_prompt("proj-a")
+        self.assertEqual(template_of(audit)["type"], "auditor_result")
+        self.assertIn("docs/guide.md", audit)
+        self.assertIn("widget.py", audit)
+        self.assertIn("version 2", audit)
+        self.assertIn("check the result against", audit)
+
+    def test_legacy_auditor_prompt_has_no_scope_section(self):
+        # Legacy v1: поля allowed_paths нет — у аудитора нет и раздела скоупа,
+        # то есть промпт прежний.
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        self.store.apply_result(fill(self.store.next_prompt("proj-a")))
+        self.store.apply_result(fill(self.store.next_prompt("proj-a")))
+        self.assertEqual(self.stage(), "awaiting_auditor")
+        audit = self.store.next_prompt("proj-a")
+        self.assertNotIn("Allowed paths of this card", audit)
+
     def test_scope_revise_without_requested_path_is_refused(self):
         self.start_v2(("widget.py",))
         self.apply_blocking_feedback(kind="scope_request", message="Нужна документация",

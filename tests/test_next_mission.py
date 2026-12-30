@@ -7,11 +7,12 @@ completed-миссии проекта; её первый шаг — proposal Rev
 
 from __future__ import annotations
 
+import hashlib
 import json
 import unittest
 
 from arena_orchestrator.errors import StateError
-from support import BASE, REPO, StoreTestCase, fill, run_cli
+from support import BASE, REPO, StoreTestCase, card, fill, run_cli
 
 
 class TestNextMission(StoreTestCase):
@@ -57,6 +58,37 @@ class TestNextMission(StoreTestCase):
         self.apply("proj-a")
         self.assertEqual(self.stage(), "awaiting_executor")
 
+    def test_base_sha_is_the_integrated_sha_of_a_parallel_mission(self):
+        """Критерий 1: база — принятый итоговый (integrated) SHA параллельной миссии.
+
+        У параллельной миссии карточки принимаются по своим SHA, а итогом миссии
+        становится интегрированный SHA из финальной приёмки. Следующая миссия
+        обязана начинаться именно с него, а не с базы миссии и не с SHA карточки.
+        """
+        self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a", parallel=True)
+        self.store.apply_result(fill(self.store.next_prompt("proj-a"),
+                                     cards=[card("card-1"), card("card-2")]))
+        for card_id in ("card-1", "card-2"):
+            self.store.apply_result(fill(self.store.next_prompt("proj-a", card_id=card_id)))
+            self.store.apply_result(fill(self.store.next_prompt("proj-a", card_id=card_id)))
+        progress = self.store.status("proj-a")["mission"]["cards"]
+        card_shas = [item["accepted_sha"] for item in progress]
+        self.assertEqual(len(card_shas), 2)
+        self.assertTrue(all(card_shas))
+        integrated = hashlib.sha1(b"integrated").hexdigest()
+        applied = self.store.apply_result(fill(
+            self.store.next_prompt("proj-a"), integrated_sha=integrated,
+            integration_basis="Ветки слиты вручную, конфликтов нет, тесты на интегрированном коммите прошли"))
+        self.assertEqual(applied["status"], "completed")
+
+        self.store.next_mission("proj-a", "mission-b")
+        mission = self.store.status("proj-a")["mission"]
+        self.assertEqual(mission["base_sha"], integrated)
+        self.assertNotEqual(mission["base_sha"], BASE)
+        self.assertNotIn(mission["base_sha"], [sha for sha in card_shas if sha])
+        self.assertEqual(mission["owner_goal"], "")
+        self.assertEqual(mission["stage"], "mission_proposal")
+
     def test_next_mission_is_refused_without_accepted_mission(self):
         self.assert_refused(
             lambda: self.store.next_mission("proj-a", "mission-b"),
@@ -68,6 +100,35 @@ class TestNextMission(StoreTestCase):
         self.assert_refused(
             lambda: self.store.next_mission("proj-a", "mission-b"),
             "нет принятой (completed) миссии", StateError)
+
+    def test_finally_rejected_mission_is_not_an_accepted_base(self):
+        """Критерий 2: отклонённая при приёмке миссия принятой не считается."""
+        self.store.new_mission("proj-a", "Добавить приветствие", BASE, "mission-a")
+        for _ in range(3):  # proposal, executor, auditor pass
+            self.store.apply_result(fill(self.store.next_prompt("proj-a")))
+        rejected = fill(self.store.next_prompt("proj-a"), decision="reject",
+                        remarks=["Интеграция не проверена"])
+        self.assertEqual(self.store.apply_result(rejected)["status"], "stopped")
+
+        self.assert_refused(
+            lambda: self.store.next_mission("proj-a", "mission-b"),
+            "нет принятой (completed) миссии", StateError)
+
+    def test_next_mission_skips_a_finally_rejected_mission(self):
+        """Критерий 1: база — последняя принятая миссия, а не отклонённая после неё."""
+        accepted_sha = self.complete_mission("mission-a")
+        self.store.new_mission("proj-a", "Добавить приветствие ещё раз", BASE, "mission-b")
+        for _ in range(3):
+            self.store.apply_result(fill(self.store.next_prompt("proj-a")))
+        rejected = fill(self.store.next_prompt("proj-a"), decision="reject",
+                        remarks=["Интеграция не проверена"])
+        self.assertEqual(self.store.apply_result(rejected)["status"], "stopped")
+
+        self.store.next_mission("proj-a", "mission-c")
+        mission = self.store.status("proj-a")["mission"]
+        self.assertEqual(mission["mission_id"], "mission-c")
+        self.assertEqual(mission["base_sha"], accepted_sha)
+        self.assertEqual(mission["stage"], "mission_proposal")
 
     def test_next_mission_is_refused_while_mission_is_active(self):
         self.complete_mission("mission-a")

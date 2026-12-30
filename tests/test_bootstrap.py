@@ -8,13 +8,15 @@ Bootstrap-миссия не выполняет код: Reviewer читает ч�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import unittest
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 from arena_orchestrator.errors import StateError, ValidationError
-from support import BASE, REPO, StoreTestCase, card, fill, run_cli, template_of
+from support import BASE, REPO, ROOT, StoreTestCase, card, fill, run_cli, template_of
 
 
 def bootstrap_plan():
@@ -27,6 +29,30 @@ def bootstrap_plan():
             "cards": [card("first-1")],
         },
     }
+
+
+SKIPPED_DIRECTORIES = ("__pycache__", ".pytest_cache", ".mypy_cache")
+
+
+def repository_digest(root: Path = ROOT):
+    """Отпечаток файлов репозитория: путь и SHA-256 содержимого, без служебных каталогов.
+
+    Планировочная миссия не должна менять файлы проекта, а не «только свою
+    базу». Отпечаток берётся до и после потока, поэтому он не зависит от того,
+    что уже лежит в рабочем каталоге, и не требует git. ``root`` существует для
+    самопроверки: тот же отпечаток по временному каталогу доказывает, что
+    проверка замечает изменение и появление файла.
+    """
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if ".git" in relative.parts or any(part in SKIPPED_DIRECTORIES for part in relative.parts):
+            continue
+        if not path.is_file():
+            continue
+        digest.update(str(relative).replace("\\", "/").encode("utf-8"))
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 @contextmanager
@@ -189,6 +215,45 @@ class TestBootstrap(BootstrapCase):
         mission = self.store.status("proj-a")["mission"]
         self.assertTrue(mission["bootstrap"])
         self.assertEqual(mission["stage"], "mission_proposal")
+
+
+class TestBootstrapLeavesRepositoryAlone(BootstrapCase):
+    """Критерий 3: планировочная миссия не трогает файлы репозитория.
+
+    Отпечаток репозитория берётся до и после всего потока bootstrap, поэтому
+    проверка видит любой файл, который миссия могла бы записать, — а не только
+    заявленный в карточке. Шаг Executor в такой миссии текстовый: поля коммита
+    и непустой files_changed отклоняются, так что кодовая работа через bootstrap
+    невозможна по построению.
+    """
+
+    def test_bootstrap_flow_leaves_repository_files_unchanged(self):
+        before = repository_digest()
+        self.run_bootstrap_flow()
+        self.assertEqual(repository_digest(), before, "планировочная миссия изменила файлы репозитория")
+
+    def test_repository_digest_notices_a_changed_file(self):
+        # Самопроверка отпечатка: он обязан меняться от изменения и от появления файла.
+        probe = self.dir / "probe"
+        probe.mkdir()
+        (probe / "one.txt").write_text("1", encoding="utf-8")
+        before = repository_digest(probe)
+        (probe / "one.txt").write_text("2", encoding="utf-8")
+        self.assertNotEqual(repository_digest(probe), before)
+        self.assertEqual(repository_digest(probe), repository_digest(probe))
+        (probe / "two.txt").write_text("3", encoding="utf-8")
+        self.assertNotEqual(repository_digest(probe), before)
+
+    def test_bootstrap_executor_answer_cannot_claim_a_commit(self):
+        self.start_bootstrap()
+        self.store.apply_result(self.proposal(cards=[self.text_card()], plan=bootstrap_plan()))
+        prompt = self.store.next_prompt("proj-a")
+        for changes in ({"sha": BASE, "branch": "work", "pushed": True},
+                        {"files_changed": ["docs/draft.md"]}):
+            with self.subTest(changes=sorted(changes)):
+                self.assert_answer_refused(fill(prompt, **changes), "карточка не меняет код",
+                                           ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
 
 
 class TestBootstrapConnectionLifetime(BootstrapCase):

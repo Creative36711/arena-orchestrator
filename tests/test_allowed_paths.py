@@ -135,12 +135,42 @@ class TestAllowedPaths(StoreTestCase):
                                            ValidationError)
         self.assertEqual(self.stage(), "awaiting_executor")
 
+    def test_leading_whitespace_does_not_hide_separator_paths(self):
+        # Замечание аудитора (попытка 1): нормализация снимала пробелы по краям, а
+        # проверка смотрела на строку до них — и « /docs/secret.py» применялся.
+        # Пробел и табуляция не способ обойти проверку: форма у обеих проверок одна.
+        self.start_v2(["docs"])
+        for path in (" /docs/secret.py", "\t/docs/secret.py", "  /docs/secret.py",
+                     " \\docs\\secret.py", " //server/share/secret.py"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "начинается с разделителя",
+                                           ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_leading_whitespace_does_not_hide_drive_paths(self):
+        self.start_v2(["**"])
+        for path in (" C:/outside/secret.py", "\tC:/outside/secret.py", " C:\\outside\\secret.py"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "буквой диска", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
+    def test_drive_relative_paths_are_refused(self):
+        # Замечание аудитора (попытка 1): C:secret.py — путь относительно текущего
+        # каталога диска C:, то есть файл вне репозитория, а не имя файла карточки.
+        self.start_v2(["**"])
+        for path in ("C:secret.py", "C:outside/secret.py", "c:secret.py", "C:"):
+            with self.subTest(path=path):
+                self.assert_answer_refused(self.executor_answer([path]), "буквой диска", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_executor")
+
     def test_every_refused_path_leaves_the_database_and_position_untouched(self):
         # Критерий приёмки: отказ ничего не меняет — ни миссию, ни шаг, ни карточку.
+        # Здесь же проверяется validate: он тоже отказывает и тоже не пишет в базу.
         self.start_v2(["docs", "**/keep.py"])
         before_status = self.store.status("proj-a")
         for path in ("/docs/secret.py", "//server/share/secret.py", "C:/outside/secret.py",
-                     "docs/../../secret.py"):
+                     "docs/../../secret.py", " /docs/secret.py", "\t//server/share/secret.py",
+                     " C:/outside/secret.py", "C:secret.py", "C:outside/secret.py", "c:secret.py"):
             with self.subTest(path=path):
                 payload = self.executor_answer([path])
                 before = dump(self.db)
@@ -185,6 +215,17 @@ class TestPathAllowedDotSegments(unittest.TestCase):
         self.assertTrue(_path_allowed("docs/file.py", ["docs/./**"]))
         self.assertTrue(_path_allowed("docs/process/PLAN.md", ["docs/sub/../process"]))
         self.assertFalse(_path_allowed("outside/file.py", ["../outside/**"]))
+
+    def test_leading_whitespace_and_drive_relative_paths_are_never_allowed(self):
+        # Тот же пробник для замечаний аудитора: пробелы по краям и drive-relative
+        # формы не совпадают ни с одним разрешённым путём.
+        self.assertFalse(_path_allowed(" /docs/secret.py", ["docs"]))
+        self.assertFalse(_path_allowed("\t/docs/secret.py", ["docs"]))
+        self.assertFalse(_path_allowed(" //server/share/secret.py", ["**"]))
+        self.assertFalse(_path_allowed(" C:/outside/secret.py", ["**"]))
+        self.assertFalse(_path_allowed("C:secret.py", ["**"]))
+        self.assertFalse(_path_allowed("C:outside/secret.py", ["**"]))
+        self.assertFalse(_path_allowed("c:secret.py", ["**"]))
 
     def test_filesystem_paths_are_never_allowed(self):
         # Ни абсолютный, ни drive-letter, ни UNC путь не совпадает ни с одним

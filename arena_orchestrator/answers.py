@@ -654,19 +654,35 @@ def _path_allowed(path: str, allowed_paths: list[str]) -> bool:
     return False
 
 
-# Буква диска с разделителем или без: `C:`, `C:/outside`, `C:\\outside`.
-_DRIVE_PATH = re.compile(r"^[A-Za-z]:($|[\\/])")
+# Буква диска в начале пути: `C:`, `C:/outside`, `C:\\outside` и drive-relative
+# `C:secret.py` — всё это пути файловой системы, а не репозитория. Разделитель
+# после двоеточия не обязателен: Windows считает `C:secret.py` путём относительно
+# текущего каталога диска C:, то есть файлом вне репозитория.
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:")
+
+
+def _path_form(value: str) -> str:
+    """Единая форма пути: без пробелов по краям — та же, что берёт нормализация.
+
+    Проверка файловой системы обязана смотреть на эту же форму. Иначе `' /docs/x.py'`
+    проходил проверку ведущего разделителя (строка начинается с пробела), терял
+    пробел при нормализации — и попадал в `allowed_paths` как `docs/x.py`. Одна
+    форма в двух местах убирает этот зазор: где нормализация отбрасывает пробелы,
+    там их отбрасывает и проверка.
+    """
+    return value.strip()
 
 
 def _is_filesystem_path(value: str) -> bool:
     """Путь файловой системы, а не путь репозитория: абсолютный, drive-letter или UNC.
 
-    Проверка смотрит на исходную запись, до нормализации: нормализация отбрасывает
-    пустые сегменты и поэтому стирает признак (`/docs/x.py` становится
+    Проверка смотрит на запись до нормализации: нормализация отбрасывает пустые
+    сегменты, пробелы по краям и поэтому стирает признак (`/docs/x.py` становится
     `docs/x.py`). Такой путь нельзя принимать молча — он называет файл вне
     репозитория, которого карточка не разрешала.
     """
-    return value.startswith(("/", "\\")) or _DRIVE_PATH.match(value) is not None
+    form = _path_form(value)
+    return form.startswith(("/", "\\")) or _DRIVE_PATH.match(form) is not None
 
 
 def _require_repo_relative(path: str) -> None:
@@ -676,17 +692,24 @@ def _require_repo_relative(path: str) -> None:
     диска и UNC-пути отклоняются всегда, даже против шаблона `**`, а ведущий
     разделитель не снимается молча. Путь, уходящий сегментом `..` выше корня
     репозитория, — тоже отказ: он адресует файл вне репозитория.
+
+    Проверка идёт по той же форме, что и нормализация (без пробелов по краям):
+    `' /docs/secret.py'` — это тот же абсолютный путь, и пробел не способ обойти
+    проверку.
     """
-    if path.startswith(("/", "\\")):
+    form = _path_form(path)
+    padded = "" if form == path else " (после отбрасывания пробелов по краям)"
+    if form.startswith(("/", "\\")):
         raise ValidationError(
-            f"files_changed: путь «{path}» начинается с разделителя: абсолютные и UNC-пути не разрешены. "
-            "files_changed называет файлы относительно корня репозитория, и ведущий разделитель молча "
-            "не снимается: иначе /docs/secret.py выглядел бы как разрешённый docs.")
-    if _DRIVE_PATH.match(path) is not None:
+            f"files_changed: путь «{path}» начинается с разделителя{padded}: абсолютные и UNC-пути "
+            "не разрешены. files_changed называет файлы относительно корня репозитория, и ведущий "
+            "разделитель молча не снимается: иначе /docs/secret.py выглядел бы как разрешённый docs.")
+    if _DRIVE_PATH.match(form) is not None:
         raise ValidationError(
-            f"files_changed: путь «{path}» с буквой диска не разрешён. files_changed называет файлы "
-            "относительно корня репозитория, а не пути файловой системы (C:/outside/secret.py).")
-    normalized = _normalize_repo_path(path)
+            f"files_changed: путь «{path}» с буквой диска{padded} не разрешён. files_changed называет "
+            "файлы относительно корня репозитория, а не пути файловой системы "
+            "(C:/outside/secret.py, C:secret.py).")
+    normalized = _normalize_repo_path(form)
     if not normalized:
         raise ValidationError(
             f"files_changed: путь «{path}» не называет файл репозитория после нормализации.")
@@ -706,7 +729,7 @@ def _normalize_repo_path(value: str) -> str:
     `docs/../secret.py` ошибочно считалась бы лежащей внутри `docs`.
     """
     resolved: list[str] = []
-    for segment in value.strip().replace("\\", "/").split("/"):
+    for segment in _path_form(value).replace("\\", "/").split("/"):
         if segment in ("", "."):
             continue
         if segment == "..":

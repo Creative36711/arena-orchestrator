@@ -933,7 +933,9 @@ def _answer_section(view: dict[str, Any]) -> str:
             "Write the answer as a single JSON object into the file\n"
             f"{answer_path}\n"
             "— the exact expected path; the file name is the canonical answer-<step_id>.json derived\n"
-            "from this step's id, with no variations by role or mission. Do not put the JSON in the\n"
+            "from this step's id, with no variations by role or mission. Every answer is a new file:\n"
+            "never reuse or overwrite the file written for another step — its name belongs to that\n"
+            "step. Do not put the JSON in the\n"
             "chat: in the chat return only a one-line confirmation that the file has been written.\n"
             "Replace every\n"
         )

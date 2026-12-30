@@ -12,6 +12,7 @@ import unittest
 
 from arena_orchestrator.errors import ValidationError
 from support import BASE, REPO, StoreTestCase, card, fill, template_of
+from test_proposal_v2 import mission_criteria, v2_card
 
 
 class TestChecksFields(StoreTestCase):
@@ -94,6 +95,59 @@ class TestChecksFields(StoreTestCase):
         self.assertEqual((details["checks_run"], details["checks_seconds"]), (["вычитал"], 3))
 
 
+class TestOracleCommands(StoreTestCase):
+    """Критерий 3: регрессия называется oracle-командами, без внешнего аудита.
+
+    Карточка v2 объявляет ``commands``; аудитор видит их как проверки, а со
+    второй попытки claim-freeze прямо требует прогнать их снова. Никакого
+    отдельного аудита уровня миссии (Этап 3) при этом не появляется.
+    """
+
+    COMMANDS = ["python -m unittest test_changed", "ruff check ."]
+    ALLOWED = "arena_orchestrator/answers.py"
+
+    def start_v2(self, commands=None):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        changes = {} if commands is None else {"commands": list(commands)}
+        self.store.apply_result(fill(self.store.next_prompt("proj-a"),
+                                     cards=[v2_card(**changes)],
+                                     criteria=mission_criteria()[:1]))
+
+    def test_auditor_prompt_lists_declared_oracle_commands(self):
+        self.start_v2(self.COMMANDS)
+        self.apply(files_changed=[self.ALLOWED])
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("Declared oracle commands of this card (proposal v2)", prompt)
+        for command in self.COMMANDS:
+            self.assertIn(f"- {command}", prompt)
+        # Аудит остаётся пошаговым: отдельного аудита миссии в промпте нет.
+        self.assertNotIn("phase audit", prompt)
+
+    def test_second_attempt_focus_reruns_the_oracle_commands(self):
+        self.start_v2(self.COMMANDS)
+        self.apply(files_changed=[self.ALLOWED])
+        self.apply(verdict="rework", remarks=["Шаг не воспроизводится"])
+        self.apply(files_changed=[self.ALLOWED])
+        prompt = self.store.next_prompt("proj-a")
+        focus = prompt.split("This is attempt 2 of this card. Focus now:")[1]
+        self.assertIn("close every prior remark (remark-1)", focus)
+        self.assertIn("run the declared oracle commands again:", focus)
+        for command in self.COMMANDS:
+            self.assertIn(f"  - {command}", focus)
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
+
+    def test_card_without_commands_keeps_the_plain_regression_line(self):
+        self.start_v2()
+        self.apply(files_changed=[self.ALLOWED])
+        self.apply(verdict="rework", remarks=["Шаг не воспроизводится"])
+        self.apply(files_changed=[self.ALLOWED])
+        prompt = self.store.next_prompt("proj-a")
+        self.assertNotIn("Declared oracle commands", prompt)
+        self.assertNotIn("run the declared oracle commands again", prompt)
+        self.assertIn("regression: re-check every criterion of this card", prompt)
+
+
 class TestClaimFreeze(StoreTestCase):
     def reach_auditor(self, verdict_changes=None):
         self.apply()
@@ -117,6 +171,41 @@ class TestClaimFreeze(StoreTestCase):
         self.assertIn("regression: re-check every criterion of this card", collapsed)
         self.assertIn("remark-1 (attempt 1):", prompt)
         self.assertIn("Дефект вывода", prompt)
+
+    def test_third_attempt_still_names_every_remark(self):
+        # Критерий 3: «со второй попытки» — это любая попытка >=2, а не только вторая.
+        self.start()
+        self.apply()
+        self.apply(verdict="rework", remarks=["Дефект A"])
+        self.apply()
+        self.apply(verdict="rework", remarks=["Дефект B"])
+        self.apply()
+        prompt = self.store.next_prompt("proj-a")
+        collapsed = " ".join(prompt.split())
+        self.assertIn("This is attempt 3", collapsed)
+        self.assertIn("close every prior remark (remark-1, remark-2)", collapsed)
+        self.assertIn("regression: re-check every criterion of this card", collapsed)
+        # Прежние замечания названы по одному, с номером попытки.
+        self.assertIn("remark-1 (attempt 1):", prompt)
+        self.assertIn("remark-2 (attempt 2):", prompt)
+        # Внешнего аудита уровня миссии (Этап 3) раздел не добавляет: меняется
+        # только текст промпта, шаги и роли прежние.
+        self.assertNotIn("phase audit", collapsed.lower())
+        self.assertEqual(self.store.status("proj-a")["mission"]["stage"], "awaiting_auditor")
+
+    def test_text_card_second_attempt_gets_focus_section(self):
+        # Claim-freeze lite работает и для текстовой карточки: у неё нет SHA,
+        # но прежние замечания и регрессия по критериям те же.
+        self.start(cards=[card("text", code_change=False)])
+        self.apply()
+        self.apply(verdict="rework", remarks=["Неполный текст"])
+        self.apply()
+        prompt = self.store.next_prompt("proj-a")
+        collapsed = " ".join(prompt.split())
+        self.assertIn("This is attempt 2", collapsed)
+        self.assertIn("remark-1 (attempt 1):", prompt)
+        self.assertIn("Неполный текст", prompt)
+        self.assertIn("close every prior remark (remark-1)", collapsed)
 
     def test_second_attempt_pass_still_requires_exact_resolved_remarks(self):
         self.start()

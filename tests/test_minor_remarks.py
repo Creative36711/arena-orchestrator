@@ -210,6 +210,41 @@ class TestParallelMinors(StoreTestCase):
         self.assertEqual(row, ("fixed", "a"))
 
 
+class TestMinorRegistryIsolation(MinorCase):
+    """Критерий 1: реестр миноров принадлежит проекту.
+
+    Нумерация project-wide, а не глобальная: у двух проектов одной базы бывают
+    свои ``minor-1``, счётчик ``status`` считает только свой проект, а диспозиция
+    одного проекта не закрывает минор другого.
+    """
+
+    def test_same_minor_number_in_two_projects_is_isolated(self):
+        self.start()
+        self.apply()
+        self.pass_with_minors(["Минор проекта A"])
+        self.assertEqual(self.store.status("proj-a")["mission"]["open_minors"], 1)
+
+        self.store.create_project("Второй проект", f"{REPO}-proj-b", "proj-b")
+        self.store.new_mission("proj-b", "Цель", BASE, "mission-b")
+        self.apply("proj-b", cards=[card()])
+        self.apply("proj-b")
+        applied = self.apply("proj-b", remarks=["Минор проекта B"])
+        self.assertEqual(applied["minor_remarks"], ["minor-1"])
+        self.assertEqual(self.store.status("proj-b")["mission"]["open_minors"], 1)
+
+        payload = fill(self.store.next_prompt("proj-b"),
+                       minor_dispositions=[{"issue": "minor-1", "disposition": "dismiss",
+                                            "basis": "Не воспроизводится"}])
+        self.assertEqual(self.store.apply_result(payload)["status"], "completed")
+
+        with closing(sqlite3.connect(self.db)) as conn:
+            rows = conn.execute(
+                "SELECT project_id, number, status FROM minor_remarks ORDER BY rowid").fetchall()
+        self.assertEqual(rows, [("proj-a", 1, "open"), ("proj-b", 1, "dismissed")])
+        # Минор проекта A остался открытым: чужая диспозиция его не закрыла.
+        self.assertEqual(self.store.status("proj-a")["mission"]["open_minors"], 1)
+
+
 class TestFinalTemplateWithoutMinors(MinorCase):
     def test_final_template_and_prompt_unchanged_without_minors(self):
         self.start_one()

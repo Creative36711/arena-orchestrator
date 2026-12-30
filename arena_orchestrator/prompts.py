@@ -244,6 +244,24 @@ def _allowed_paths_note(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _oracle_commands(record: dict[str, Any]) -> str:
+    """Объявленные oracle-команды карточки (proposal v2) для аудитора.
+
+    ``commands`` — это проверки, которые карточка объявила заранее; аудитор
+    подтверждает критерий только основой с реально запущенной командой. У
+    legacy-карточек v1 и у карточек без commands раздела нет: промпт прежний.
+    """
+    commands = record["card"].get("commands")
+    if not commands:
+        return ""
+    return "\n".join([
+        "Declared oracle commands of this card (proposal v2) — the checks the card promised.",
+        "Run them on this result and use their output as the basis; a criterion is confirmed",
+        "only by a command that was actually run:",
+        *(f"- {command}" for command in commands),
+    ])
+
+
 def _auditor_scope(record: dict[str, Any]) -> str:
     """Скоуп карточки для аудитора: версия и разрешённые пути (proposal v2).
 
@@ -365,6 +383,7 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         _NO_SHARED_CHECKOUT,
         *_task(view),
         _auditor_scope(record),
+        _oracle_commands(record),
         _audited_result(view),
         _audit_steps(view) if sha else None,
         _rejected_commits(view),
@@ -1007,12 +1026,23 @@ def _attempt_focus(view: dict[str, Any]) -> str | None:
     record = view["current"]
     ids = ", ".join(item["id"] for item in record["remarks"])
     names = f" ({ids})" if ids else ""
+    commands = record["card"].get("commands") or []
+    regression = (
+        "- regression: re-check every criterion of this card on the current result, not only\n"
+        "  the points the remarks name."
+    )
+    if commands:
+        # Oracle-команды карточки и есть регрессия: их запуск повторяется на новой попытке.
+        regression = (
+            "- regression: re-check every criterion of this card on the current result, not only\n"
+            "  the points the remarks name, and run the declared oracle commands again:\n"
+            + "\n".join(f"  - {command}" for command in commands)
+        )
     return (
         f"This is attempt {attempt} of this card. Focus now:\n"
         f"- close every prior remark{names} in \"resolved_remarks\", each with a basis from your own\n"
         "  check of the current result — a remark stays open until it is actually fixed here;\n"
-        "- regression: re-check every criterion of this card on the current result, not only\n"
-        "  the points the remarks name."
+        f"{regression}"
     )
 
 

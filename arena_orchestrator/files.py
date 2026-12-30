@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 from contextlib import suppress
 from pathlib import Path
@@ -47,3 +48,26 @@ def can_publish(probe: Path) -> bool:
     finally:
         with suppress(OSError):
             os.remove(probe)
+
+
+# Протокол доставки промптов (D-013): короткий промпт идёт одним файлом, длинный
+# режется на упорядоченные части не длиннее PROMPT_PART_CHARS символов, к ним
+# кладётся manifest.json с размерами и SHA256 частей и целого файла.
+PROMPT_SPLIT_CHARS = 12_000
+PROMPT_PART_CHARS = 3_500
+
+
+def sha256_hex(data: bytes) -> str:
+    """SHA-256 байтов файла — то же значение, что печатают handoff и starter."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def split_prompt(text: str, limit: int = PROMPT_PART_CHARS) -> list[str]:
+    """Разрезать текст на упорядоченные куски не длиннее ``limit`` символов.
+
+    Склейка кусков в порядке списка — ровно ``text``: границы проходят по
+    символам, без переносов и перестановок.
+    """
+    if limit <= 0:
+        raise ValueError("limit должен быть положительным")
+    return [text[start:start + limit] for start in range(0, len(text), limit)]

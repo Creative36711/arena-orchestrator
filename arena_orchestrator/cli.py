@@ -23,7 +23,7 @@ from .answers import BOTH, CODE, TEXT, answer_file_name
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
-from .files import publish
+from .files import PROMPT_PART_CHARS, PROMPT_SPLIT_CHARS, publish, sha256_hex, split_prompt
 from .store import Store
 from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer, parse_json
 
@@ -133,6 +133,16 @@ def build_parser() -> argparse.ArgumentParser:
     _allow_project(command)
     _add_step_selector(command)
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить промпт в новый файл UTF-8")
+    command.add_argument(
+        "--check-file", metavar="ФАЙЛ",
+        help="вместо показа: проверить файл промпта по SIZE и SHA256 из карточки handoff (D-013); "
+             "расхождение — ненулевой код, промпт не принимается")
+    command.add_argument("--size", type=int, help="ожидаемый размер файла в байтах (SIZE из карточки)")
+    command.add_argument("--sha256", metavar="HEX", help="ожидаемый SHA256 файла (SHA256 из карточки)")
+    command.add_argument("--manifest", metavar="ФАЙЛ",
+                         help="вместо показа: проверить части промпта по манифесту (D-013); "
+                              "расхождение — ненулевой код, промпт не принимается")
+    command.add_argument("--dir", metavar="ПАПКА", help="папка частей (по умолчанию — папка манифеста)")
 
     command = commands.add_parser(
         "handoff",
@@ -332,7 +342,9 @@ def _run(args: argparse.Namespace) -> Any:
         return {"created": initialize(path), "database": str(path)}
     if args.command == "migrate":
         return migrate(path)
-
+    # Режим проверки целостности (D-013): никаких обращений к базе и записи журнала.
+    if args.command == "prompt" and (args.check_file or args.manifest):
+        return _prompt_check(args)
     store = Store(path)
     if args.command == "project-create":
         return store.create_project(args.name, args.repo, args.id, repo_folder=args.repo_folder,
@@ -451,6 +463,11 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
         outbox.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ValidationError(f"Не удалось создать папку {outbox}: {exc.strerror or exc}.") from exc
+    # SIZE и SHA256 промпта считаются один раз по байтам сохраняемого файла и
+    # печатаются в карточке и стартовой фразе (D-013): контроль приёмки довезённого.
+    saved = _saved_bytes(data["prompt"])
+    size = len(saved)
+    digest = sha256_hex(saved)
     reused = False
     warning = ""
     if target.exists():
@@ -458,7 +475,7 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
             existing = target.read_bytes()
         except OSError as exc:
             raise ValidationError(f"Не удалось прочитать файл {target}: {exc.strerror or exc}.") from exc
-        if existing != _saved_bytes(data["prompt"]):
+        if existing != saved:
             raise ValidationError(
                 f"Файл {target} уже существует и не совпадает с промптом этого шага: он не будет "
                 "перезаписан. Переименуйте или удалите его вручную и повторите handoff."
@@ -466,11 +483,47 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
         reused = True
     else:
         warning = _save(data["prompt"], str(target), prefix="prompt").get("warning", "")
-    return _handoff_card(data, target, reused=reused, warning=warning)
+    split = _split_prompt_file(data, outbox, target, saved, digest)
+    return _handoff_card(data, target, reused=reused, warning=warning, size=size, sha256=digest, split=split)
 
 
-def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str) -> str:
+def _split_prompt_file(data: dict[str, Any], outbox: Path, target: Path, whole: bytes, whole_sha: str) -> dict[str, Any] | None:
+    """Разрезать длинный промпт на части и положить рядом manifest.json (D-013).
+
+    Части — куски текста не длиннее ``PROMPT_PART_CHARS`` символов, в UTF-8 как есть:
+    склейка частей в порядке номеров — ровно текст промпта. Целый файл при этом
+    остаётся основным маршрутом; манифест — запасной (части).
+    """
+    text = data["prompt"]
+    if len(text) <= PROMPT_SPLIT_CHARS:
+        return None
+    stem = target.stem
+    parts = []
+    for number, chunk in enumerate(split_prompt(text), 1):
+        name = f"{stem}.part{number:02d}.txt"
+        payload = chunk.encode("utf-8")
+        _write_exact(outbox / name, payload, prefix="part")
+        parts.append({"name": name, "size": len(payload), "sha256": sha256_hex(payload)})
+    manifest = {
+        "version": 1,
+        "step_id": data["step_id"],
+        "file": target.name,
+        "size": len(whole),
+        "sha256": whole_sha,
+        "chars": len(text),
+        "part_chars": PROMPT_PART_CHARS,
+        "parts": parts,
+    }
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    manifest_name = f"{stem}.manifest.json"
+    _write_exact(outbox / manifest_name, manifest_bytes, prefix="manifest")
+    return {"count": len(parts), "manifest": manifest_name}
+
+
+def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str,
+                  size: int, sha256: str, split: dict[str, Any] | None = None) -> str:
     """Короткая карточка для владельца — не технический промпт."""
+    is_direct = str(data.get("access_mode") or "").strip().casefold() == "direct"
     role = data["role"].capitalize()
     if data["session_label"]:
         chat = (f"Чат: «{data['session_label']}» — переиспользуйте чат с этой меткой "
@@ -491,6 +544,12 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         if data["attempt"] is not None:
             work += f"; попытка {data['attempt']}"
         lines.append(work)
+    if not is_direct:
+        lines.append(f"Контроль файла промпта: SIZE={size} байт; SHA256={sha256}")
+        if split:
+            lines.append(
+                f"Промпт длиннее {PROMPT_SPLIT_CHARS} символов: разрезан на {split['count']} частей; "
+                f"манифест: {split['manifest']}")
     starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. "
                f"Открой файл «{target}» — там полный технический промпт для тебя.")
     if str(data.get("access_mode") or "").strip().casefold() == "through the bridge":
@@ -499,6 +558,16 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
             f" Доступ к {pc} — через мост https://github.com/Creative36711/supabase-local-bridge. "
             "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
             "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
+        )
+    if not is_direct:
+        starter += (
+            f" Контроль файла промпта: SIZE={size}, SHA256={sha256}. "
+            "Не собирай промпт из вывода команд (ps/relay_tasks обрезаются): приоритет чтения — "
+            "файл напрямую, мост pull (до 6 МБ), Drive .txt, части по manifest.json. "
+            "Проверка: python -m arena_orchestrator prompt --check-file <файл> --size <N> --sha256 <hex> "
+            "(или --manifest <файл>) — до выполнения промпта. "
+            "Не совпал SIZE или SHA256 — STOP и запрос перепосылки, усечённый промпт не выполняй. "
+            "У Auditor и Reviewer — новый чистый чат на каждый шаг."
         )
     lines += [
         chat,
@@ -524,6 +593,103 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
     if warning:
         lines.append(warning)
     return "\n".join(lines)
+
+
+_PROMPT_CHECK_MAX = 64 * 1024 * 1024
+
+
+def _read_prompt_bytes(name: str) -> bytes:
+    try:
+        with open(name, "rb") as file:
+            raw = file.read(_PROMPT_CHECK_MAX + 1)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать файл {name}: {exc.strerror or exc}.") from exc
+    if len(raw) > _PROMPT_CHECK_MAX:
+        raise ValidationError(f"Файл {name} больше допустимых {_PROMPT_CHECK_MAX} байт.")
+    return raw
+
+
+def _check_named_file(path: Path, size: Any, sha256: Any) -> str | None:
+    """Проверить файл по SIZE и SHA256; ``None`` — сходится, иначе текст расхождения."""
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        return f"{path.name}: файл не читается ({exc.strerror or exc})"
+    problems = []
+    if isinstance(size, int) and len(payload) != size:
+        problems.append(f"SIZE ожидается {size}, фактически {len(payload)}")
+    actual = sha256_hex(payload)
+    if isinstance(sha256, str) and actual.lower() != sha256.strip().lower():
+        problems.append(f"SHA256 ожидается {sha256}, фактически {actual}")
+    return f"{path.name}: " + "; ".join(problems) if problems else None
+
+
+def _prompt_check(args: argparse.Namespace) -> str:
+    """Проверка целостности промпта (D-013): SIZE и SHA256 по байтам файла.
+
+    Расхождение — отказ (код 2): промпт не принимается, его нельзя выполнять, нужна перепосылка.
+    """
+    if args.out:
+        raise ValidationError("--out нельзя вместе с --check-file/--manifest: проверка ничего не сохраняет.")
+    if bool(args.check_file) == bool(args.manifest):
+        raise ValidationError("Укажите либо --check-file (с --size и --sha256), либо --manifest.")
+    if args.check_file:
+        if args.size is None or args.sha256 is None:
+            raise ValidationError("Для --check-file нужны --size и --sha256 из карточки handoff.")
+        if args.size < 0:
+            raise ValidationError("--size не может быть отрицательным.")
+        data = _read_prompt_bytes(args.check_file)
+        actual_sha = sha256_hex(data)
+        problems = []
+        if len(data) != args.size:
+            problems.append(f"SIZE: ожидается {args.size} байт, фактически {len(data)}")
+        expected_sha = args.sha256.strip().lower()
+        if actual_sha != expected_sha:
+            problems.append(f"SHA256: ожидается {expected_sha}, фактически {actual_sha}")
+        if problems:
+            raise ValidationError(
+                "Промпт не принят: " + "; ".join(problems) + ". Запросите перепосылку, промпт не выполняйте.")
+        return f"OK: {args.check_file}: {len(data)} байт, SHA256 {actual_sha}"
+    try:
+        text = Path(args.manifest).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать манифест {args.manifest}: {exc.strerror or exc}.") from exc
+    manifest = parse_json(text)
+    if not isinstance(manifest, dict):
+        raise ValidationError("манифест: ожидается JSON-объект.")
+    parts = manifest.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValidationError("манифест: нет списка parts.")
+    directory = Path(args.dir).expanduser() if args.dir else Path(args.manifest).expanduser().parent
+    problems = []
+    for number, part in enumerate(parts, 1):
+        if not isinstance(part, dict):
+            problems.append(f"часть {number}: некорректная запись (нужен объект с name, size, sha256)")
+            continue
+        name, size, sha256 = part.get("name"), part.get("size"), part.get("sha256")
+        if not isinstance(name, str) or not isinstance(size, int) or not isinstance(sha256, str):
+            problems.append(f"часть {number}: некорректная запись (нужны name, size, sha256)")
+            continue
+        if Path(name).name != name:
+            problems.append(f"часть {number}: имя {name!r} не должно содержать путь")
+            continue
+        problem = _check_named_file(directory / name, size, sha256)
+        if problem:
+            problems.append(problem)
+    whole_name, whole_size, whole_sha = manifest.get("file"), manifest.get("size"), manifest.get("sha256")
+    whole_note = "целый файл не проверялся (отсутствует)"
+    if isinstance(whole_name, str) and Path(whole_name).name == whole_name:
+        whole = directory / whole_name
+        if whole.exists():
+            problem = _check_named_file(whole, whole_size, whole_sha)
+            if problem:
+                problems.append(problem)
+            else:
+                whole_note = "целый файл сходится"
+    if problems:
+        raise ValidationError(
+            "Промпт не принят: " + "; ".join(problems) + ". Запросите перепосылку, промпт не выполняйте.")
+    return f"OK: {args.manifest}: частей {len(parts)} проверено, {whole_note}"
 
 
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
@@ -729,7 +895,11 @@ def _save(text: str, name: str, *, prefix: str = "prompt") -> dict[str, str]:
     Данные пишутся в черновик рядом. О черновике, который остался, владелец узнаёт при любом исходе —
     кроме одного: если процесс убьют, сказать об этом будет некому.
     """
-    data = _saved_bytes(text)
+    return _save_bytes(_saved_bytes(text), name, prefix=prefix)
+
+
+def _save_bytes(data: bytes, name: str, *, prefix: str = "prompt") -> dict[str, str]:
+    """Как ``_save``, но с готовыми байтами: используется для частей промпта и манифеста."""
     draft = os.path.join(os.path.dirname(name), f"{prefix}-{uuid.uuid4().hex}.partial")
     try:
         file = open(draft, "xb")
@@ -748,6 +918,27 @@ def _save(text: str, name: str, *, prefix: str = "prompt") -> dict[str, str]:
     if stopped is not None:
         raise type(stopped)(f"{stopped} {left}".strip()) from stopped
     return {"saved": name, **({"warning": left} if left else {})}
+
+
+def _write_exact(path: Path, data: bytes, *, prefix: str) -> bool:
+    """Записать готовые байты в ``path``, не перезаписывая чужой файл.
+
+    ``True`` — файл уже был и совпадал байт-в-байт (повторный handoff), записывать нечего.
+    Любое расхождение — явный отказ, а не молчаливая замена.
+    """
+    if path.exists():
+        try:
+            existing = path.read_bytes()
+        except OSError as exc:
+            raise ValidationError(f"Не удалось прочитать файл {path}: {exc.strerror or exc}.") from exc
+        if existing != data:
+            raise ValidationError(
+                f"Файл {path} уже существует и не совпадает с готовым содержимым: он не будет "
+                "перезаписан. Переименуйте или удалите его вручную и повторите handoff."
+            )
+        return True
+    _save_bytes(data, str(path), prefix=prefix)
+    return False
 
 
 def _write_and_publish(file: BinaryIO, draft: str, name: str, data: bytes) -> None:

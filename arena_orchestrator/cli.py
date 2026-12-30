@@ -821,6 +821,10 @@ def _require_plan_revision_budget(store: Store, payload: Any) -> None:
     первая версия и до ``MAX_PLAN_REVISIONS`` перевыдач проходят, следующая
     отклоняется до любой записи и без карантина. Попытки карточек петля не
     тратит — карточки ещё не открывались (см. ``process._require_reproposal_allowed``).
+
+    Замечание 11 (попытка 3): повтор уже принятого ответа распознаётся раньше
+    бюджета — шаг такого payload уже закрыт принятым ответом, поэтому проверку
+    выполняет Store (duplicate), а не бюджетный отказ.
     """
     if not isinstance(payload, dict) or payload.get("type") != "mission_proposal":
         return
@@ -832,6 +836,12 @@ def _require_plan_revision_budget(store: Store, payload: Any) -> None:
             mission_id = row["mission_id"] if row is not None else None
         if mission_id is None:
             return
+        if step_id is not None:
+            answered = conn.execute(
+                "SELECT 1 FROM answers WHERE step_id = ? LIMIT 1", (step_id,)).fetchone()
+            if answered is not None:
+                # Повтор уже принятого ответа: duplicate распознаёт Store раньше бюджета.
+                return
         applied = conn.execute(
             "SELECT COUNT(*) FROM events WHERE mission_id = ?"
             " AND event_type = 'mission_proposal_applied'", (mission_id,)).fetchone()[0]
@@ -848,6 +858,12 @@ def _require_rehearsal_before_first_result(store: Store, payload: Any) -> None:
     Даже если промпт получен в обход prompt/handoff, старт миссии без чистой
     репетиции не принимается: отсутствие записи или blocked — отказ до записи
     и без карантина. После первого принятого результата гейт не действует.
+
+    Замечание 10 (попытка 3): старт считается одинаково везде — выданный
+    промпт (``prompt_issued`` в журнале, как у ядра ``execution_started``)
+    означает, что миссия уже стартовала, и гейт её больше не держит. Иначе
+    миссия с промптом, выданным прежней версией базы, застревает: Store
+    результат принимает, cli отклоняет, записать репетицию уже нельзя.
     """
     if not isinstance(payload, dict) or payload.get("type") != "executor_result":
         return
@@ -869,6 +885,9 @@ def _require_rehearsal_before_first_result(store: Store, payload: Any) -> None:
             return
     context = _mission_rehearsal_context(store, project_id)
     if context is None or context["mission_id"] != mission_id or not context["required"]:
+        return
+    if context["prompts_issued"]:
+        # Промпт уже выдан — миссия стартовала (ядро решает так же); гейт не держит.
         return
     _require_latest_rehearsal_clear(context)
 

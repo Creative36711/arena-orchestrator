@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import unittest
 from contextlib import closing
+from pathlib import Path
 
 from unittest import mock
 
@@ -196,6 +200,32 @@ class TestReviseCardCoverage(StoreTestCase):
         self.assertEqual(self.cards_in_db(), before)
         self.assertEqual(self.store.status("proj-a"), before_status)
         self.assertEqual(self.stage(), "awaiting_feedback")
+
+    def test_revise_card_without_commands_is_refused(self):
+        # Замечание 12(а) (remark-1, попытка 3): ревизия без поля commands —
+        # отказ с именем карточки и поля, база без изменений.
+        self.start_v2()
+        self.open_feedback()
+        revised = v2_card("card-1", covers=("c1",))
+        del revised["commands"]
+        before = self.cards_in_db()
+
+        self.assert_answer_refused(self.resolution(revised), "card-1", ValidationError)
+        self.assert_answer_refused(self.resolution(revised), "commands", ValidationError)
+        self.assertEqual(self.cards_in_db(), before)
+        self.assertEqual(self.stage(), "awaiting_feedback")
+
+    def test_revise_card_with_empty_or_blank_commands_is_refused(self):
+        # Замечание 12(а): пустой список и пустая строка — отказ так же, как в proposal.
+        self.start_v2()
+        self.open_feedback()
+        for commands in ([], ["  "]):
+            with self.subTest(commands=commands):
+                payload = self.resolution(v2_card("card-1", covers=("c1",), commands=commands))
+                self.assert_answer_refused(payload, "commands", ValidationError)
+                self.assertEqual(self.stage(), "awaiting_feedback")
+        self.assertEqual(self.cards_in_db()[0]["commands"],
+                         ["python3 -m unittest tests.test_proposal_v2"])
 
     def test_failed_revision_is_refused_by_validate_without_changes(self):
         self.start_v2()
@@ -637,6 +667,201 @@ class TestB0Rehearsal(StoreTestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("оставлен в inbox", messages[0])
         self.assertTrue((inbox / "rehearsal.json").exists())
+
+    # --- Замечания попытки 2 (remark-10/11/12), Auditor шага 15. ---
+
+    def simulate_issued_prompt(self, project="proj-a", mission="mission-proj-a"):
+        """Журнал выдачи промпта прежней версией базы (без записи репетиции)."""
+        with self.store._write() as conn:
+            _add_event(conn, project, mission, "prompt_issued",
+                       "awaiting_executor", "awaiting_executor", {})
+
+    def test_cli_apply_accepts_first_result_when_prompt_issued_before_rehearsal(self):
+        # Remark-10: промпт выдан до обновления (журнал есть, репетиции нет) —
+        # CLI apply принимает первый результат так же, как Store; миссия не застревает.
+        self.simulate_issued_prompt()
+        answer = self.executor_answer()
+        applied = self.store.validate_result(answer)
+        self.assertTrue(applied["valid"])
+        refused = run_cli(self.db, "apply", "--json", json.dumps(answer, ensure_ascii=False))
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertTrue(json.loads(refused.stdout)["applied"])
+
+    def test_cli_apply_accepts_first_result_with_blocked_record_after_prompt_issued(self):
+        # Remark-10: то же при наличии blocked-записи у уже стартовавшей миссии.
+        recorded = self.rehearse([
+            {"card_id": "card-1", "status": "blocked", "ran": True,
+             "detail": "oracle упал на base_sha: нет инструмента"},
+            {"card_id": "card-2", "status": "future-card-ready"},
+        ])
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.simulate_issued_prompt()
+
+        refused = run_cli(self.db, "apply", "--json",
+                          json.dumps(self.executor_answer(), ensure_ascii=False))
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertTrue(json.loads(refused.stdout)["applied"])
+
+    def test_watch_accepts_first_result_when_prompt_issued_before_rehearsal(self):
+        # Remark-10: watch принимает результат так же, как apply и Store.
+        self.simulate_issued_prompt()
+        base = self.db.absolute().parent
+        inbox = base / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "executor.json").write_text(
+            json.dumps(self.executor_answer(), ensure_ascii=False), encoding="utf-8")
+
+        messages = cli.process_inbox_once(self.store, inbox)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("применён", messages[0])
+        self.assertFalse((inbox / "executor.json").exists())
+
+    def start_parallel_v2(self, project="proj-p"):
+        mission = f"mission-{project}"
+        self.store.create_project("Проект", f"{REPO}-{project}", project)
+        self.store.new_mission(project, "Цель", BASE, mission, parallel=True)
+        cards = [
+            {**v2_card("card-1", covers=("c1",), commands=list(self.COMMANDS),
+                       allowed_paths=["arena_orchestrator/answers.py"]), "depends_on": []},
+            {**v2_card("card-2", covers=("c2",), commands=list(self.COMMANDS),
+                       allowed_paths=["tests/test_proposal_v2.py"]), "depends_on": []},
+        ]
+        self.store.apply_result(fill(self.store.next_prompt(project), cards=cards,
+                                     criteria=mission_criteria()))
+        return mission
+
+    def test_parallel_prompt_handoff_apply_gated_without_rehearsal(self):
+        # Remark-10: параллельная миссия — CLI prompt/handoff/apply без записи
+        # репетиции отказывают одинаково и без карантина.
+        self.start_parallel_v2()
+        for command in (("prompt", "--project", "proj-p", "--card", "card-1"),
+                        ("handoff", "--project", "proj-p", "--card", "card-1")):
+            with self.subTest(command=command[0]):
+                refused = run_cli(self.db, *command)
+                self.assertEqual(refused.returncode, 2, refused.stdout)
+                self.assertIn("Репетиция B0 не записана", refused.stderr)
+
+        answer = fill(self.store.next_prompt("proj-p", card_id="card-1"),
+                      files_changed=["arena_orchestrator/answers.py"])
+        refused = run_cli(self.db, "apply", "--json", json.dumps(answer, ensure_ascii=False))
+        self.assertEqual(refused.returncode, 2, refused.stdout)
+        self.assertEqual(self.events("invalid_answer_detected", mission="mission-proj-p"), [])
+
+    def test_parallel_prompt_handoff_apply_gated_with_blocked_rehearsal(self):
+        # Remark-10: параллельная миссия с blocked — те же три отказа.
+        self.start_parallel_v2()
+        recorded = self.rehearse([
+            {"card_id": "card-1", "status": "blocked", "ran": True,
+             "detail": "oracle красный после пробной правки"},
+            {"card_id": "card-2", "status": "ready-now",
+             "detail": "oracle зелён на base_sha и после пробной правки"},
+        ], project="proj-p", mission="mission-proj-p")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+
+        for command in (("prompt", "--project", "proj-p", "--card", "card-1"),
+                        ("handoff", "--project", "proj-p", "--card", "card-1")):
+            with self.subTest(command=command[0]):
+                refused = run_cli(self.db, *command)
+                self.assertEqual(refused.returncode, 2, refused.stdout)
+                self.assertIn("card-1", refused.stderr)
+
+    def test_cli_apply_duplicate_reproposal_after_budget_exhausted(self):
+        # Remark-11: повтор уже принятой перевыдачи через CLI apply даёт
+        # duplicate RC=0, а не бюджетный отказ; свежая 4-я — отказ.
+        def reproposal_cli():
+            payload = self.reproposal_payload([
+                v2_card("card-1", covers=("c1",), commands=list(self.COMMANDS)),
+                v2_card("card-2", covers=("c2",), commands=list(self.COMMANDS)),
+            ])
+            return payload, run_cli(self.db, "apply", "--json",
+                                    json.dumps(payload, ensure_ascii=False))
+
+        last_payload = None
+        for _ in range(3):
+            last_payload, result = reproposal_cli()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        _, refused = reproposal_cli()
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("исчерпан", refused.stderr)
+
+        duplicate = run_cli(self.db, "apply", "--json",
+                            json.dumps(last_payload, ensure_ascii=False))
+        self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+        self.assertTrue(json.loads(duplicate.stdout).get("duplicate"), duplicate.stdout)
+
+    def test_oracle_red_after_trial_edit_blocks_start(self):
+        # Remark-12(б)/remark-6: проверка зелёна на base_sha и красна после
+        # пробной правки в allowed_paths → blocked → старт запрещён везде.
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (work / "check.py").write_text(
+                "from calc import add\nassert add(1, 1) == 2 and add(2, 2) == 4\n",
+                encoding="utf-8")
+            clean = subprocess.run([sys.executable, "check.py"], cwd=work,
+                                   capture_output=True, text=True)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+
+            # Пробная правка ровно в файле из allowed_paths (инцидент v3).
+            (work / "calc.py").write_text("def add(a, b):\n    return a + b + 1\n",
+                                          encoding="utf-8")
+            dirty = subprocess.run([sys.executable, "check.py"], cwd=work,
+                                   capture_output=True, text=True)
+            self.assertNotEqual(dirty.returncode, 0)
+
+        recorded = self.rehearse([
+            {"card_id": "card-1", "status": "blocked", "ran": True,
+             "detail": "oracle зелён на чистом base_sha; после пробной правки "
+                       "calc.py (allowed_paths) красный: AssertionError"},
+            {"card_id": "card-2", "status": "future-card-ready"},
+        ])
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+
+        prompt = run_cli(self.db, "prompt", "--project", "proj-a")
+        self.assertEqual(prompt.returncode, 2)
+        self.assertIn("card-1", prompt.stderr)
+        with self.assertRaises(StartRefused):
+            self.store.apply_result(self.executor_answer())
+
+    def test_detail_is_required_for_ready_now_and_blocked(self):
+        # Remark-12(в): detail обязателен и для ready-now, и для blocked.
+        refused_ready = self.rehearse([
+            {"card_id": "card-1", "status": "ready-now"},
+            {"card_id": "card-2", "status": "future-card-ready"},
+        ])
+        self.assertEqual(refused_ready.returncode, 2)
+        self.assertIn("detail", refused_ready.stderr)
+
+        refused_blocked = self.rehearse([
+            {"card_id": "card-1", "status": "blocked", "ran": True},
+            {"card_id": "card-2", "status": "future-card-ready"},
+        ])
+        self.assertEqual(refused_blocked.returncode, 2)
+        self.assertIn("detail", refused_blocked.stderr)
+        self.assertEqual(self.events("rehearsal_result"), [])
+
+    def test_blocked_with_ran_counts_toward_five_run_limit(self):
+        # Remark-12(в): blocked с ran=true — реальный прогон в пределе 5.
+        cards = [v2_card(f"card-{index}", covers=("c1",), commands=list(self.COMMANDS))
+                 for index in range(1, 7)]
+        self.start_plan("proj-c", cards, mission_criteria()[:1])
+        ids = [card["id"] for card in cards]
+        ready = {"status": "ready-now", "detail": "oracle зелён на base_sha и после пробной правки"}
+        blocked_ran = {"status": "blocked", "ran": True,
+                       "detail": "oracle красный после пробной правки"}
+
+        six_runs = ([dict(card_id=card_id, **ready) for card_id in ids[:5]]
+                    + [dict(card_id=ids[5], **blocked_ran)])
+        refused = self.rehearse(six_runs, project="proj-c", mission="mission-proj-c")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("максимум 5", refused.stderr)
+
+        five_runs = ([dict(card_id=card_id, **ready) for card_id in ids[:4]]
+                     + [dict(card_id=ids[4], **blocked_ran),
+                        {"card_id": ids[5], "status": "future-card-ready"}])
+        accepted = self.rehearse(five_runs, project="proj-c", mission="mission-proj-c")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
 
 if __name__ == "__main__":

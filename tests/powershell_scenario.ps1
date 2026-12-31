@@ -101,7 +101,10 @@ function Save-Answer([string]$PromptFile, [string]$AnswerFile, [hashtable]$Value
         Confirm-That ($prompt.Equals((Get-Clipboard -Raw))) 'промпт прошёл через буфер обмена без искажений'
     }
     $answer = [regex]::Match($prompt, '(?ms)^\{.*^\}').Value | ConvertFrom-Json
-    foreach ($field in $Values.Keys) { $answer.$field = $Values[$field] }
+    foreach ($field in $Values.Keys) {
+        if ($answer.PSObject.Properties[$field]) { $answer.$field = $Values[$field] }
+        else { $answer | Add-Member -NotePropertyName $field -NotePropertyValue $Values[$field] }
+    }
     $json = $answer | ConvertTo-Json -Depth 5
     if ($Clipboard) {
         Set-Clipboard $json

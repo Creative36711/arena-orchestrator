@@ -20,7 +20,7 @@ import json
 from typing import Any, Callable, Iterable
 
 from . import process
-from .answers import CODE, TEXT, UNCLEAR, executor_feedback_template
+from .answers import CODE, TEXT, UNCLEAR, executor_feedback_template, freeze_applies
 from .feedback import CRITICAL, FEEDBACK_DATA_WARNING_EN, feedback_owner_action
 from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
@@ -364,6 +364,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         "Where to start:\n" + "\n".join(start),
         rejected_text,
         _remarks("Auditor remarks to resolve:", record["remarks"]),
+        _claim_freeze_note(view),
         _quoted_items("Criteria not confirmed by the last check:", failed),
         _clarifications(record),
         _feedbacks(record),
@@ -395,7 +396,49 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
     ]
 
 
+def _findings_note(view: dict[str, Any]) -> str | None:
+    """Строгий режим аудитора со второй попытки (claim-freeze): rework обязан
+    нести структурированные blocking_findings. Раздел есть ровно тогда, когда
+    проверка их требует (freeze_applies), иначе промпт прежний байт-в-байт."""
+    attempt = view["step"]["attempt"]
+    if not freeze_applies(view["current"]["card"], attempt):
+        return None
+    return (
+        f"Blocking findings (claim-freeze regime — attempt {attempt} of a proposal v2 card):\n"
+        '- a "rework" verdict must carry a non-empty "blocking_findings" list; a rework without a '
+        "single finding is refused by validation.\n"
+        '- each finding is an object {"id", "file", "symptom", "failing_check", "required_fix"}: a '
+        "stable id, the file the symptom is in, what is wrong, the check that fails, and the fix "
+        "you require. Ids are unique within the answer.\n"
+        '- list the same defects in "remarks" too: the executor and the next auditor read them '
+        "verbatim, the findings are the structured form of the same demands.\n"
+        "- from attempt 2 the criteria are frozen: the executor fixes the findings; it does not "
+        "reinterpret the criteria, and a summary that rewords a criterion is refused."
+    )
+
+
+def _claim_freeze_note(view: dict[str, Any]) -> str | None:
+    """Claim-freeze для исполнителя со второй попытки (proposal v2): критерии
+    заморожены, чинятся только замечания и находки аудитора. Раздел есть ровно
+    тогда, когда проверка summary его требует (freeze_applies)."""
+    attempt = view["step"]["attempt"]
+    if not freeze_applies(view["current"]["card"], attempt):
+        return None
+    return (
+        f"Claim-freeze (attempt {attempt}): the criteria of this card are frozen exactly as "
+        "written above.\n"
+        "- fix only the auditor's remarks and blocking findings; do not change the criteria or "
+        "their interpretation retroactively;\n"
+        '- do not reword a criterion in "summary" ("the criterion now means..."): validation '
+        "refuses a reworded criterion;\n"
+        "- if a criterion cannot be met as written, or the auditor's finding is wrong, use "
+        "executor_feedback (spec_conflict or dispute) instead of reinterpreting the card here."
+    )
+
+
 def _auditor(view: dict[str, Any]) -> list[str | None]:
+    if process.is_arbiter_step(view):
+        return _arbiter(view)
     record, sha = view["current"], view["result"]["sha"]
     used = len(record["clarifications"]) if process.is_parallel(view) else view["mission"]["clarifications_used"]
     here, elsewhere = process.split_issues(view)
@@ -418,6 +461,7 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                  "Check every point against the current result yourself. The executor's explanations\n"
                  "are deliberately not included here."),
         _attempt_focus(view),
+        _findings_note(view),
         _clarifications(record),
         _issues("Open critical security issues checked by this card:", here,
                 (f"Check each one on commit {sha}, not by the executor's\nwords," if sha else
@@ -462,6 +506,64 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         "  remark (minor-N) in the project registry, and the Reviewer gives it a disposition\n"
         '  at final acceptance. Put in "remarks" only what is genuinely minor; anything that\n'
         "  must be fixed belongs in a rework remark instead.",
+    ]
+
+
+def _arbiter(view: dict[str, Any]) -> list[str | None]:
+    """Промпт Arbiter: отдельная роль/шаг после rework аудитора при споре.
+
+    Спор дошёл блокирующим executor_feedback (kind=dispute); шаг — стадия
+    AUDITOR по оспариваемому результату, поэтому контекст тот же, что у
+    аудитора (задача, результат, замечания, спор), а правила вердикта —
+    arbiter_verdict поверх формы auditor_result.
+    """
+    record, sha = view["current"], view["result"]["sha"]
+    here, _elsewhere = process.split_issues(view)
+    dispute = next((item for item in reversed(record.get("feedbacks") or [])
+                    if item.get("status") == "pending" and item.get("kind") == "dispute"), None)
+    return [
+        _header(view, "Arbiter — settling an Executor/Auditor dispute",
+                f"{_READ_ONLY}\nDo not fix anything yourself: you rule on the dispute.",
+                f"Checked result of step: {view['step']['audited_step_id']}"),
+        _DATA_NOTE,
+        *_task(view),
+        _auditor_scope(record),
+        _oracle_commands(record),
+        _audited_result(view),
+        _audit_steps(view) if sha else None,
+        _remarks("Auditor remarks on the disputed result — the demands the executor disputes:",
+                 record["remarks"],
+                 "The executor says these findings are wrong; its dispute is quoted below."),
+        _feedbacks(record),
+        _issues("Open critical security issues checked by this card:", here,
+                (f"Check each one on commit {sha}, not by the executor's words,"
+                 if sha else "Check each one on this text")
+                + ' and write in "basis" what you checked and what you saw. A false alarm is closed\n'
+                "the same way.\n" + _how_to_close(view, here)),
+        "Arbiter rules — you settle the dispute between the Executor and the Auditor over the "
+        f"result above (the executor's attempt {view['result']['attempt']} result, disputed at "
+        f"attempt {view['step']['attempt']}"
+        + (f"; the dispute as submitted: {dispute['message']!r}" if dispute else "")
+        + "):\n"
+        '- "arbiter_verdict": "UPHOLD_EXECUTOR" together with "verdict": "pass" — the executor is '
+        "right: the auditor's rework is dismissed and the disputed result is accepted as it "
+        'stands. Every criterion "met" with a basis, "resolved_remarks" closes every open '
+        'remark, "resolved_security_issues" closes what this card checks. Remarks on this pass '
+        "are minors (minor-N) for the final acceptance.\n"
+        '- "arbiter_verdict": "UPHOLD_AUDITOR" together with "verdict": "rework" — the auditor is '
+        'right: list in "remarks" what the executor must fix and restate the upheld findings in '
+        '"blocking_findings" (objects {"id", "file", "symptom", "failing_check", "required_fix"}; '
+        "an upheld rework without findings is refused like the auditor's). The dispute did not "
+        "spend the attempt: the executor redoes the current attempt.\n"
+        '- "arbiter_verdict": "BAD_SPEC" together with "verdict": "clarification" — the card '
+        'specification itself is bad: put the reason in "clarification_question" and return the '
+        'corrected full card in "card" (same id and code_change, the same fields as in the '
+        'proposal, no "version" field — the program increments it; a card can be revised once '
+        "across all revision paths). The executor redoes the card under the new specification "
+        "at the same attempt: BAD_SPEC does not spend an attempt.\n"
+        '- With "rework" and "clarification" the lists "resolved_remarks" and '
+        '"resolved_security_issues" must be empty: a closure is recorded only together with pass.\n'
+        '- Record a new critical security issue in "critical_security_issues" as an auditor would.',
     ]
 
 

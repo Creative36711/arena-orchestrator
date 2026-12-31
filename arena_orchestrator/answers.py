@@ -44,6 +44,17 @@ KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification
 ANSWER_TYPES = KINDS + ("executor_feedback", "feedback_resolution")
 FEEDBACK_KINDS = ("question", "blocker", "scope_request", "spec_conflict", "proposal", "dispute")
 RESOLUTIONS = ("answer", "revise_card", "physical_blocker")
+# Claim-freeze и Arbiter (Этап 3): со второй попытки у proposal v2-карточки
+# критерии заморожены, rework аудитора обязан нести структурированные
+# blocking_findings, а спор Executor<->Auditor решает Arbiter. Шаг Arbiter —
+# стадия AUDITOR, а его ответ — та же форма auditor_result плюс поле
+# arbiter_verdict: поэтому проверка типа шага в store и replay по verdict
+# (pass/rework/clarification) работают без изменений. Соответствие вердиктов
+# фиксировано здесь и проверяется в read_auditor_result.
+ARBITER_VERDICTS = ("UPHOLD_EXECUTOR", "UPHOLD_AUDITOR", "BAD_SPEC")
+_ARBITER_VERDICT_FOR = {"UPHOLD_EXECUTOR": "pass", "UPHOLD_AUDITOR": "rework",
+                        "BAD_SPEC": "clarification"}
+FINDING_FIELDS = {"id", "file", "symptom", "failing_check", "required_fix"}
 # Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
 # попыток (revision считается по принятым ответам в replay, а не по попыткам).
 MAX_CARD_REVISIONS = 1
@@ -73,6 +84,16 @@ def audit_checks(code_change: bool, concerns: str) -> bool:
     Неясная проблема может оказаться в коде, поэтому проверки текста для неё мало.
     """
     return code_change == (concerns != TEXT)
+
+
+def freeze_applies(card: dict[str, Any], attempt: int) -> bool:
+    """Строгий режим claim-freeze: попытка >= 2 у proposal v2-карточки.
+
+    Legacy-карточки v1 поля allowed_paths не имеют и живут по прежним
+    правилам: у них второй попытки хватает только claim-freeze lite (текст
+    промпта аудитора), а rework по-прежнему делается замечаниями remarks.
+    """
+    return attempt >= 2 and "allowed_paths" in card
 
 
 def answer_file_name(step_id: str) -> str:
@@ -110,7 +131,7 @@ def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
         fields = (_CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                     "critical_security_issues", "resolved_security_issues"}
                   | {"sha", "clarification_question", "unavailable_commits", "compared_commits",
-                     "tool_feedback"})
+                     "tool_feedback", "blocking_findings", "arbiter_verdict", "card"})
     elif answer_type == "executor_feedback":
         fields = (_CARD_ENVELOPE | {"kind", "message", "blocking"}
                   | {"tool_feedback", "requested_paths", "finding_ids"})
@@ -260,6 +281,29 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
         ],
         "tool_feedback": [],
     }
+
+
+def arbiter_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids: list[str],
+                     issue_ids: list[str], *, concerns: tuple[str, ...], compare: bool,
+                     compared_shas: Iterable[str] = (), include_compared: bool = False) -> dict[str, Any]:
+    """Шаблон шага Arbiter: та же форма auditor_result плюс arbiter_verdict.
+
+    Вердикты Arbiter отображаются на verdict replay-совместимо (см.
+    _ARBITER_VERDICT_FOR): UPHOLD_EXECUTOR — pass, UPHOLD_AUDITOR — rework,
+    BAD_SPEC — clarification с полной новой версией карточки в "card".
+    Поля blocking_findings в шаблоне нет, как у fix_cards в final_template:
+    их форму называет текст промпта Arbiter.
+    """
+    template = auditor_template(envelope, card, remark_ids, issue_ids, concerns=concerns,
+                                compare=compare, compared_shas=compared_shas,
+                                include_compared=include_compared)
+    # arbiter_verdict — настоящее допустимое значение по умолчанию (как verdict).
+    ordered: dict[str, Any] = {}
+    for key, value in template.items():
+        ordered[key] = value
+        if key == "verdict":
+            ordered["arbiter_verdict"] = "UPHOLD_EXECUTOR"
+    return ordered
 
 
 def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
@@ -820,12 +864,49 @@ def _path_patterns_overlap(first: str, second: str) -> bool:
     return bool(pl and pr and (pl == pr or pl.startswith(pr + "/") or pr.startswith(pl + "/")))
 
 
+# Маркеры переформулировки критерия в summary (RU+EN) — попытка обойти
+# claim-freeze задним числом. Проверка — подстраховка: основной запрет называет
+# промпт Executor, а критерии карточки напечатаны в нём как замороженные.
+_CRITERIA_REWORDING = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"критери\w*\s+теперь\b",
+    r"критери\w*\s+(отныне|сейчас)\s+(означает|понимается|читается|трактуется)",
+    r"критери\w*\s+следует\s+(понимать|читать|трактовать)",
+    r"под\s+критери\w*\s+понимается",
+    r"критери\w*\s+(измен[её]н\w*|переформулирован\w*|отмен[её]н\w*)",
+    r"переопредел\w*\s+критери\w*",
+    r"новая\s+интерпретаци\w*\s+критери\w*",
+    r"снял\w*\s+критери\w*|отказ\w*\s+от\s+критери\w*",
+    r"\bcriteria\s+(now\s+)?(means|is\s+understood|should\s+be\s+"
+    r"(read|understood|interpreted)|changed|redefined|reinterpreted)\b",
+    r"\bcriterion\s+(now\s+)?(means|is\s+understood|should\s+be\s+(read|understood|interpreted))\b",
+    r"\breinterpret\w*\s+(the\s+)?criteria\b",
+    r"\bunder\s+(this|the)\s+criterion\b[^.]{0,40}\b(mean|understand)s?\b",
+))
+
+
+def _require_criteria_frozen(summary: str) -> None:
+    """Claim-freeze: summary второй попытки не переформулирует критерии.
+
+    Отказ называет режим и правильный выход (чинить только замечания аудитора,
+    а спор о спеке — через executor_feedback), а не конкретную фразу: фраза
+    может быть любой, запрещена сама переформулировка.
+    """
+    if any(pattern.search(summary) for pattern in _CRITERIA_REWORDING):
+        raise ValidationError(
+            "summary: claim-freeze со второй попытки: критерии карточки заморожены и не "
+            "переформулируются задним числом. Чините только замечания и blocking_findings "
+            "аудитора; если критерий невозможно выполнить как написанный, отправьте "
+            "executor_feedback (spec_conflict или dispute), а не новую интерпретацию в summary")
+
+
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
                  {"sha", "branch", "pushed", "result_text", "tool_feedback",
                   "checks_run", "checks_seconds"}, "executor_result")
     _check_card(payload, card, attempt)
-    require_text(payload["summary"], "summary")
+    summary = require_text(payload["summary"], "summary")
+    if freeze_applies(card, attempt):
+        _require_criteria_frozen(summary)
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
     if card["code_change"]:
         _require_absent(payload, ("result_text",),
@@ -1006,6 +1087,33 @@ def _normalize_repo_path(value: str) -> str:
     return "/".join(resolved)
 
 
+def _read_blocking_findings(value: Any) -> list[dict[str, str]]:
+    """Структурированные blocking_findings rework (claim-freeze, Этап 3).
+
+    Каждая находка называет ровно пять полей: стабильный id, файл симптома,
+    сам симптом, падающую проверку и требуемое исправление. Отсутствие поля
+    или пустой текст — отказ; дубли id внутри ответа не допускаются. Пустой
+    список и отсутствующее поле означают «находок нет» (легаси-путь remarks).
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValidationError("blocking_findings: ожидается список объектов или null")
+    findings: list[dict[str, str]] = []
+    for index, item in enumerate(value):
+        where = f"blocking_findings[{index}]"
+        require_keys(item, FINDING_FIELDS, set(), where)
+        findings.append({
+            "id": require_id(item["id"], f"{where}.id"),
+            "file": require_line(item["file"], f"{where}.file"),
+            "symptom": require_text(item["symptom"], f"{where}.symptom"),
+            "failing_check": require_text(item["failing_check"], f"{where}.failing_check"),
+            "required_fix": require_text(item["required_fix"], f"{where}.required_fix"),
+        })
+    _require_unique([finding["id"] for finding in findings], "blocking_findings: id находок")
+    return findings
+
+
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
                         audited_sha: str | None, remark_ids: list[str], open_issues: list[dict[str, Any]],
                         concerns: tuple[str, ...], rejected_shas: list[str],
@@ -1014,7 +1122,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
     require_keys(payload, _CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                             "critical_security_issues", "resolved_security_issues"},
                  {"sha", "clarification_question", "unavailable_commits", "compared_commits",
-                  "tool_feedback"}, "auditor_result")
+                  "tool_feedback", "blocking_findings", "arbiter_verdict", "card"}, "auditor_result")
     _check_card(payload, card, attempt)
     if card["code_change"]:
         sha = require_sha(payload.get("sha"), "sha")
@@ -1058,8 +1166,35 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             "Проблема вне его верному результату не мешает: её можно вернуть вместе с pass, она останется открытой"
             if critical else "rework требует хотя бы одно конкретное замечание в remarks"
         )
+
+    # Arbiter (Этап 3): форма ответа та же, но вердикт Arbiter обязан совпадать
+    # с verdict по фиксированной карте, а полная версия карточки — только у
+    # BAD_SPEC (её проверяет уже process через read_arbiter_revision).
+    arbiter_verdict = None
+    if payload.get("arbiter_verdict") is not None:
+        arbiter_verdict = require_choice(payload["arbiter_verdict"], "arbiter_verdict", ARBITER_VERDICTS)
+        mapped = _ARBITER_VERDICT_FOR[arbiter_verdict]
+        if verdict != mapped:
+            raise ValidationError(
+                f"arbiter_verdict: {arbiter_verdict} обязан идти с verdict={mapped}, а не {verdict}")
+    if arbiter_verdict != "BAD_SPEC" and payload.get("card") is not None:
+        raise ValidationError(
+            "card: полная новая версия карточки допустима только при arbiter_verdict=BAD_SPEC")
+    # blocking_findings: структура проверяется всегда, когда находки присланы;
+    # обязательность — только в строгом режиме (attempt >= 2, карточка v2).
+    # До второй попытки и у legacy карточек rework остаётся замечаниями remarks.
+    findings = _read_blocking_findings(payload.get("blocking_findings"))
+    if findings and verdict != "rework":
+        raise ValidationError(
+            "blocking_findings: структурированные находки допустимы только при verdict=rework")
+    if verdict == "rework" and freeze_applies(card, attempt) and not findings:
+        raise ValidationError(
+            "rework: со второй попытки у proposal v2-карточки (claim-freeze) rework обязан "
+            "нести непустой список blocking_findings {id, file, symptom, failing_check, "
+            "required_fix}; rework без единого finding невалиден")
     return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues,
-            "unavailable_commits": unavailable, "remarks": remarks}
+            "unavailable_commits": unavailable, "remarks": remarks,
+            "arbiter_verdict": arbiter_verdict, "blocking_findings": findings}
 
 
 def read_executor_feedback(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
@@ -1245,6 +1380,30 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
     _check_card(payload, card, attempt)
     return _read_resolution(payload, card, revisions_used=revisions_used,
                             mission_criteria=mission_criteria, sibling_cards=sibling_cards)
+
+
+def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
+                          mission_criteria: list[dict[str, str]] | None = None,
+                          sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Новая версия карточки по вердикту Arbiter BAD_SPEC.
+
+    Те же правила, что у resolution revise_card: бюджет ревизий на карточку
+    (MAX_CARD_REVISIONS) общий с feedback/clarification путями — process
+    передаёт сюда суммарное число прежних ревизий — а карточка v2 проверяется
+    на покрытии критериев всей миссии. Сам вердикт BAD_SPEC попытка не тратит:
+    исполнитель переделывает карточку по новой спеке с тем же номером.
+    """
+    if revisions_used >= MAX_CARD_REVISIONS:
+        raise ValidationError(
+            f"arbiter_verdict: карточка {card['id']} уже ревизилась ({revisions_used} из "
+            f"{MAX_CARD_REVISIONS}); BAD_SPEC с ревизией запрещён — вынесите "
+            "UPHOLD_EXECUTOR или UPHOLD_AUDITOR")
+    if payload.get("card") is None:
+        raise ValidationError(
+            "card: BAD_SPEC обязан вернуть полную новую версию карточки")
+    revised = _read_revised_card(payload["card"], card)
+    _require_revision_coverage(revised, list(sibling_cards or [card]), mission_criteria)
+    return revised
 
 
 def _read_fix_cards(raw: Any, remarks: list[str], existing_ids: list[str],

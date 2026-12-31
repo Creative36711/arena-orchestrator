@@ -169,6 +169,20 @@ def is_bootstrap(view: dict[str, Any]) -> bool:
     return bool(view["mission"].get("bootstrap"))
 
 
+def is_arbiter_step(view: dict[str, Any]) -> bool:
+    """Шаг Arbiter: стадия AUDITOR, но проверяемый результат — прошлой попытки.
+
+    Обычный шаг аудитора всегда проверяет результат той же попытки, что стоит
+    на шаге; шаг Arbiter открывается после спора (blocking dispute feedback)
+    и судит результат предыдущей попытки, поэтому его ``audited_step_id``
+    ведёт на результат с меньшим номером попытки. Других auditor-шагов с таким
+    расхождением нет (clarification переаудитит тот же результат с тем же
+    номером попытки), и маркер не требует новых полей во view.
+    """
+    result = view.get("result")
+    return bool(result) and result.get("attempt") != view["step"]["attempt"]
+
+
 def decide(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     """Проверить ответ на текущий шаг и определить переход."""
     if is_parallel(view):
@@ -189,11 +203,12 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
     if step["stage"] == EXECUTOR:
         return answers.executor_template(envelope, record["card"])
     if step["stage"] == AUDITOR:
-        return answers.auditor_template(envelope, record["card"], _ids(record["remarks"]),
-                                        _ids(split_issues(view)[0]), concerns=possible_concerns(view),
-                                        compare=bool(commits_to_compare(view)),
-                                        compared_shas=[item["sha"] for item in commits_to_compare(view)],
-                                        include_compared=is_parallel(view))
+        template = answers.arbiter_template if is_arbiter_step(view) else answers.auditor_template
+        return template(envelope, record["card"], _ids(record["remarks"]),
+                        _ids(split_issues(view)[0]), concerns=possible_concerns(view),
+                        compare=bool(commits_to_compare(view)),
+                        compared_shas=[item["sha"] for item in commits_to_compare(view)],
+                        include_compared=is_parallel(view))
     if step["stage"] == CLARIFICATION:
         return answers.clarification_template(envelope)
     if step["stage"] == FEEDBACK:
@@ -243,15 +258,57 @@ def _pending_feedback(record: dict[str, Any]) -> dict[str, Any] | None:
                  if item.get("status") == "pending"), None)
 
 
+def _pending_dispute(record: dict[str, Any], attempt: int) -> dict[str, Any] | None:
+    """Блокирующий спор исполнителя именно этой попытки, ещё никем не решённый."""
+    return next((item for item in reversed(record.get("feedbacks") or [])
+                 if item.get("status") == "pending" and item.get("kind") == "dispute"
+                 and item.get("attempt") == attempt), None)
+
+
+def _disputed_result(view: dict[str, Any], card: dict[str, Any],
+                     before_attempt: int) -> tuple[str, int] | None:
+    """Шаг исполнителя и попытка оспариваемого результата карточки.
+
+    Спор подаётся вместо результата текущей попытки, поэтому оспаривается
+    последний принятый результат карточки раньше неё. Список
+    ``executor_results`` во view несёт step_id только кодовых результатов
+    (у текстовых SHA нет) — для текстовой карточки указатель недоступен,
+    и спор там идёт прежним путём Reviewer (см. _decide_executor_feedback).
+    """
+    candidates = [item for item in view.get("executor_results") or []
+                  if item["card_id"] == card["id"] and item["attempt"] < before_attempt]
+    if not candidates:
+        return None
+    latest = max(candidates, key=lambda item: item["attempt"])
+    return latest["step_id"], latest["attempt"]
+
+
 def _decide_executor_feedback(view: dict[str, Any], payload: dict[str, Any], *,
                               parallel: bool = False) -> Transition:
     """Feedback вместо результата: блокирующий открывает шаг Reviewer,
-    неблокирующий — просто запись, и исполнитель продолжает ту же попытку."""
+    неблокирующий — просто запись, и исполнитель продолжает ту же попытку.
+
+    Исключение строгого режима claim-freeze: блокирующий спор (kind=dispute)
+    со второй попытки у кодовой proposal v2-карточки открывает шаг Arbiter
+    (стадия AUDITOR по оспариваемому результату прошлой попытки), а не шаг
+    Reviewer. Спор этот результат и попытку не тратит: шаг Arbiter судит его
+    задним числом, и вердикт уже решает, что с ним делать. Текстовый dispute
+    и спор до второй попытки идут прежним путём Reviewer.
+    """
     step, record = view["step"], view["current"]
     card = record["card"]
     feedback = answers.read_executor_feedback(payload, card, step["attempt"])
     details = {"card_id": card["id"], "attempt": step["attempt"], "feedback": feedback}
     subject = {"card_index": _subject(view)} if parallel else {}
+    if feedback["blocking"] and feedback["kind"] == "dispute" \
+            and answers.freeze_applies(card, step["attempt"]) and card["code_change"]:
+        disputed = _disputed_result(view, card, step["attempt"])
+        if disputed is not None:
+            details["arbiter_dispute"] = True
+            details["disputed_attempt"] = disputed[1]
+            return Transition(event="executor_feedback_applied", stage=AUDITOR,
+                              details=details, attempt=step["attempt"],
+                              audited_step_id=disputed[0], **subject)
     if feedback["blocking"]:
         return Transition(event="executor_feedback_applied", stage=FEEDBACK, details=details,
                           audited_step_id=step["id"], **subject)
@@ -429,7 +486,107 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     )
 
 
+def _arbiter_revisions_used(record: dict[str, Any]) -> int:
+    """Ревизии карточки для бюджета BAD_SPEC: прежние revise_card плюс прежние BAD_SPEC.
+
+    Replay считает revisions только по шагам clarification/feedback, а BAD_SPEC
+    Arbiter приходит auditor-формой и в replay выглядит как clarification без
+    ответа; такие записи в карточке — ровно прежние BAD_SPEC этой карточки
+    (настоящее разъяснение к моменту Arbiter всегда уже отвечено).
+    """
+    unanswered = sum(1 for item in record.get("clarifications") or [] if item.get("answer") is None)
+    return int(record.get("revisions", 0)) + unanswered
+
+
+def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: bool) -> Transition:
+    """Вердикт Arbiter по спору Executor<->Auditor (шаг после блокирующего dispute).
+
+    Форма ответа — auditor_result с arbiter_verdict (см. answers): UPHOLD_EXECUTOR
+    идёт как pass (карточка принята по оспариваемому результату), UPHOLD_AUDITOR
+    как rework (исполнитель переделывает ту же попытку — спор её не тратил),
+    BAD_SPEC как clarification с полной новой версией карточки (revise_card,
+    попытка тоже не тратится). События pass/rework — те же auditor_* (store по
+    ним регистрирует миноры и в параллели открывает готовые карточки), детали
+    несут arbiter_verdict и текст спора.
+    """
+    step, record, result = view["step"], view["current"], view["result"]
+    card = record["card"]
+    dispute = _pending_dispute(record, step["attempt"])
+    if dispute is None:
+        raise ValidationError(
+            "arbiter_verdict: на шаге Arbiter нет ожидающего спора исполнителя "
+            f"(blocking dispute feedback попытки {step['attempt']})")
+    audit = answers.read_auditor_result(
+        payload, card, step["attempt"], audited_sha=result["sha"],
+        remark_ids=_ids(record["remarks"]), open_issues=view["open_issues"],
+        concerns=possible_concerns(view),
+        rejected_shas=[item["sha"] for item in commits_to_compare(view)],
+        already_closed_issues=_shown_closed_issues(view) if parallel else (),
+        prompt_rejected_shas=view.get("prompt_rejected_shas") if parallel else None,
+    )
+    details = {"card_id": card["id"], "attempt": step["attempt"],
+               "audited_step_id": step["audited_step_id"], "sha": result["sha"],
+               "arbiter": True, "arbiter_verdict": audit["arbiter_verdict"],
+               "dispute": dispute["message"], "disputed_attempt": result["attempt"]}
+    if audit.get("blocking_findings"):
+        details["blocking_findings"] = audit["blocking_findings"]
+    common = {"details": details, "warning": _audit_warning(view, audit),
+              "opened_issues": audit["critical"], "closed_issues": audit["resolved_issues"]}
+    if parallel:
+        common["card_index"] = _subject(view)
+
+    if audit["verdict"] == "pass":
+        if parallel:
+            others_done = all(item["accepted"] is not None
+                              for item in view["cards"] if item is not record)
+            if others_done:
+                return Transition(event="auditor_pass", stage=FINAL,
+                                  minor_remarks=audit["remarks"], **common)
+            return Transition(event="auditor_pass", stage=EXECUTOR,
+                              minor_remarks=audit["remarks"], **common)
+        if record["number"] < record["total"]:
+            return Transition(event="auditor_pass", stage=EXECUTOR,
+                              card_index=record["number"], attempt=1,
+                              clarifications_used=0, minor_remarks=audit["remarks"], **common)
+        return Transition(event="auditor_pass", stage=FINAL,
+                          minor_remarks=audit["remarks"], **common)
+
+    if audit["verdict"] == "rework":
+        # Спор попытку не тратил: исполнитель переделывает эту же попытку.
+        return Transition(event="auditor_rework", stage=EXECUTOR,
+                          attempt=step["attempt"], **common)
+
+    # BAD_SPEC: спека карточки плоха — ревизия без траты попытки.
+    revised = answers.read_arbiter_revision(
+        payload, card, revisions_used=_arbiter_revisions_used(record), **_coverage_context(view))
+    details["card"] = revised
+    details["basis"] = payload["clarification_question"]
+    return Transition(event="arbiter_bad_spec", stage=EXECUTOR,
+                      attempt=step["attempt"], revised_card=revised, **common)
+
+
+def _require_arbiter_routing(view: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Шаг Arbiter принимает только arbiter-ответ; обычный аудит — только обычный.
+
+    Маркер шага — is_arbiter_step; форма ответа — поле arbiter_verdict. Их
+    расхождение отклоняется здесь, до разбора ответа, чтобы ни обычный rework
+    не решил спор молча, ни вердикт Arbiter не проскочил мимо спора.
+    """
+    if is_arbiter_step(view):
+        if payload.get("arbiter_verdict") is None:
+            raise ValidationError(
+                "arbiter_verdict: это шаг Arbiter (спор Executor<->Auditor): ответ обязан "
+                "нести arbiter_verdict — UPHOLD_EXECUTOR, UPHOLD_AUDITOR или BAD_SPEC")
+    elif payload.get("arbiter_verdict") is not None:
+        raise ValidationError(
+            "arbiter_verdict: вердикт Arbiter допустим только на шаге Arbiter "
+            "(после блокирующего dispute исполнителя со второй попытки)")
+
+
 def _decide_auditor(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    _require_arbiter_routing(view, payload)
+    if is_arbiter_step(view):
+        return _decide_arbiter(view, payload, parallel=False)
     step, record, result = view["step"], view["current"], view["result"]
     card = record["card"]
     audit = answers.read_auditor_result(
@@ -441,6 +598,8 @@ def _decide_auditor(view: dict[str, Any], payload: dict[str, Any]) -> Transition
                "audited_step_id": step["audited_step_id"], "sha": result["sha"]}
     if audit["unavailable_commits"]:
         details["unavailable_commits"] = audit["unavailable_commits"]
+    if audit.get("blocking_findings"):
+        details["blocking_findings"] = audit["blocking_findings"]
     # Общее для всех вердиктов: без pass список закрытых проблем всегда пуст.
     common = {"event": f"auditor_{audit['verdict']}", "details": details, "warning": _audit_warning(view, audit),
               "opened_issues": audit["critical"], "closed_issues": audit["resolved_issues"]}
@@ -629,6 +788,9 @@ def _decide_executor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
 
 
 def _decide_auditor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
+    _require_arbiter_routing(view, payload)
+    if is_arbiter_step(view):
+        return _decide_arbiter(view, payload, parallel=True)
     step, record, result = view["step"], view["current"], view["result"]
     card = record["card"]
     audit = answers.read_auditor_result(
@@ -642,6 +804,8 @@ def _decide_auditor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> T
                "audited_step_id": step["audited_step_id"], "sha": result["sha"]}
     if audit["unavailable_commits"]:
         details["unavailable_commits"] = audit["unavailable_commits"]
+    if audit.get("blocking_findings"):
+        details["blocking_findings"] = audit["blocking_findings"]
     common = {"event": f"auditor_{audit['verdict']}", "details": details, "warning": _audit_warning(view, audit),
               "opened_issues": audit["critical"], "closed_issues": audit["resolved_issues"],
               "card_index": _subject(view)}

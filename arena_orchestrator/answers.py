@@ -86,16 +86,6 @@ def audit_checks(code_change: bool, concerns: str) -> bool:
     return code_change == (concerns != TEXT)
 
 
-def freeze_applies(card: dict[str, Any], attempt: int) -> bool:
-    """Строгий режим claim-freeze: попытка >= 2 у proposal v2-карточки.
-
-    Legacy-карточки v1 поля allowed_paths не имеют и живут по прежним
-    правилам: у них второй попытки хватает только claim-freeze lite (текст
-    промпта аудитора), а rework по-прежнему делается замечаниями remarks.
-    """
-    return attempt >= 2 and "allowed_paths" in card
-
-
 def answer_file_name(step_id: str) -> str:
     """Каноническое имя файла ответа шага (D-010): ``answer-<step_id>.json``.
 
@@ -899,8 +889,7 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
     summary = require_text(payload["summary"], "summary")
     if attempt >= 2:
         # Заморозка summary — для любой версии карточки со второй попытки:
-        # критерий 2 версии не делит. Строгий findings-гейт аудитора остаётся
-        # за freeze_applies (попытка >= 2 и proposal v2).
+        # критерий 2 версии не делит (как и findings-гейт аудитора ниже).
         _require_criteria_frozen(summary)
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
     if card["code_change"]:
@@ -1176,17 +1165,17 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
         raise ValidationError(
             "card: полная новая версия карточки допустима только при arbiter_verdict=BAD_SPEC")
     # blocking_findings: структура проверяется всегда, когда находки присланы;
-    # обязательность — только в строгом режиме (attempt >= 2, карточка v2).
-    # До второй попытки и у legacy карточек rework остаётся замечаниями remarks.
+    # обязательность — у любого rework (любая попытка, любая версия карточки,
+    # кодовая и текстовая): rework без единого finding невалиден.
     findings = _read_blocking_findings(payload.get("blocking_findings"))
     if findings and verdict != "rework":
         raise ValidationError(
             "blocking_findings: структурированные находки допустимы только при verdict=rework")
-    if verdict == "rework" and freeze_applies(card, attempt) and not findings:
+    if verdict == "rework" and not findings:
         raise ValidationError(
-            "rework: со второй попытки у proposal v2-карточки (claim-freeze) rework обязан "
-            "нести непустой список blocking_findings {id, file, symptom, failing_check, "
-            "required_fix}; rework без единого finding невалиден")
+            "rework: rework обязан нести непустой список blocking_findings "
+            "{id, file, symptom, failing_check, required_fix}; rework без единого "
+            "finding невалиден")
     return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues,
             "unavailable_commits": unavailable, "remarks": remarks,
             "arbiter_verdict": arbiter_verdict, "blocking_findings": findings}

@@ -20,7 +20,7 @@ import json
 from typing import Any, Callable, Iterable
 
 from . import process
-from .answers import CODE, TEXT, UNCLEAR, executor_feedback_template, freeze_applies
+from .answers import CODE, TEXT, UNCLEAR, executor_feedback_template
 from .feedback import CRITICAL, FEEDBACK_DATA_WARNING_EN, feedback_owner_action
 from .validation import MAX_INLINE_BASE64, MAX_INPUT_BYTES
 
@@ -396,15 +396,12 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
     ]
 
 
-def _findings_note(view: dict[str, Any]) -> str | None:
-    """Строгий режим аудитора со второй попытки (claim-freeze): rework обязан
-    нести структурированные blocking_findings. Раздел есть ровно тогда, когда
-    проверка их требует (freeze_applies), иначе промпт прежний байт-в-байт."""
-    attempt = view["step"]["attempt"]
-    if not freeze_applies(view["current"]["card"], attempt):
-        return None
+def _findings_note(view: dict[str, Any]) -> str:
+    """Rework аудитора обязан нести структурированные blocking_findings — у
+    любого rework (любая попытка, любая версия карточки). Раздел есть на
+    каждом шаге аудитора ровно потому, что проверка требует находок всегда."""
     return (
-        f"Blocking findings (claim-freeze regime — attempt {attempt} of a proposal v2 card):\n"
+        "Blocking findings:\n"
         '- a "rework" verdict must carry a non-empty "blocking_findings" list; a rework without a '
         "single finding is refused by validation.\n"
         '- each finding is an object {"id", "file", "symptom", "failing_check", "required_fix"}: a '

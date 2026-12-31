@@ -270,12 +270,14 @@ def _disputed_result(view: dict[str, Any], card: dict[str, Any],
     """Шаг исполнителя и попытка оспариваемого результата карточки.
 
     Спор подаётся вместо результата текущей попытки, поэтому оспаривается
-    последний принятый результат карточки раньше неё. Список
-    ``executor_results`` во view несёт step_id только кодовых результатов
-    (у текстовых SHA нет) — для текстовой карточки указатель недоступен,
-    и спор там идёт прежним путём Reviewer (см. _decide_executor_feedback).
+    последний результат карточки раньше неё. ``executor_result_steps`` во view
+    несёт step_id и кодовых, и текстовых результатов (у текстовых sha=None),
+    поэтому спор по текстовой карточке находит свой результат так же, как
+    по кодовой (см. _decide_executor_feedback); фолбэк на ``executor_results``
+    — для hand-built view без нового ключа.
     """
-    candidates = [item for item in view.get("executor_results") or []
+    candidates = [item for item in (view.get("executor_result_steps")
+                                     or view.get("executor_results") or [])
                   if item["card_id"] == card["id"] and item["attempt"] < before_attempt]
     if not candidates:
         return None
@@ -288,20 +290,20 @@ def _decide_executor_feedback(view: dict[str, Any], payload: dict[str, Any], *,
     """Feedback вместо результата: блокирующий открывает шаг Reviewer,
     неблокирующий — просто запись, и исполнитель продолжает ту же попытку.
 
-    Исключение строгого режима claim-freeze: блокирующий спор (kind=dispute)
-    со второй попытки у кодовой proposal v2-карточки открывает шаг Arbiter
+    Блокирующий спор (kind=dispute) со второй попытки открывает шаг Arbiter
     (стадия AUDITOR по оспариваемому результату прошлой попытки), а не шаг
-    Reviewer. Спор этот результат и попытку не тратит: шаг Arbiter судит его
-    задним числом, и вердикт уже решает, что с ним делать. Текстовый dispute
-    и спор до второй попытки идут прежним путём Reviewer.
+    Reviewer — для любой карточки: кодовой и текстовой, proposal v2 и legacy.
+    Открытие шага Arbiter спором попытку не тратит: шаг судит прошлый результат
+    задним числом, и вердикт уже решает, что с ним делать (UPHOLD_AUDITOR
+    спишет попытку спора как обычный rework — см. _decide_arbiter). Спор до
+    второй попытки или без прошлого результата идёт прежним путём Reviewer.
     """
     step, record = view["step"], view["current"]
     card = record["card"]
     feedback = answers.read_executor_feedback(payload, card, step["attempt"])
     details = {"card_id": card["id"], "attempt": step["attempt"], "feedback": feedback}
     subject = {"card_index": _subject(view)} if parallel else {}
-    if feedback["blocking"] and feedback["kind"] == "dispute" \
-            and answers.freeze_applies(card, step["attempt"]) and card["code_change"]:
+    if feedback["blocking"] and feedback["kind"] == "dispute" and step["attempt"] >= 2:
         disputed = _disputed_result(view, card, step["attempt"])
         if disputed is not None:
             details["arbiter_dispute"] = True

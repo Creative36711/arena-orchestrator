@@ -318,19 +318,22 @@ class TestBlockingFindings(StrictRegimeCase):
         self.executor_result()
         self.assertEqual(self.answer()["attempt"], 2)
 
-    def test_attempt1_rework_without_findings_still_applies(self):
-        # До второй попытки rework остаётся легаси-путём замечаний remarks.
+    def test_attempt1_rework_without_findings_refused(self):
+        # Findings обязательны у любого rework: без единого finding невалиден
+        # уже на попытке 1 (явный пустой список поверх harness-подмешивания).
         self.start_v2()
         self.executor_result()
-        self.assertTrue(self.apply(verdict="rework", remarks=["Дефект вывода"])["applied"])
-        self.assertEqual(self.stage(), "awaiting_executor")
+        self.assert_answer_refused(
+            self.answer(verdict="rework", remarks=["Дефект вывода"], blocking_findings=[]),
+            "blocking_findings", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_auditor")
 
     def test_attempt2_rework_without_findings_refused(self):
         # Негатив карточки: rework со второй попытки без единого finding невалиден.
         self.start_v2()
         self.reach_second_auditor()
         self.assert_answer_refused(
-            self.answer(verdict="rework", remarks=["Всё ещё дефект"]),
+            self.answer(verdict="rework", remarks=["Всё ещё дефект"], blocking_findings=[]),
             "blocking_findings", ValidationError)
         self.assertEqual(self.stage(), "awaiting_auditor")
 
@@ -369,12 +372,16 @@ class TestBlockingFindings(StrictRegimeCase):
         self.assert_answer_refused(
             self.answer(blocking_findings=[FINDING]), "только при verdict=rework", ValidationError)
 
-    def test_legacy_v1_attempt2_rework_keeps_remarks_path(self):
+    def test_legacy_v1_attempt2_rework_without_findings_refused(self):
+        # Findings обязательны и у legacy v1: версия карточки гейт не делит.
         self.start()
         self.apply()
         self.apply(verdict="rework", remarks=["Дефект"])
         self.apply()
-        self.assertTrue(self.apply(verdict="rework", remarks=["Всё ещё дефект"])["applied"])
+        self.assert_answer_refused(
+            self.answer(verdict="rework", remarks=["Всё ещё дефект"], blocking_findings=[]),
+            "blocking_findings", ValidationError)
+        self.assertEqual(self.stage(), "awaiting_auditor")
 
 
 class TestClaimFreezeStrict(StrictRegimeCase):
@@ -531,15 +538,21 @@ class TestArbiter(StrictRegimeCase):
         self.assertTrue(applied["applied"])
         self.assertEqual(self.stage(), "awaiting_feedback")
 
-    def test_text_card_dispute_goes_to_reviewer(self):
-        # У текстовой карточки во view нет step_id её результата: спор идёт
-        # прежним путём Reviewer, а не Arbiter (см. process._disputed_result).
+    def test_text_card_dispute_goes_to_arbiter(self):
+        # Спор по текстовой карточке со 2-й попытки — шаг Arbiter, как по кодовой:
+        # view отдаёт step_id и текстовых результатов (store._view), а критерий 3
+        # карточки по типу не делит (см. process._disputed_result).
         self.start_v2(code_change=False)
         self.apply()  # исполнитель, попытка 1 (текст)
         self.apply(verdict="rework", remarks=["Текст неполон"])
         applied = self.store.apply_result(self.dispute_payload())
         self.assertTrue(applied["applied"])
-        self.assertEqual(self.stage(), "awaiting_feedback")
+        self.assertEqual(self.stage(), "awaiting_auditor")
+        self.assertIn("Arbiter", self.store.next_prompt("proj-a"))
+        self.assertTrue(self.apply(arbiter_verdict="UPHOLD_EXECUTOR")["applied"])
+        self.assertEqual(self.stage(), "awaiting_final_acceptance")
+        self.assertTrue(self.apply()["applied"])
+        self.assertEqual(self.store.status("proj-a")["mission"]["status"], "completed")
 
 
 class TestArbiterParallel(StoreTestCase):

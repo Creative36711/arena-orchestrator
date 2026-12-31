@@ -2701,17 +2701,27 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
     issues = _load_issues(conn, mission["project_id"], lang=lang)
     label = _label_for_step(conn, mission["project_id"], step["id"])
     executor_results = []
+    executor_result_steps = []
     for row in conn.execute(
             "SELECT steps.id, steps.card_index, steps.attempt FROM steps"
             " JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ? ORDER BY steps.number",
             (mission["id"], process.EXECUTOR)):
         result = results.get(row["id"])
-        if result and result["sha"]:
-            executor_results.append({
-                "step_id": row["id"], "card_id": records[row["card_index"]]["card"]["id"],
-                "attempt": row["attempt"], "sha": result["sha"],
-            })
+        if not result:
+            continue
+        item = {
+            "step_id": row["id"], "card_id": records[row["card_index"]]["card"]["id"],
+            "attempt": row["attempt"], "sha": result["sha"],
+        }
+        # Шаги всех результатов исполнителя (кодовых и текстовых, sha у
+        # текстовых None) — для Arbiter: спору нужен step_id оспариваемого
+        # результата любой карточки. executor_results ниже остаётся списком
+        # только SHA-результатов: его семантику («есть кодовый результат»)
+        # пинят гейты B0 и дедупликация коммитов.
+        executor_result_steps.append(item)
+        if result["sha"]:
+            executor_results.append(item)
     return {
         "project": _project(conn, mission["project_id"]),
         "mission": {**{name: mission[name] for name in
@@ -2725,6 +2735,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index",
                                                "created_at", "number")},
         "executor_results": executor_results,
+        "executor_result_steps": executor_result_steps,
         "executor_answers": conn.execute(
             "SELECT COUNT(*) FROM steps JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ?", (mission["id"], process.EXECUTOR)).fetchone()[0],

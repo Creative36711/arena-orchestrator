@@ -61,9 +61,18 @@ def _fill_auditor(answer, prompt, verdict):
         return [{**item, "basis": "Проверено запуском"} for item in items] if verdict == "pass" else []
     checked = {"sha": re.search(r"Checked SHA: (\w+)", prompt).group(1)} if "sha" in answer else {}
     compared = {"unavailable_commits": []} if "unavailable_commits" in answer else {}
+    # Rework обязан нести непустой blocking_findings (любая попытка, любая
+    # карточка): подмешиваем один валидный finding по умолчанию; явный
+    # blocking_findings в changes у теста перекрывает его через update в fill().
+    findings = ([{"id": "finding-1", "file": "widget.py",
+                  "symptom": "Дефект в работе виджета",
+                  "failing_check": "аудиторская проверка результата",
+                  "required_fix": "Исправить дефект"}]
+                if verdict == "rework" else [])
     return {
         **checked,
         **compared,
+        "blocking_findings": findings,
         "verdict": verdict,
         "criteria_results": [{**item, "result": "met", "basis": "Тесты прошли"}
                              for item in answer["criteria_results"]],

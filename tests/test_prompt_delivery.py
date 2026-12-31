@@ -233,5 +233,45 @@ class TestPromptCheck(PromptDeliveryTestCase):
         self.refused("prompt", "--check-file", str(file), "--manifest", str(file))
 
 
+class TestVerifiedReception(PromptDeliveryTestCase):
+    """card-1 (stage4-recovery-v1): маршруты по месту агента, окна, запрет перепечатки, STOP с окном."""
+
+    def starter(self, card: str) -> str:
+        return card.split("Стартовая фраза для чата:\n", 1)[1].split("\nПолный технический промпт:", 1)[0]
+
+    def test_files_section_qualifies_routes_and_forbids_retyping(self):
+        self.prepare()
+        prompt = " ".join(self.prompt_text().split())
+        for phrase in ("Route by location", "readable in this environment", "--check-file <file>",
+                       "attached the prompt file", "offset/len", "no longer than 3000",
+                       "Do not re-type windows", "hand-build base64",
+                       "name the window", "file -> upload to shared storage -> download"):
+            self.assertIn(phrase, prompt)
+
+    def test_files_section_pull_and_drive_only_for_disk_channels(self):
+        self.prepare()
+        prompt = " ".join(self.prompt_text().split())
+        self.assertIn("only when the channel puts the file on disk without the model's involvement", prompt)
+
+    def test_starter_route_order_and_window_stop(self):
+        self.prepare()
+        starter = " ".join(self.starter(self.ok("handoff", "--project", "proj-a")).split())
+        order = [starter.index(marker) for marker in
+                 ("0) файл прикреплён", "1) файл напрямую", "2) через мост", "3) мост pull")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("offset/len", starter)
+        self.assertIn("не длиннее 3000", starter)
+        self.assertIn("Окна не перепечатывай в файлы и не собирай base64 вручную", starter)
+        self.assertIn("назови номер окна", starter)
+        self.assertIn("фактическом несовпадении", starter)
+
+    def test_direct_card_has_no_recipe(self):
+        self.prepare(bridge=False)
+        self.ok("project-set", "--project", "proj-a", "--access-mode", "direct")
+        starter = self.starter(self.ok("handoff", "--project", "proj-a"))
+        self.assertNotIn("offset/len", starter)
+        self.assertNotIn("STOP", starter)
+
+
 if __name__ == "__main__":
     unittest.main()

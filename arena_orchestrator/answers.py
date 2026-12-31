@@ -896,7 +896,7 @@ def _require_criteria_frozen(summary: str) -> None:
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
                  {"sha", "branch", "pushed", "result_text", "tool_feedback",
-                  "checks_run", "checks_seconds"}, "executor_result")
+                  "checks_run", "checks_seconds", "skill_candidates"}, "executor_result")
     _check_card(payload, card, attempt)
     summary = require_text(payload["summary"], "summary")
     if attempt >= 2:
@@ -916,13 +916,16 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
         }
         _require_files_changed_allowed(files, card)
         result.update(_read_checks(payload))
+        result["skill_candidates"] = _read_skill_candidates(payload.get("skill_candidates"))
         return result
     _require_absent(payload, ("sha", "branch", "pushed"),
                     "карточка не меняет код, поэтому поле должно отсутствовать или быть null")
     if files:
         raise ValidationError("files_changed: карточка не меняет код, список должен быть пустым")
     require_text(payload.get("result_text"), "result_text")
-    return {"sha": None, "branch": None, "pushed": None, **_read_checks(payload)}
+    return {"sha": None, "branch": None, "pushed": None,
+            "skill_candidates": _read_skill_candidates(payload.get("skill_candidates")),
+            **_read_checks(payload)}
 
 
 def _read_checks(payload: dict[str, Any]) -> dict[str, Any]:
@@ -944,6 +947,40 @@ def _read_checks(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValidationError("checks_seconds: значение не может быть отрицательным")
         checks["checks_seconds"] = value
     return checks
+
+
+def _read_skill_candidates(raw: Any) -> list[dict[str, Any]]:
+    """Необязательное поле executor_result: кандидаты в скиллы (Этап 4, card-2).
+
+    skill_candidates — список объектов {slug, why, commands}. Отсутствие поля
+    или null возвращает пустой список. Каждый кандидат должен содержать slug
+    (идентификатор скилла), why (обоснование) и commands (непустой список команд).
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValidationError("skill_candidates: ожидается список объектов {slug, why, commands}")
+    candidates = []
+    seen_slugs = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValidationError(f"skill_candidates[{i}]: ожидается объект {{slug, why, commands}}")
+        slug = item.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            raise ValidationError(f"skill_candidates[{i}].slug: ожидается непустая строка")
+        slug = slug.strip()
+        if slug in seen_slugs:
+            raise ValidationError(f"skill_candidates: дубликат slug {slug!r}")
+        seen_slugs.add(slug)
+        why = item.get("why")
+        if not isinstance(why, str) or not why.strip():
+            raise ValidationError(f"skill_candidates[{i}].why: ожидается непустая строка")
+        commands = item.get("commands")
+        if not isinstance(commands, list) or not commands:
+            raise ValidationError(f"skill_candidates[{i}].commands: ожидается непустой список команд")
+        commands = [require_text(cmd, f"skill_candidates[{i}].commands[]") for cmd in commands]
+        candidates.append({"slug": slug, "why": why.strip(), "commands": commands})
+    return candidates
 
 
 def _require_files_changed_allowed(files: list[str], card: dict[str, Any]) -> None:

@@ -217,6 +217,121 @@ class Store:
         with self._read() as conn:
             return _project_roles(conn, project_id)
 
+    # --- skills inbox (Этап 4, card-2) ----------------------------------------------------
+
+    def add_skill_candidate(self, project_id: str, slug: str, mission_id: str, step_id: str,
+                            why: str, commands: list[str]) -> dict[str, Any]:
+        """Добавить кандидата в скиллы из ответа агента (Этап 4, card-2).
+
+        skill_candidates — inbox предложений скиллов из ответов агентов. Один slug
+        может быть предложен в разных миссиях; при 2+ разных миссиях для одного slug
+        skills-inbox показывает DUE.
+        """
+        slug = require_id(slug, "slug")
+        why = require_text(why, "why")
+        if not isinstance(commands, list) or not commands:
+            raise ValidationError("commands: ожидается непустой список команд")
+        commands = [require_text(cmd, "commands[]") for cmd in commands]
+        with self._write() as conn:
+            _project(conn, project_id)
+            # step_id уже привязан к миссии через FK, поэтому mission_id проверяем
+            # только для согласованности с step_id
+            step = _step(conn, step_id)
+            if step is None:
+                raise ValidationError(f"step: шага {step_id} не существует.")
+            if step["mission_id"] != mission_id:
+                raise ValidationError(
+                    f"step: шаг {step_id} принадлежит миссии {step['mission_id']}, "
+                    f"а не {mission_id}.")
+            existing = conn.execute(
+                "SELECT slug FROM skill_candidates WHERE project_id = ? AND slug = ? AND mission_id = ?",
+                (project_id, slug, mission_id)).fetchone()
+            if existing:
+                raise ValidationError(f"skill_candidates: кандидат {slug!r} уже предложен в миссии {mission_id}")
+            conn.execute(
+                "INSERT INTO skill_candidates (project_id, slug, mission_id, step_id, why, commands, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project_id, slug, mission_id, step_id, why, json.dumps(commands, ensure_ascii=False), now()))
+            _add_event(conn, project_id, mission_id, "skill_candidate_added",
+                       details={"slug": slug, "step_id": step_id})
+            return {"slug": slug, "mission_id": mission_id, "why": why, "commands": commands}
+
+    def skills_inbox(self, project_id: str) -> list[dict[str, Any]]:
+        """Список кандидатов в скиллы с информацией о миссиях и флагом DUE.
+
+        DUE показывается ровно при 2 и более разных миссиях для одного slug.
+        """
+        with self._read() as conn:
+            _project(conn, project_id)
+            rows = conn.execute(
+                "SELECT slug, COUNT(DISTINCT mission_id) AS mission_count,"
+                " GROUP_CONCAT(DISTINCT mission_id) AS mission_ids,"
+                " MAX(created_at) AS last_seen"
+                " FROM skill_candidates WHERE project_id = ?"
+                " GROUP BY slug ORDER BY mission_count DESC, slug",
+                (project_id,)).fetchall()
+            result = []
+            for row in rows:
+                mission_ids = [m for m in row["mission_ids"].split(",") if m]
+                candidates = conn.execute(
+                    "SELECT mission_id, step_id, why, commands, created_at FROM skill_candidates"
+                    " WHERE project_id = ? AND slug = ? ORDER BY created_at",
+                    (project_id, row["slug"])).fetchall()
+                result.append({
+                    "slug": row["slug"],
+                    "mission_count": row["mission_count"],
+                    "mission_ids": mission_ids,
+                    "due": row["mission_count"] >= 2,
+                    "last_seen": row["last_seen"],
+                    "candidates": [
+                        {"mission_id": c["mission_id"], "step_id": c["step_id"], "why": c["why"],
+                         "commands": json.loads(c["commands"]), "created_at": c["created_at"]}
+                        for c in candidates
+                    ],
+                })
+            return result
+
+    def promote_skill(self, project_id: str, slug: str, skill_md: str, verify_command: str) -> dict[str, Any]:
+        """Продвинуть кандидата в активные скиллы с SKILL.md и verify-командой.
+
+        Активных скиллов не более 15. SKILL.md должен содержать front-matter и verify-command.
+        """
+        slug = require_id(slug, "slug")
+        skill_md = require_text(skill_md, "skill_md")
+        verify_command = require_text(verify_command, "verify_command")
+        _validate_skill_md(skill_md, verify_command)
+        with self._write() as conn:
+            _project(conn, project_id)
+            active_count = conn.execute(
+                "SELECT COUNT(*) FROM skills WHERE project_id = ?", (project_id,)).fetchone()[0]
+            if active_count >= 15:
+                raise ValidationError(f"skills: достигнуто ограничение 15 активных скиллов")
+            existing = conn.execute(
+                "SELECT slug FROM skills WHERE project_id = ? AND slug = ?", (project_id, slug)).fetchone()
+            if existing:
+                raise ValidationError(f"skills: скилл {slug!r} уже активен")
+            candidate = conn.execute(
+                "SELECT slug FROM skill_candidates WHERE project_id = ? AND slug = ?",
+                (project_id, slug)).fetchone()
+            if not candidate:
+                raise ValidationError(f"skills: кандидат {slug!r} не найден в inbox")
+            conn.execute(
+                "INSERT INTO skills (project_id, slug, skill_md, verify_command, promoted_at) VALUES (?, ?, ?, ?, ?)",
+                (project_id, slug, skill_md, verify_command, now()))
+            _add_event(conn, project_id, None, "skill_promoted",
+                       details={"slug": slug, "verify_command": verify_command})
+            return {"slug": slug, "skill_md": skill_md, "verify_command": verify_command, "promoted": True}
+
+    def list_skills(self, project_id: str) -> list[dict[str, Any]]:
+        """Список активных скиллов проекта."""
+        with self._read() as conn:
+            _project(conn, project_id)
+            rows = conn.execute(
+                "SELECT slug, skill_md, verify_command, promoted_at FROM skills"
+                " WHERE project_id = ? ORDER BY promoted_at, slug",
+                (project_id,)).fetchall()
+            return [dict(row) for row in rows]
+
     def set_project_pc_context(self, project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Задать или снять поля контекста ПК проекта одной явной операцией.
 
@@ -1413,6 +1528,10 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         registered_minors = _register_minors(conn, view, transition.minor_remarks)
     if transition.event == "final_acceptance_applied":
         _apply_minor_dispositions(conn, view, transition.details.get("minor_dispositions", []))
+    # Этап 4, card-2: skill_candidates из ответа исполнителя сохраняются в inbox.
+    if transition.event == "executor_result_applied" and transition.details.get("skill_candidates"):
+        _save_skill_candidates(conn, project_id, mission_id, step["id"],
+                               transition.details["skill_candidates"])
 
     if process.is_parallel(view):
         return _advance_parallel(conn, view, transition, opened, actually_closed, already_closed,
@@ -2266,6 +2385,57 @@ def _project_roles(conn: sqlite3.Connection, project_id: str) -> list[dict[str, 
     return roles
 
 
+def _save_skill_candidates(conn: sqlite3.Connection, project_id: str, mission_id: str,
+                           step_id: str, candidates: list[dict[str, Any]]) -> None:
+    """Сохранить skill_candidates из ответа исполнителя в inbox (Этап 4, card-2)."""
+    for candidate in candidates:
+        existing = conn.execute(
+            "SELECT slug FROM skill_candidates WHERE project_id = ? AND slug = ? AND mission_id = ?",
+            (project_id, candidate["slug"], mission_id)).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO skill_candidates (project_id, slug, mission_id, step_id, why, commands, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project_id, candidate["slug"], mission_id, step_id, candidate["why"],
+                 json.dumps(candidate["commands"], ensure_ascii=False), now()))
+
+
+def _validate_skill_md(skill_md: str, verify_command: str) -> None:
+    """Проверить формат SKILL.md: front-matter и verify-command (Этап 4, card-2).
+
+    SKILL.md должен содержать:
+    - front-matter с полями slug, title, description (между ---)
+    - раздел с verify-командой (строка, начинающаяся с verify_command)
+    """
+    if not skill_md.strip():
+        raise ValidationError("skill_md: документ не может быть пустым")
+    lines = skill_md.split("\n")
+    # Проверка front-matter
+    if not lines or lines[0].strip() != "---":
+        raise ValidationError("skill_md: отсутствует front-matter (должен начинаться с ---)")
+    front_matter_end = None
+    for i, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            front_matter_end = i
+            break
+    if front_matter_end is None:
+        raise ValidationError("skill_md: front-matter не закрыт (ожидается вторая ---)")
+    front_matter_lines = lines[1:front_matter_end]
+    required_fields = {"slug", "title", "description"}
+    found_fields = set()
+    for line in front_matter_lines:
+        for field in required_fields:
+            if line.startswith(f"{field}:"):
+                found_fields.add(field)
+                break
+    missing = required_fields - found_fields
+    if missing:
+        raise ValidationError(f"skill_md: front-matter отсутствует обязательные поля: {', '.join(sorted(missing))}")
+    # Проверка verify-команды
+    if verify_command not in skill_md:
+        raise ValidationError(f"skill_md: verify-команда {verify_command!r} не найдена в документе")
+
+
 def _is_bridge_project(project: dict[str, Any]) -> bool:
     """Bridge-режим проекта (D-010): доступ к ПК владельца — только через мост."""
     return str(project.get("access_mode") or "").strip().casefold() == "through the bridge"
@@ -2297,6 +2467,13 @@ def _check_answer_filename(conn: sqlite3.Connection, step: sqlite3.Row, answer_f
 def _step(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
 
+
+def _mission(conn: sqlite3.Connection, mission_id: str) -> sqlite3.Row:
+    """Проверить существование миссии и вернуть её запись."""
+    row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+    if row is None:
+        raise ValidationError(f"mission: миссии {mission_id} не существует.")
+    return row
 
 
 def _record_prompt_issued(conn: sqlite3.Connection, step: sqlite3.Row) -> None:

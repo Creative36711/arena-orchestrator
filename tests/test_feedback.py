@@ -130,6 +130,10 @@ class TestFeedbackFormatAndCompatibility(FeedbackTestCase):
                 answer["tool_feedback"] = [observation("critical", concerns="unclear")]
                 if answer["type"] == "auditor_result":
                     answer.update(verdict="rework", remarks=["Старая миссия требует доработки"],
+                                  blocking_findings=[{"id": "finding-1", "file": "widget.py",
+                                                      "symptom": "Дефект в старой миссии",
+                                                      "failing_check": "аудиторская проверка",
+                                                      "required_fix": "Исправить дефект"}],
                                   resolved_remarks=[], resolved_security_issues=[])
                 identifier = store.apply_result(answer)["tool_feedback"][0]
                 record = store.feedback_record(project, identifier)

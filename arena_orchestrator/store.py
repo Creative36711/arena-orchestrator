@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import uuid
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any, Iterable
 
 from . import process
 from .answers import (BOTH, CODE, TEXT, UNCLEAR, answer_file_name, audit_checks, fingerprint,
-                      read_envelope, require_criterion_coverage)
+                      read_envelope, require_criterion_coverage, require_disjoint_allowed_paths)
 from .database import BUSY_TIMEOUT_MS, now, transaction
 from .errors import StateError, ValidationError
 from .feedback import (CRITICAL, FEEDBACK_DATA_WARNING, FEEDBACK_STATUSES, TRIAGE_DECISIONS, WISH, feedback_id,
@@ -1005,15 +1006,27 @@ class Store:
         """
         with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
-            text = build_prompt(self._prompt_view(conn, mission, step))
+            if _is_parallel(mission) and step["stage"] == process.EXECUTOR:
+                _require_clean_git_tree(
+                    _project(conn, project_id).get("repo_folder"),
+                    f"Старт карточки {_step_card_id(mission, step)} параллельной миссии")
+            text = build_prompt(self._prompt_view(conn, mission, step, issued=True))
             _record_prompt_issued(conn, step)
             return text
 
     def _prompt_view(self, conn: sqlite3.Connection, mission: sqlite3.Row,
-                     step: sqlite3.Row) -> dict[str, Any]:
-        """Данные промпта для ``build_prompt``: общая часть показа и выдачи."""
+                     step: sqlite3.Row, *, issued: bool = False) -> dict[str, Any]:
+        """Данные промпта для ``build_prompt``: общая часть показа и выдачи.
+
+        ``issued=True`` — промпт выдаётся (``issue_prompt``/``handoff_prompt``):
+        гейт репетиции B0 добавляется в view как ``start_blockers`` (показывает
+        промпт это или выдаёт — решает mocks.md note 2/6 ниже в prompts.py;
+        показ ``next_prompt`` в журнал не пишет, но причину запрета старта
+        показывает так же).
+        """
         view = _view(conn, mission, step, lang=PROMPT_LANG)
         view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+        _append_start_blockers(view, issued=issued)
         return view
 
     def handoff_prompt(self, project_id: str, *, step_id: str | None = None,
@@ -1027,8 +1040,13 @@ class Store:
         """
         with self._write() as conn:
             mission, step = self._resolve_open_step(conn, project_id, step_id, card_id)
+            if _is_parallel(mission) and step["stage"] == process.EXECUTOR:
+                _require_clean_git_tree(
+                    _project(conn, project_id).get("repo_folder"),
+                    f"Старт карточки {_step_card_id(mission, step)} параллельной миссии")
             view = _view(conn, mission, step, lang=PROMPT_LANG)
             view["answer_file_path"] = self._answer_file_path(view["project"], step["id"])
+            _append_start_blockers(view, issued=True)
             text = build_prompt(view)
             _record_prompt_issued(conn, step)
             label = view.get("session_label")
@@ -1248,6 +1266,25 @@ def _has_executor_answer(conn: sqlite3.Connection, mission_id: str) -> bool:
         (mission_id, process.EXECUTOR)).fetchone() is not None
 
 
+def _cards_with_fix_cards(conn: sqlite3.Connection, mission_id: str,
+                          fix_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """cards_json принятого плана плюс fix-карточки возврата (D-016) в хвост.
+
+    Покрытие замечаний проверено на валидации ответа; здесь второй барьер:
+    id обязаны оставаться уникальными, а ``covers_remarks`` в хранение не
+    попадает (остаётся в деталях события final_return_applied).
+    """
+    row = conn.execute("SELECT cards_json FROM missions WHERE id = ?", (mission_id,)).fetchone()
+    cards = json.loads(row["cards_json"] or "[]")
+    ids = {card["id"] for card in cards}
+    for fix in fix_cards:
+        if fix["id"] in ids:
+            raise ValidationError(f"fix_cards: карточка {fix['id']} уже есть в принятом плане")
+        ids.add(fix["id"])
+        cards.append({key: value for key, value in fix.items() if key != "covers_remarks"})
+    return cards
+
+
 def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> list[dict[str, Any]]:
     """cards_json с одной заменённой карточкой (resolution revise_card).
 
@@ -1259,6 +1296,10 @@ def _cards_with_revision(view: dict[str, Any], revised_card: dict[str, Any]) -> 
     cards = [revised_card if record["card"]["id"] == revised_card["id"] else record["card"]
              for record in view["cards"]]
     require_criterion_coverage(cards, view["mission"].get("criteria"))
+    # Ревизия не должна молча вернуть в параллельный план пересечение
+    # allowed_paths одновременно готовых карточек (D-014).
+    if _is_parallel(view["mission"]):
+        require_disjoint_allowed_paths(cards)
     return cards
 
 
@@ -1338,6 +1379,12 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         # уже несёт version+1); остальные и цель миссии не трогаются.
         changes["cards_json"] = json.dumps(
             _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
+    elif transition.fix_cards:
+        # D-016: fix-карточки дописываются в конец принятого плана; принятые
+        # карточки не меняются. covers_remarks хранится только в событии
+        # перехода, в cards_json карточка — обычная карточка плана.
+        changes["cards_json"] = json.dumps(
+            _cards_with_fix_cards(conn, mission_id, transition.fix_cards), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1386,6 +1433,39 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     }
 
 
+def _require_clean_git_tree(folder: str | None, what: str) -> None:
+    """Отказ старта/синхронизации параллельной карточки при грязном дереве (D-014).
+
+    Проверяется только заданная папка репозитория проекта на этой машине:
+    нет папки, нет git или папка не рабочее дерево — проверять нечего (прежнее
+    поведение). Непустой ``git status --porcelain`` — отказ с именованием
+    файлов; force checkout/clean/reset программа не выполняет никогда —
+    владелец сам приводит дерево в порядок и повторяет действие.
+    """
+    if not folder or not Path(folder).is_dir():
+        return
+    try:
+        probe = subprocess.run(["git", "-C", folder, "rev-parse", "--is-inside-work-tree"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=30, check=False)
+        if probe.returncode != 0 or probe.stdout.strip() != "true":
+            return
+        shown = subprocess.run(["git", "-C", folder, "status", "--porcelain"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if shown.returncode != 0:
+        return
+    lines = [line for line in shown.stdout.splitlines() if line.strip()]
+    if lines:
+        raise ValidationError(
+            f"{what}: дерево {folder} не чистое (git status --porcelain):\n"
+            + "\n".join(lines)
+            + "\nПриведите дерево в порядок вручную и повторите: программа "
+              "force checkout/clean/reset не выполняет и чужие правки не трогает.")
+
+
 def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition: Transition,
                         opened: list[str], actually_closed: list[str], already_closed: list[str],
                         feedback_links: list[dict[str, str | None]],
@@ -1414,6 +1494,11 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
     elif transition.revised_card:
         changes["cards_json"] = json.dumps(
             _cards_with_revision(view, transition.revised_card), ensure_ascii=False)
+    elif transition.fix_cards:
+        # D-016 (параллельная ветка): fix-карточки дописываются в хвост плана;
+        # принятые карточки и их интегрированные результаты не меняются.
+        changes["cards_json"] = json.dumps(
+            _cards_with_fix_cards(conn, mission_id, transition.fix_cards), ensure_ascii=False)
     _update_mission(conn, mission_id, **{
         name: value for name, value in changes.items() if value is not None or name == "phase_id"
     })
@@ -1429,16 +1514,24 @@ def _advance_parallel(conn: sqlite3.Connection, view: dict[str, Any], transition
         cancelled_ids = _cancel_open_steps(conn, mission_id)
     elif transition.stage == process.FINAL:
         next_step_ids = [_open_step(conn, project_id, mission_id, process.FINAL)]
-    elif transition.event in ("mission_proposal_applied", "auditor_pass"):
+    elif transition.event in ("mission_proposal_applied", "auditor_pass", "final_return_applied"):
         if transition.event == "mission_proposal_applied":
             # Перевыдача плана до первого промпта Executor: прежние открытые
             # executor-шаги закрываются отменой, карточки откроются заново.
             cancelled_ids = _cancel_open_steps(conn, mission_id)
+        # Старт карточек (proposal) и синхронизация зависимой карточки (pass
+        # зависимости) отказываются при грязном дереве — до открытия шагов,
+        # транзакция откатит и сам принятый ответ (D-014). Возврат на доработку
+        # (D-016) открывает только новые fix-карточки, эпоха — текущий шаг.
+        _require_clean_git_tree(
+            view["project"].get("repo_folder"),
+            "Старт карточек параллельной миссии" if transition.event == "mission_proposal_applied"
+            else "Синхронизация зависимой карточки параллельной миссии")
         fresh = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
         # Эпоха плана: шаги старого плана (номер <= шага, принявшего proposal)
         # не считаются при открытии карточек нового плана.
-        plan_after = step["number"] if transition.event == "mission_proposal_applied" \
-            else _plan_epoch(conn, mission_id)
+        plan_after = step["number"] if transition.event in (
+            "mission_proposal_applied", "final_return_applied") else _plan_epoch(conn, mission_id)
         next_step_ids = _open_ready_cards(conn, fresh, plan_after=plan_after)
     else:
         subject = transition.card_index
@@ -2454,6 +2547,17 @@ def _parallel_card_progress(conn: sqlite3.Connection, mission: sqlite3.Row,
     stepped = {row[0] for row in conn.execute(
         "SELECT DISTINCT card_index FROM steps WHERE mission_id = ? AND card_index IS NOT NULL",
         (mission["id"],))}
+    # integrated_sha после принятой итоговой приёмки фиксируется на каждой
+    # принятой карточке (D-014): карточка слита в общий результат миссии.
+    final_row = conn.execute(
+        "SELECT details_json FROM events WHERE mission_id = ?"
+        " AND event_type = 'final_acceptance_applied' ORDER BY id DESC LIMIT 1",
+        (mission["id"],)).fetchone()
+    integrated_sha = None
+    if final_row is not None:
+        final_details = json.loads(final_row["details_json"])
+        if final_details.get("decision") == "accept":
+            integrated_sha = final_details.get("integrated_sha")
     progress = []
     for index, record in enumerate(records):
         card = record["card"]
@@ -2472,6 +2576,8 @@ def _parallel_card_progress(conn: sqlite3.Connection, mission: sqlite3.Row,
             "id": card["id"], "title": card["title"], "depends_on": deps,
             "base_sha": record["base_sha"], "accepted": record["accepted"] is not None,
             "accepted_sha": record["accepted"]["sha"] if record["accepted"] else None,
+            "branch": record["accepted"].get("branch") if record["accepted"] else None,
+            "integrated_sha": integrated_sha if record["accepted"] else None,
             "status": card_status,
             "rejected_attempts": len(record["rejected"]),
             "clarifications_used": len(record["clarifications"]),
@@ -2527,6 +2633,62 @@ def _mission_criteria(conn: sqlite3.Connection, mission_id: str) -> list[dict[st
     return json.loads(row["details_json"]).get("criteria") or None
 
 
+def _rehearsal_state(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
+    """Состояние репетиции B0 для гейта ядра и промптов.
+
+    ``required`` — миссия принята по proposal v2 (есть критерии миссии);
+    ``clear`` — последняя запись ``rehearsal_result`` новее последнего
+    применённого плана и без blocked; ``stale`` — запись есть, но старше
+    последнего плана (перевыдача обнуляет прежнюю).
+    """
+    plan_row = conn.execute(
+        "SELECT id FROM events WHERE mission_id = ?"
+        " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
+        (mission_id,)).fetchone()
+    rehearsal_row = conn.execute(
+        "SELECT id, details_json FROM events WHERE mission_id = ?"
+        " AND event_type = 'rehearsal_result' ORDER BY id DESC LIMIT 1",
+        (mission_id,)).fetchone()
+    required = _mission_criteria(conn, mission_id) is not None
+    if rehearsal_row is None:
+        return {"required": required, "clear": False, "stale": False, "blocked": []}
+    blocked = process.blocked_cards(json.loads(rehearsal_row["details_json"]).get("results") or [])
+    stale = plan_row is not None and rehearsal_row["id"] <= plan_row["id"]
+    return {"required": required, "clear": not stale and not blocked,
+            "stale": stale, "blocked": blocked}
+
+
+def _append_start_blockers(view: dict[str, Any], *, issued: bool) -> None:
+    """Гейт репетиции B0 в данных промпта Executor (замечание 8).
+
+    Пока работа не началась и актуальной чистой репетиции нет, в промпт —
+    и в показ (``next_prompt``), и в выдачу (``issue_prompt``/``handoff``) —
+    добавляется ``start_blockers`` с причиной и бюджетом перевыдач плана.
+    Показ стартом не считается: журнал не пишется, поэтому просмотр страницы
+    интерфейса план не замораживает (бюджет и started не меняются).
+    """
+    if (view.get("step") or {}).get("stage") != process.EXECUTOR:
+        return
+    rehearsal = view.get("rehearsal") or {}
+    if not rehearsal.get("required") or rehearsal.get("clear") or process.execution_started(view):
+        return
+    card_id = (view.get("current") or {}).get("card", {}).get("id")
+    if rehearsal.get("blocked"):
+        kind, budget = "blocked", None
+    elif rehearsal.get("stale"):
+        kind = "stale"
+        budget = max(0, process.MAX_PLAN_REVISIONS - int(view.get("executor_answers") or 0))
+    else:
+        kind = "missing"
+        budget = max(0, process.MAX_PLAN_REVISIONS - int(view.get("executor_answers") or 0))
+    view["start_blockers"] = [{
+        "kind": kind,
+        "issued": issued,
+        "budget": budget,
+        "message": process.rehearsal_refusal_text(rehearsal, card_id),
+    }]
+
+
 def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
           lang: str = "ru") -> dict[str, Any]:
     """Всё, что нужно для промпта и проверки ответа на шаг.
@@ -2539,17 +2701,27 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
     issues = _load_issues(conn, mission["project_id"], lang=lang)
     label = _label_for_step(conn, mission["project_id"], step["id"])
     executor_results = []
+    executor_result_steps = []
     for row in conn.execute(
             "SELECT steps.id, steps.card_index, steps.attempt FROM steps"
             " JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ? ORDER BY steps.number",
             (mission["id"], process.EXECUTOR)):
         result = results.get(row["id"])
-        if result and result["sha"]:
-            executor_results.append({
-                "step_id": row["id"], "card_id": records[row["card_index"]]["card"]["id"],
-                "attempt": row["attempt"], "sha": result["sha"],
-            })
+        if not result:
+            continue
+        item = {
+            "step_id": row["id"], "card_id": records[row["card_index"]]["card"]["id"],
+            "attempt": row["attempt"], "sha": result["sha"],
+        }
+        # Шаги всех результатов исполнителя (кодовых и текстовых, sha у
+        # текстовых None) — для Arbiter: спору нужен step_id оспариваемого
+        # результата любой карточки. executor_results ниже остаётся списком
+        # только SHA-результатов: его семантику («есть кодовый результат»)
+        # пинят гейты B0 и дедупликация коммитов.
+        executor_result_steps.append(item)
+        if result["sha"]:
+            executor_results.append(item)
     return {
         "project": _project(conn, mission["project_id"]),
         "mission": {**{name: mission[name] for name in
@@ -2563,9 +2735,16 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "step": {name: step[name] for name in ("id", "stage", "attempt", "audited_step_id", "card_index",
                                                "created_at", "number")},
         "executor_results": executor_results,
+        "executor_result_steps": executor_result_steps,
         "executor_answers": conn.execute(
             "SELECT COUNT(*) FROM steps JOIN answers ON answers.step_id = steps.id"
             " WHERE steps.mission_id = ? AND steps.stage = ?", (mission["id"], process.EXECUTOR)).fetchone()[0],
+        # D-016: сколько раз миссию возвращали на доработку с финальной приёмки;
+        # счётчик по журналу и никогда не сбрасывается (успешный финал не обнуляет).
+        "final_returns_used": conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
+            " AND event_type = 'final_return_applied'", (mission["id"],)).fetchone()[0],
+        "rehearsal": _rehearsal_state(conn, mission["id"]),
         # Журнал выдачи: сколько промптов Executor уже выдано этой миссии (0 или 1 —
         # пишется только первая выдача). Граница переиздания плана (критерий 5).
         "executor_prompts": conn.execute(

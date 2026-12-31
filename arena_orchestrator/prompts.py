@@ -97,8 +97,9 @@ _PROPOSAL_V2 = (
     "plan. To use v2, replace null with a non-empty list of mission criteria c1, c2, … — objects\n"
     "with fields \"id\" and \"text\", for example {\"id\": \"c1\", \"text\": \"...\"}. Then every card must also\n"
     "declare \"covers\" (a non-empty list of those ids), \"negative_case\" (text), \"allowed_paths\" (a\n"
-    "list of path strings; non-empty for a code card) and \"context_files\" (a list, possibly empty);\n"
-    "\"commands\" (a list of strings), \"cost\" and \"risk\" (declared strings) are optional when present.\n"
+    "list of path strings; non-empty for a code card), \"context_files\" (a list, possibly empty) and\n"
+    "\"commands\" (a non-empty list of oracle command strings: on every v2 card an oracle is\n"
+    "mandatory — no oracle, no valid card); \"cost\" and \"risk\" (declared strings) are optional when present.\n"
     "Validation layer 1 refuses a plan with an uncovered mission criterion by naming it, and leaves\n"
     "the database unchanged.\n"
 )
@@ -287,6 +288,30 @@ def _auditor_scope(record: dict[str, Any]) -> str:
     ])
 
 
+def _start_blockers(view: dict[str, Any]) -> str | None:
+    """Гейт старта B0 в тексте промпта Executor (замечание 8).
+
+    Пока репетиция не чиста, промпт называет причину запрета старта, порядок
+    репетиции и остаток бюджета перевыдач плана — и в выдаче, и в показе:
+    показ не выдаёт промпт (выдача пишется отдельно) и стартом не считается.
+    """
+    blockers = view.get("start_blockers") or []
+    if not blockers:
+        return None
+    blocker = blockers[0]
+    lines = [f"START BLOCKED (rehearsal B0): {blocker['message']}"]
+    if blocker.get("kind") == "blocked":
+        lines.append("Plan revisions left before start: blocked record — fix the plan "
+                     "(re-issue proposal) or stop the mission.")
+    else:
+        lines.append(f"Plan revisions left before start: {blocker.get('budget')}.")
+    lines.append(process.REHEARSAL_ORDER)
+    if not blocker.get("issued"):
+        lines.append("This prompt is only shown (next_prompt); showing it is not issuing it "
+                     "and does not start the mission or spend the budget.")
+    return "\n".join(lines)
+
+
 def _executor(view: dict[str, Any]) -> list[str | None]:
     record = view["current"]
     code_change = record["card"]["code_change"]
@@ -334,10 +359,12 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         _header(view, "Executor", "Mode: write access to the project repository only, and only in your own\n"
                 "working branch." if code_change else "Mode: READ-ONLY — this card does not change code."),
         _DATA_NOTE,
+        _start_blockers(view),
         *_task(view),
         "Where to start:\n" + "\n".join(start),
         rejected_text,
         _remarks("Auditor remarks to resolve:", record["remarks"]),
+        _claim_freeze_note(view),
         _quoted_items("Criteria not confirmed by the last check:", failed),
         _clarifications(record),
         _feedbacks(record),
@@ -369,7 +396,47 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
     ]
 
 
+def _findings_note(view: dict[str, Any]) -> str:
+    """Rework аудитора обязан нести структурированные blocking_findings — у
+    любого rework (любая попытка, любая версия карточки). Раздел есть на
+    каждом шаге аудитора ровно потому, что проверка требует находок всегда."""
+    return (
+        "Blocking findings:\n"
+        '- a "rework" verdict must carry a non-empty "blocking_findings" list; a rework without a '
+        "single finding is refused by validation.\n"
+        '- each finding is an object {"id", "file", "symptom", "failing_check", "required_fix"}: a '
+        "stable id, the file the symptom is in, what is wrong, the check that fails, and the fix "
+        "you require. Ids are unique within the answer.\n"
+        '- list the same defects in "remarks" too: the executor and the next auditor read them '
+        "verbatim, the findings are the structured form of the same demands.\n"
+        "- from attempt 2 the criteria are frozen: the executor fixes the findings; it does not "
+        "mention the criteria in its summary at all, and validation refuses any such mention."
+    )
+
+
+def _claim_freeze_note(view: dict[str, Any]) -> str | None:
+    """Claim-freeze для исполнителя со второй попытки (любая версия карточки):
+    критерии заморожены, чинятся только замечания и находки аудитора. Раздел
+    есть ровно тогда, когда проверка summary его требует (попытка >= 2)."""
+    attempt = view["step"]["attempt"]
+    if attempt < 2:
+        return None
+    return (
+        f"Claim-freeze (attempt {attempt}): the criteria of this card are frozen exactly as "
+        "written above.\n"
+        "- fix only the auditor's remarks and blocking findings; do not change the criteria or "
+        "their interpretation retroactively;\n"
+        '- do not mention the criteria in "summary" at all — not even to say a criterion is met '
+        'or "now means" something else: validation refuses any criterion mention from attempt 2; '
+        "report what you fixed for the remarks and findings instead;\n"
+        "- if a criterion cannot be met as written, or the auditor's finding is wrong, use "
+        "executor_feedback (spec_conflict or dispute) instead of reinterpreting the card here."
+    )
+
+
 def _auditor(view: dict[str, Any]) -> list[str | None]:
+    if process.is_arbiter_step(view):
+        return _arbiter(view)
     record, sha = view["current"], view["result"]["sha"]
     used = len(record["clarifications"]) if process.is_parallel(view) else view["mission"]["clarifications_used"]
     here, elsewhere = process.split_issues(view)
@@ -392,6 +459,7 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                  "Check every point against the current result yourself. The executor's explanations\n"
                  "are deliberately not included here."),
         _attempt_focus(view),
+        _findings_note(view),
         _clarifications(record),
         _issues("Open critical security issues checked by this card:", here,
                 (f"Check each one on commit {sha}, not by the executor's\nwords," if sha else
@@ -436,6 +504,65 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
         "  remark (minor-N) in the project registry, and the Reviewer gives it a disposition\n"
         '  at final acceptance. Put in "remarks" only what is genuinely minor; anything that\n'
         "  must be fixed belongs in a rework remark instead.",
+    ]
+
+
+def _arbiter(view: dict[str, Any]) -> list[str | None]:
+    """Промпт Arbiter: отдельная роль/шаг после rework аудитора при споре.
+
+    Спор дошёл блокирующим executor_feedback (kind=dispute); шаг — стадия
+    AUDITOR по оспариваемому результату, поэтому контекст тот же, что у
+    аудитора (задача, результат, замечания, спор), а правила вердикта —
+    arbiter_verdict поверх формы auditor_result.
+    """
+    record, sha = view["current"], view["result"]["sha"]
+    here, _elsewhere = process.split_issues(view)
+    dispute = next((item for item in reversed(record.get("feedbacks") or [])
+                    if item.get("status") == "pending" and item.get("kind") == "dispute"), None)
+    return [
+        _header(view, "Arbiter — settling an Executor/Auditor dispute",
+                f"{_READ_ONLY}\nDo not fix anything yourself: you rule on the dispute.",
+                f"Checked result of step: {view['step']['audited_step_id']}"),
+        _DATA_NOTE,
+        *_task(view),
+        _auditor_scope(record),
+        _oracle_commands(record),
+        _audited_result(view),
+        _audit_steps(view) if sha else None,
+        _remarks("Auditor remarks on the disputed result — the demands the executor disputes:",
+                 record["remarks"],
+                 "The executor says these findings are wrong; its dispute is quoted below."),
+        _feedbacks(record),
+        _issues("Open critical security issues checked by this card:", here,
+                (f"Check each one on commit {sha}, not by the executor's words,"
+                 if sha else "Check each one on this text")
+                + ' and write in "basis" what you checked and what you saw. A false alarm is closed\n'
+                "the same way.\n" + _how_to_close(view, here)),
+        "Arbiter rules — you settle the dispute between the Executor and the Auditor over the "
+        f"result above (the executor's attempt {view['result']['attempt']} result, disputed at "
+        f"attempt {view['step']['attempt']}"
+        + (f"; the dispute as submitted: {dispute['message']!r}" if dispute else "")
+        + "):\n"
+        '- "arbiter_verdict": "UPHOLD_EXECUTOR" together with "verdict": "pass" — the executor is '
+        "right: the auditor's rework is dismissed and the disputed result is accepted as it "
+        'stands. Every criterion "met" with a basis, "resolved_remarks" closes every open '
+        'remark, "resolved_security_issues" closes what this card checks. Remarks on this pass '
+        "are minors (minor-N) for the final acceptance.\n"
+        '- "arbiter_verdict": "UPHOLD_AUDITOR" together with "verdict": "rework" — the auditor is '
+        'right: list in "remarks" what the executor must fix and restate the upheld findings in '
+        '"blocking_findings" (objects {"id", "file", "symptom", "failing_check", "required_fix"}; '
+        "an upheld rework without findings is refused like the auditor's). Like an ordinary "
+        "rework it spends the attempt: the executor redoes the card at the next attempt, and "
+        "if the dispute came at the last attempt the mission stops (attempts_exhausted).\n"
+        '- "arbiter_verdict": "BAD_SPEC" together with "verdict": "clarification" — the card '
+        'specification itself is bad: put the reason in "clarification_question" and return the '
+        'corrected full card in "card" (same id and code_change, the same fields as in the '
+        'proposal, no "version" field — the program increments it; a card can be revised once '
+        "across all revision paths). The executor redoes the card under the new specification "
+        "at the same attempt: BAD_SPEC does not spend an attempt.\n"
+        '- With "rework" and "clarification" the lists "resolved_remarks" and '
+        '"resolved_security_issues" must be empty: a closure is recorded only together with pass.\n'
+        '- Record a new critical security issue in "critical_security_issues" as an auditor would.',
     ]
 
 
@@ -527,6 +654,11 @@ def _final(view: dict[str, Any]) -> list[str]:
             "name the integrated SHA, how conflicts were resolved and what exactly was run on it.\n"
             '- "reject" — list the remarks in "remarks". The mission stops and waits for\n'
             "  the owner's decision.\n"
+            '- "return_for_rework": true (with "reject" and non-empty "remarks") returns the\n'
+            "  mission for rework instead of stopping it: declare \"fix_cards\" — new cards\n"
+            "  (ordinary plan cards with fresh ids) whose \"covers_remarks\" lists the indexes\n"
+            "  of the remarks each one closes; every remark must be covered. At most 3 returns\n"
+            "  per mission over its whole life; the counter is never reset.\n"
             '- Record a new critical security issue in "critical_security_issues"\n'
             "  together with reject: it stays open and passes to the next mission.\n"
             f"{_new_issue_rules(view)}",
@@ -547,6 +679,11 @@ def _final(view: dict[str, Any]) -> list[str]:
         '  ("confirmed" with a basis) and there are no critical issues.\n'
         '- "reject" — list the remarks in "remarks". The mission stops and waits for\n'
         "  the owner's decision.\n"
+        '- "return_for_rework": true (with "reject" and non-empty "remarks") returns the\n'
+        "  mission for rework instead of stopping it: declare \"fix_cards\" — new cards\n"
+        "  (ordinary plan cards with fresh ids) whose \"covers_remarks\" lists the indexes\n"
+        "  of the remarks each one closes; every remark must be covered. At most 3 returns\n"
+        "  per mission over its whole life; the counter is never reset.\n"
         '- Record a new critical security issue in "critical_security_issues"\n'
         "  together with reject: it stays open and passes to the next mission.\n"
         f"{_new_issue_rules(view)}",
@@ -1165,6 +1302,55 @@ def _brief_issue(issue: dict[str, Any]) -> tuple[str, str]:
 
 def _criteria(title: str, criteria: list[str]) -> str:
     return _quoted_items(title, [(f"{number}.", text) for number, text in enumerate(criteria, start=1)])
+
+
+def build_correction_prompt(*, step_id: str, project_id: str | None = None, mission_id: str | None = None,
+                            card_id: str | None = None, attempt: int | None = None,
+                            expected_type: str | None = None, expected_filename: str | None = None,
+                            allowed_fields: Iterable[str] = (), error_text: str = "",
+                            correction_number: int = 1, max_corrections: int = 3,
+                            paused_after: bool = False) -> str:
+    """Исправляющий промпт подателю невалидного ответа (D-015).
+
+    Текст целиком порождает движок из ошибки валидации: первая точная ошибка,
+    ожидаемый тип и имя файла, допустимые поля и неизменные идентификаторы
+    шага. Смысл владельца сюда не подмешивается — промпт продолжает тот же
+    открытый шаг, попытка при этом не расходуется.
+    """
+    identifying = [f"step_id: {step_id}"]
+    for label, value in (("project_id", project_id), ("mission_id", mission_id),
+                         ("card_id", card_id), ("attempt", attempt)):
+        if value is not None:
+            identifying.append(f"{label}: {value}")
+    fields = ", ".join(allowed_fields) or "—"
+    parts = [
+        f"Correction {correction_number} of {max_corrections} for an invalid answer — step {step_id} "
+        "stays open",
+        "Your previous answer was not applied: the program refused it during validation. Fix exactly "
+        "the validation error below and resend one JSON object for the same open step. The owner does "
+        "not write this correction — it is generated by the program from the validation error.",
+        "",
+        _quoted("Validation error (the first exact error that refused the answer):", error_text),
+        "",
+        "Identifying fields — copy them unchanged from the step prompt:",
+        f"| {'; '.join(identifying)}",
+        f"Expected answer type: {expected_type or '—'}",
+        f"Expected file name: {expected_filename or '—'}",
+        f"Allowed fields: {fields}",
+        f"This is correction {correction_number} of {max_corrections} for this step. The step stays "
+        "open and its attempt is not consumed: resending a corrected answer does not spend an attempt.",
+    ]
+    if paused_after:
+        parts.append(
+            "This was the last allowed correction: the mission is now paused and escalated to the "
+            "owner. A corrected answer can be applied only after the owner resumes the mission; "
+            "the step and its attempt stay exactly as they are."
+        )
+    parts.append(
+        "Resend the corrected answer to the same open step, keeping every identifying value above "
+        "unchanged and filling every placeholder for real."
+    )
+    return "\n".join(parts)
 
 
 def _quoted(title: str, text: str) -> str:

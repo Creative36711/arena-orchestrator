@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from arena_orchestrator.errors import ValidationError
+from arena_orchestrator.files import PROMPT_PART_CHARS, split_prompt
 from arena_orchestrator.validation import MAX_INLINE_BASE64, check_payload
 from support import BASE, StoreTestCase, card, new_issue, template_of
 
@@ -164,6 +166,46 @@ class TestInlineFilePolicy(StoreTestCase):
     def test_a_plain_answer_still_goes_through(self):
         self.start([card(code_change=False)])
         self.assertTrue(self.apply(result_text="Отчёт без файлов: 1) собрано, 2) проверено.")["applied"])
+
+
+def transport_chars(text):
+    """Размер текста после JSON-экранирования коннектора (кириллица — \\uXXXX)."""
+    return len(json.dumps(text, ensure_ascii=True))
+
+
+class TestSplitPromptTransport(unittest.TestCase):
+    """Части длинного промпта обязаны читаться одним ответом коннектора (D-013, D-020).
+
+    Репетиция на живом мосту (recovery v4): кириллическая часть в 3500 символов
+    пришла одним ответом обрезанной (середина пропущена), в 1200 символов —
+    целиком. Поэтому порог части держится не по символам файла, а по
+    транспортному размеру: худший случай — сплошная кириллица.
+    """
+
+    # Верхняя граница, которая с запасом помещается в один надёжный ответ
+    # коннектора; сплошная кириллица в 1200 символов даёт 7202 с обёрткой.
+    TRANSPORT_LIMIT = 10_000
+
+    def test_part_limit_stays_within_3500(self):
+        self.assertLessEqual(PROMPT_PART_CHARS, 3500)
+
+    def test_pure_cyrillic_parts_fit_one_connector_response(self):
+        text = "Ж" * 5000  # худший случай экранирования: каждый символ — \uXXXX
+        parts = split_prompt(text)
+        self.assertEqual("".join(parts), text)
+        self.assertGreaterEqual(len(parts), 4)
+        for part in parts:
+            self.assertLessEqual(len(part), PROMPT_PART_CHARS)
+            self.assertLessEqual(transport_chars(part), self.TRANSPORT_LIMIT)
+
+    def test_realistic_cyrillic_prompt_parts_fit_and_reassemble(self):
+        text = ("Раздел «Проверка»: скажем \"привет\" и укажем путь C:\\\\temp\\out.txt.\n"
+                "Кириллический текст промпта с пунктуацией, кавычками и переносами. ") * 120
+        parts = split_prompt(text)
+        self.assertEqual("".join(parts), text)
+        for part in parts:
+            self.assertLessEqual(len(part), PROMPT_PART_CHARS)
+            self.assertLessEqual(transport_chars(part), self.TRANSPORT_LIMIT)
 
 
 if __name__ == "__main__":

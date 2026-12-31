@@ -51,6 +51,12 @@ $answers = @(
     @{ summary = $summary; files_changed = @('app.py'); sha = $rejected; branch = 'work'; pushed = $true },
     @{
         sha = $rejected; verdict = 'rework'; criteria_results = $met; remarks = @('Токен «źródło» всё ещё в логе')
+        blocking_findings = @(@{
+            id = 'finding-1'; file = 'app.py'
+            symptom = 'Токен «źródło» всё ещё в логе'
+            failing_check = 'Поиск токена в логе сервиса по-прежнему находит совпадение'
+            required_fix = 'Убрать запись с токеном из лога и повторить проверку'
+        })
         clarification_question = $null; critical_security_issues = @(); resolved_security_issues = @()
     },
     @{ summary = $summary; files_changed = @('app.py'); sha = $sha; branch = 'work'; pushed = $true },
@@ -95,7 +101,10 @@ function Save-Answer([string]$PromptFile, [string]$AnswerFile, [hashtable]$Value
         Confirm-That ($prompt.Equals((Get-Clipboard -Raw))) 'промпт прошёл через буфер обмена без искажений'
     }
     $answer = [regex]::Match($prompt, '(?ms)^\{.*^\}').Value | ConvertFrom-Json
-    foreach ($field in $Values.Keys) { $answer.$field = $Values[$field] }
+    foreach ($field in $Values.Keys) {
+        if ($answer.PSObject.Properties[$field]) { $answer.$field = $Values[$field] }
+        else { $answer | Add-Member -NotePropertyName $field -NotePropertyValue $Values[$field] }
+    }
     $json = $answer | ConvertTo-Json -Depth 5
     if ($Clipboard) {
         Set-Clipboard $json

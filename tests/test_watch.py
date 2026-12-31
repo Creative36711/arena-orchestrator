@@ -223,6 +223,54 @@ class TestWatch(StoreTestCase):
         self.assertEqual(self._applied_answers(), 2)
         self.assertIn("устарел", (rejected / "executor.error.txt").read_text(encoding="utf-8-sig"))
 
+    def test_invalid_answer_gets_machine_reason_correction_and_corrected_event(self):
+        self.start()
+        inbox, applied, rejected = self._dirs()
+        valid = self.answer()
+        step_id = valid["step_id"]
+        self._drop("executor.json", {**valid, "unexpected_field": 1})
+        messages = process_inbox_once(self.store, inbox)
+        self.assertIn("отклонён", messages[0])
+        self.assertIn("исправляющий промпт", messages[0])
+        self.assertTrue((rejected / "executor.json").is_file())
+        reason = json.loads((rejected / "executor.error.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("неизвестные поля: unexpected_field", reason["reason"])
+        self.assertEqual(reason["expected_filename"], f"answer-{step_id}.json")
+        self.assertEqual(reason["expected_type"], "executor_result")
+        self.assertIn("summary", reason["allowed_fields"])
+        self.assertFalse(reason["attempt_consumed"])
+        correction = self.dir / "outbox" / f"correction-{step_id}-1.txt"
+        self.assertTrue(correction.is_file(), correction)
+        self.assertIn("Correction 1 of 3", correction.read_text(encoding="utf-8-sig"))
+        kinds = [event["event_type"] for event in self.store.history("proj-a")]
+        self.assertIn("invalid_answer_detected", kinds)
+        self.assertIn("correction_issued", kinds)
+        self.assertEqual(self.answer()["step_id"], step_id)  # шаг и попытка не потрачены
+        self._drop("executor.json", valid)
+        process_inbox_once(self.store, inbox)
+        self.assertTrue((applied / "executor.json").is_file())
+        kinds = [event["event_type"] for event in self.store.history("proj-a")]
+        self.assertEqual(kinds.count("invalid_answer_corrected"), 1)
+
+    def test_third_invalid_answer_pauses_mission(self):
+        self.start()
+        inbox, _, rejected = self._dirs()
+        valid = self.answer()
+        step_id = valid["step_id"]
+        for _ in range(3):
+            self._drop("executor.json", {**valid, "unexpected_field": 1})
+            process_inbox_once(self.store, inbox)
+        self.assertTrue({"executor.json", "executor-2.json", "executor-3.json"}
+                        <= {path.name for path in rejected.iterdir()})
+        for number in (1, 2, 3):
+            self.assertTrue((self.dir / "outbox" / f"correction-{step_id}-{number}.txt").is_file())
+        issued = sorted((event for event in self.store.history("proj-a")
+                         if event["event_type"] == "correction_issued"), key=lambda event: event["id"])
+        self.assertEqual(len(issued), 3)
+        self.assertTrue(issued[-1]["details"]["paused_after_correction"])
+        self.assertEqual(issued[-1]["details"]["escalation"], "owner")
+        self.assertTrue(self.store.status("proj-a")["mission"]["paused"])
+
     def test_paused_mission_is_not_accepted_and_watch_stops(self):
         self.start()
         inbox, applied, rejected = self._dirs()

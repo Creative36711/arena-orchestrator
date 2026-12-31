@@ -22,6 +22,7 @@ def v2_card(allowed_paths, card_id="card-1"):
         "negative_case": "Негативный случай: scope не расширен — ответ отклоняется",
         "allowed_paths": list(allowed_paths),
         "context_files": ["docs/process/PLAN.md"],
+        "commands": ["python3 -m unittest tests.test_feedback_channel"],
     }
 
 

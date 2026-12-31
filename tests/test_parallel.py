@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +32,22 @@ def pcard(card_id, deps=None, code=True):
     if deps is not None:
         parsed["depends_on"] = list(deps)
     return parsed
+
+
+def v2card(card_id, deps=None, allowed=(), covers=("c1",)):
+    """Карточка proposal v2 для параллельных проверок слоя 1 (D-014)."""
+    parsed = pcard(card_id, deps)
+    parsed.update({
+        "covers": list(covers),
+        "negative_case": "Негатив: путь за пределами allowed_paths отклоняется",
+        "allowed_paths": list(allowed),
+        "context_files": [],
+        "commands": ["python3 -m unittest tests.test_parallel"],
+    })
+    return parsed
+
+
+MISSION_CRITERIA = [{"id": "c1", "text": "Критерий миссии"}]
 
 
 def observation(severity="critical", concerns="code"):
@@ -156,6 +174,130 @@ class TestParallelPlanning(ParallelCase):
         applied = self.apply(cards=[pcard("a"), pcard("b")])
         self.assertNotIn("open_steps", applied)
         self.assertEqual(self.stage(), "awaiting_executor")
+
+
+class TestParallelDagValidation(ParallelCase):
+    """D-014 критерий 1: DAG валидируется на proposal — цикл, покрытие, allowed_paths."""
+
+    def _parallel_open(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a", parallel=True)
+
+    def _proposal(self, cards, criteria=MISSION_CRITERIA):
+        return fill(self.store.next_prompt("proj-a"), cards=cards, criteria=criteria)
+
+    def test_overlap_of_simultaneously_ready_cards_is_refused_naming_pair(self):
+        self._parallel_open()
+        cards = [v2card("a", allowed=["src/shared.py"]), v2card("b", allowed=["src/shared.py"])]
+        self.assert_answer_refused(self._proposal(cards), "карточек a и b пересекаются", ValidationError)
+        self.assertEqual(self.stage(), "mission_proposal")  # план не принят, шаг планирования открыт
+
+    def test_overlap_by_directory_prefix_is_refused(self):
+        self._parallel_open()
+        cards = [v2card("a", allowed=["tests"]), v2card("b", allowed=["tests/test_x.py"])]
+        self.assert_answer_refused(self._proposal(cards), "пересекаются (tests / tests/test_x.py)",
+                                   ValidationError)
+
+    def test_overlap_is_allowed_for_comparable_cards(self):
+        self._parallel_open()
+        cards = [v2card("a", allowed=["src/shared.py"]), v2card("b", ["a"], allowed=["src/shared.py"])]
+        applied = self.store.apply_result(self._proposal(cards))
+        self.assertTrue(applied["applied"])
+        self.assertEqual({step["card_id"] for step in applied["open_steps"]}, {"a"})  # b ждёт a
+
+    def test_disjoint_allowed_paths_are_accepted(self):
+        self._parallel_open()
+        cards = [v2card("a", allowed=["src/a.py"]), v2card("b", allowed=["src/b.py"]),
+                 v2card("c", ["a"], allowed=["src/c.py"])]
+        applied = self.store.apply_result(self._proposal(cards))
+        self.assertTrue(applied["applied"])
+        self.assertEqual({step["card_id"] for step in applied["open_steps"]}, {"a", "b"})
+
+    def test_uncovered_criterion_is_refused_in_parallel_proposal(self):
+        self._parallel_open()
+        cards = [v2card("a", allowed=["src/a.py"], covers=("c1",))]
+        criteria = [*MISSION_CRITERIA, {"id": "c2", "text": "Второй критерий"}]
+        self.assert_answer_refused(self._proposal(cards, criteria), "без покрытия карточками (covers): c2",
+                                   ValidationError)
+
+    def test_integrated_sha_is_recorded_on_each_accepted_card(self):
+        self.start_parallel([pcard("a"), pcard("b")])
+        self.accept_card("a")
+        self.accept_card("b")
+        self.assertIsNone(self.cards_status()["a"]["integrated_sha"])
+        integrated = hashlib.sha1(b"integrated-d014").hexdigest()
+        applied = self.store.apply_result(fill(
+            self.store.next_prompt("proj-a"), integrated_sha=integrated,
+            integration_basis="merge веток a и b, конфликтов не было, проверки на интегрированном запуске прошли"))
+        self.assertEqual(applied["status"], "completed")
+        statuses = self.cards_status()
+        self.assertEqual(statuses["a"]["integrated_sha"], integrated)
+        self.assertEqual(statuses["b"]["integrated_sha"], integrated)
+        self.assertIsNotNone(statuses["a"]["branch"])
+
+
+@unittest.skipUnless(shutil.which("git"), "нужен git для проверки грязного дерева")
+class TestParallelDirtyTree(ParallelCase):
+    """D-014 критерий 3: старт и синхронизация отказывают при непустом git status --porcelain."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.dir / "repo"
+        self.repo.mkdir()
+        for args in (["init", "-q", str(self.repo)],
+                     ["-C", str(self.repo), "config", "user.email", "t@example.invalid"],
+                     ["-C", str(self.repo), "config", "user.name", "Тест"],
+                     ["-C", str(self.repo), "config", "commit.gpgsign", "false"]):
+            subprocess.run(["git", *args], check=True, capture_output=True, timeout=30)
+        (self.repo / "tracked.txt").write_text("база\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True, capture_output=True, timeout=30)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "init"],
+                       check=True, capture_output=True, timeout=30)
+
+    def _start(self, cards):
+        self.store.create_project("Проект", REPO, "proj-a", repo_folder=str(self.repo))
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a", parallel=True)
+        return self.apply(cards=cards)
+
+    def _dirty(self):
+        (self.repo / "dirty.txt").write_text("грязно\n", encoding="utf-8")
+
+    def _clean(self):
+        (self.repo / "dirty.txt").unlink(missing_ok=True)
+
+    def test_proposal_start_is_refused_on_dirty_tree_naming_file(self):
+        self.store.create_project("Проект", REPO, "proj-a", repo_folder=str(self.repo))
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a", parallel=True)
+        self._dirty()
+        payload = fill(self.store.next_prompt("proj-a"), cards=[pcard("a"), pcard("b")])
+        self.assert_answer_refused(payload, "dirty.txt", ValidationError)
+        self.assertEqual(self.stage(), "mission_proposal")
+        self._clean()
+        applied = self.store.apply_result(payload)  # тот же ответ принимается после очистки дерева
+        self.assertTrue(applied["applied"])
+        self.assertEqual({step["card_id"] for step in applied["open_steps"]}, {"a", "b"})
+
+    def test_executor_prompt_start_is_refused_on_dirty_tree(self):
+        self._start([pcard("a"), pcard("b")])
+        self._dirty()
+        for action in (lambda: self.store.issue_prompt("proj-a", card_id="a"),
+                       lambda: self.store.handoff_prompt("proj-a", card_id="a")):
+            with self.assertRaisesRegex(ValidationError, "dirty\\.txt"):
+                action()
+        self._clean()
+        self.assertEqual(fill(self.store.issue_prompt("proj-a", card_id="a"))["card_id"], "a")
+
+    def test_dependent_sync_is_refused_on_dirty_tree_then_retries(self):
+        self._start([pcard("a"), pcard("b"), pcard("c", ["a", "b"])])
+        self.accept_card("a")
+        self.apply_for("b")  # executor b готов, его аудит — синхронизация c
+        auditor_b = self.answer_for("b")
+        self._dirty()
+        self.assert_answer_refused(auditor_b, "dirty.txt", ValidationError)
+        self._clean()
+        applied = self.store.apply_result(auditor_b)  # откат был полным: тот же ответ принят после очистки
+        self.assertTrue(applied["applied"])
+        self.assertIn("c", {step["card_id"] for step in self.open_steps()})
 
 
 class TestParallelAttempts(ParallelCase):

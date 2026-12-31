@@ -19,12 +19,14 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from . import process
-from .answers import BOTH, CODE, TEXT, answer_file_name
+from .answers import (ANSWER_TYPES, BOTH, CODE, TEXT, answer_allowed_fields, answer_file_name,
+                      read_rehearsal_result)
 from .database import default_db_path, initialize, migrate
 from .errors import ConcurrencyError, OrchestratorError, UnconfirmedWriteError, ValidationError
 from .feedback import FEEDBACK_STATUSES, SEVERITIES, TRIAGE_DECISIONS
-from .files import publish
-from .store import Store
+from .files import PROMPT_PART_CHARS, PROMPT_SPLIT_CHARS, publish, sha256_hex, split_prompt
+from .prompts import build_correction_prompt
+from .store import Store, _add_event
 from .validation import MAX_INPUT_BYTES, add_error_context, decode_text, parse_agent_answer, parse_json
 
 EXIT_REFUSED = 2      # отказ: состояние не изменено
@@ -133,6 +135,16 @@ def build_parser() -> argparse.ArgumentParser:
     _allow_project(command)
     _add_step_selector(command)
     command.add_argument("--out", metavar="ФАЙЛ", help="сохранить промпт в новый файл UTF-8")
+    command.add_argument(
+        "--check-file", metavar="ФАЙЛ",
+        help="вместо показа: проверить файл промпта по SIZE и SHA256 из карточки handoff (D-013); "
+             "расхождение — ненулевой код, промпт не принимается")
+    command.add_argument("--size", type=int, help="ожидаемый размер файла в байтах (SIZE из карточки)")
+    command.add_argument("--sha256", metavar="HEX", help="ожидаемый SHA256 файла (SHA256 из карточки)")
+    command.add_argument("--manifest", metavar="ФАЙЛ",
+                         help="вместо показа: проверить части промпта по манифесту (D-013); "
+                              "расхождение — ненулевой код, промпт не принимается")
+    command.add_argument("--dir", metavar="ПАПКА", help="папка частей (по умолчанию — папка манифеста)")
 
     command = commands.add_parser(
         "handoff",
@@ -332,7 +344,9 @@ def _run(args: argparse.Namespace) -> Any:
         return {"created": initialize(path), "database": str(path)}
     if args.command == "migrate":
         return migrate(path)
-
+    # Режим проверки целостности (D-013): никаких обращений к базе и записи журнала.
+    if args.command == "prompt" and (args.check_file or args.manifest):
+        return _prompt_check(args)
     store = Store(path)
     if args.command == "project-create":
         return store.create_project(args.name, args.repo, args.id, repo_folder=args.repo_folder,
@@ -369,10 +383,7 @@ def _run(args: argparse.Namespace) -> Any:
         return store.next_mission(args.project, args.id, parallel=args.parallel,
                                   phase_id=args.phase_id)
     if args.command == "apply":
-        # Прямой --file bridge-проекта обязан называться канонически (D-010);
-        # stdin и --json имени файла не имеют, watch по inbox имя не проверяет.
-        return store.apply_result(parse_agent_answer(_read_answer(args)),
-                                  answer_filename=Path(args.file).name if args.file else None)
+        return _apply_answer(store, args)
     if args.command == "validate":
         raw = _read_answer(args)
         try:
@@ -430,7 +441,9 @@ def _run(args: argparse.Namespace) -> Any:
     else:
         # Команда prompt — выдача, а не показ: страница интерфейса только
         # показывает промпт (next_prompt, без записи в базу), а здесь пишется
-        # журнал prompt_issued — граница переиздания плана.
+        # журнал prompt_issued — граница переиздания плана. До первого промпта
+        # Executor миссию v2 дополнительно гейтит репетиция B0 (слой 2).
+        _require_rehearsal_before_start(store, project_id)
         result = store.issue_prompt(project_id, step_id=args.step, card_id=args.card)
     return result if args.out is None else _save(_as_text(result), args.out)
 
@@ -444,6 +457,8 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
     project_id = store.get_selected_project_id() if args.project is None else args.project
     if project_id is None:
         raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
+    # Handoff тоже выдаёт промпт (журнал prompt_issued): тот же B0-гейт старта.
+    _require_rehearsal_before_start(store, project_id)
     data = store.handoff_prompt(project_id, step_id=args.step, card_id=args.card)
     outbox = db_path.absolute().parent / "outbox"
     target = outbox / f"prompt-{data['step_id']}.txt"
@@ -451,6 +466,11 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
         outbox.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ValidationError(f"Не удалось создать папку {outbox}: {exc.strerror or exc}.") from exc
+    # SIZE и SHA256 промпта считаются один раз по байтам сохраняемого файла и
+    # печатаются в карточке и стартовой фразе (D-013): контроль приёмки довезённого.
+    saved = _saved_bytes(data["prompt"])
+    size = len(saved)
+    digest = sha256_hex(saved)
     reused = False
     warning = ""
     if target.exists():
@@ -458,7 +478,7 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
             existing = target.read_bytes()
         except OSError as exc:
             raise ValidationError(f"Не удалось прочитать файл {target}: {exc.strerror or exc}.") from exc
-        if existing != _saved_bytes(data["prompt"]):
+        if existing != saved:
             raise ValidationError(
                 f"Файл {target} уже существует и не совпадает с промптом этого шага: он не будет "
                 "перезаписан. Переименуйте или удалите его вручную и повторите handoff."
@@ -466,11 +486,47 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
         reused = True
     else:
         warning = _save(data["prompt"], str(target), prefix="prompt").get("warning", "")
-    return _handoff_card(data, target, reused=reused, warning=warning)
+    split = _split_prompt_file(data, outbox, target, saved, digest)
+    return _handoff_card(data, target, reused=reused, warning=warning, size=size, sha256=digest, split=split)
 
 
-def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str) -> str:
+def _split_prompt_file(data: dict[str, Any], outbox: Path, target: Path, whole: bytes, whole_sha: str) -> dict[str, Any] | None:
+    """Разрезать длинный промпт на части и положить рядом manifest.json (D-013).
+
+    Части — куски текста не длиннее ``PROMPT_PART_CHARS`` символов, в UTF-8 как есть:
+    склейка частей в порядке номеров — ровно текст промпта. Целый файл при этом
+    остаётся основным маршрутом; манифест — запасной (части).
+    """
+    text = data["prompt"]
+    if len(text) <= PROMPT_SPLIT_CHARS:
+        return None
+    stem = target.stem
+    parts = []
+    for number, chunk in enumerate(split_prompt(text), 1):
+        name = f"{stem}.part{number:02d}.txt"
+        payload = chunk.encode("utf-8")
+        _write_exact(outbox / name, payload, prefix="part")
+        parts.append({"name": name, "size": len(payload), "sha256": sha256_hex(payload)})
+    manifest = {
+        "version": 1,
+        "step_id": data["step_id"],
+        "file": target.name,
+        "size": len(whole),
+        "sha256": whole_sha,
+        "chars": len(text),
+        "part_chars": PROMPT_PART_CHARS,
+        "parts": parts,
+    }
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    manifest_name = f"{stem}.manifest.json"
+    _write_exact(outbox / manifest_name, manifest_bytes, prefix="manifest")
+    return {"count": len(parts), "manifest": manifest_name}
+
+
+def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str,
+                  size: int, sha256: str, split: dict[str, Any] | None = None) -> str:
     """Короткая карточка для владельца — не технический промпт."""
+    is_direct = str(data.get("access_mode") or "").strip().casefold() == "direct"
     role = data["role"].capitalize()
     if data["session_label"]:
         chat = (f"Чат: «{data['session_label']}» — переиспользуйте чат с этой меткой "
@@ -491,6 +547,12 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
         if data["attempt"] is not None:
             work += f"; попытка {data['attempt']}"
         lines.append(work)
+    if not is_direct:
+        lines.append(f"Контроль файла промпта: SIZE={size} байт; SHA256={sha256}")
+        if split:
+            lines.append(
+                f"Промпт длиннее {PROMPT_SPLIT_CHARS} символов: разрезан на {split['count']} частей; "
+                f"манифест: {split['manifest']}")
     starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. "
                f"Открой файл «{target}» — там полный технический промпт для тебя.")
     if str(data.get("access_mode") or "").strip().casefold() == "through the bridge":
@@ -499,6 +561,16 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
             f" Доступ к {pc} — через мост https://github.com/Creative36711/supabase-local-bridge. "
             "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
             "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
+        )
+    if not is_direct:
+        starter += (
+            f" Контроль файла промпта: SIZE={size}, SHA256={sha256}. "
+            "Не собирай промпт из вывода команд (ps/relay_tasks обрезаются): приоритет чтения — "
+            "файл напрямую, мост pull (до 6 МБ), Drive .txt, части по manifest.json. "
+            "Проверка: python -m arena_orchestrator prompt --check-file <файл> --size <N> --sha256 <hex> "
+            "(или --manifest <файл>) — до выполнения промпта. "
+            "Не совпал SIZE или SHA256 — STOP и запрос перепосылки, усечённый промпт не выполняй. "
+            "У Auditor и Reviewer — новый чистый чат на каждый шаг."
         )
     lines += [
         chat,
@@ -526,12 +598,682 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
     return "\n".join(lines)
 
 
+_PROMPT_CHECK_MAX = 64 * 1024 * 1024
+
+
+def _read_prompt_bytes(name: str) -> bytes:
+    try:
+        with open(name, "rb") as file:
+            raw = file.read(_PROMPT_CHECK_MAX + 1)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать файл {name}: {exc.strerror or exc}.") from exc
+    if len(raw) > _PROMPT_CHECK_MAX:
+        raise ValidationError(f"Файл {name} больше допустимых {_PROMPT_CHECK_MAX} байт.")
+    return raw
+
+
+def _check_named_file(path: Path, size: Any, sha256: Any) -> str | None:
+    """Проверить файл по SIZE и SHA256; ``None`` — сходится, иначе текст расхождения."""
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        return f"{path.name}: файл не читается ({exc.strerror or exc})"
+    problems = []
+    if isinstance(size, int) and len(payload) != size:
+        problems.append(f"SIZE ожидается {size}, фактически {len(payload)}")
+    actual = sha256_hex(payload)
+    if isinstance(sha256, str) and actual.lower() != sha256.strip().lower():
+        problems.append(f"SHA256 ожидается {sha256}, фактически {actual}")
+    return f"{path.name}: " + "; ".join(problems) if problems else None
+
+
+def _prompt_check(args: argparse.Namespace) -> str:
+    """Проверка целостности промпта (D-013): SIZE и SHA256 по байтам файла.
+
+    Расхождение — отказ (код 2): промпт не принимается, его нельзя выполнять, нужна перепосылка.
+    """
+    if args.out:
+        raise ValidationError("--out нельзя вместе с --check-file/--manifest: проверка ничего не сохраняет.")
+    if bool(args.check_file) == bool(args.manifest):
+        raise ValidationError("Укажите либо --check-file (с --size и --sha256), либо --manifest.")
+    if args.check_file:
+        if args.size is None or args.sha256 is None:
+            raise ValidationError("Для --check-file нужны --size и --sha256 из карточки handoff.")
+        if args.size < 0:
+            raise ValidationError("--size не может быть отрицательным.")
+        data = _read_prompt_bytes(args.check_file)
+        actual_sha = sha256_hex(data)
+        problems = []
+        if len(data) != args.size:
+            problems.append(f"SIZE: ожидается {args.size} байт, фактически {len(data)}")
+        expected_sha = args.sha256.strip().lower()
+        if actual_sha != expected_sha:
+            problems.append(f"SHA256: ожидается {expected_sha}, фактически {actual_sha}")
+        if problems:
+            raise ValidationError(
+                "Промпт не принят: " + "; ".join(problems) + ". Запросите перепосылку, промпт не выполняйте.")
+        return f"OK: {args.check_file}: {len(data)} байт, SHA256 {actual_sha}"
+    try:
+        text = Path(args.manifest).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать манифест {args.manifest}: {exc.strerror or exc}.") from exc
+    manifest = parse_json(text)
+    if not isinstance(manifest, dict):
+        raise ValidationError("манифест: ожидается JSON-объект.")
+    parts = manifest.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValidationError("манифест: нет списка parts.")
+    directory = Path(args.dir).expanduser() if args.dir else Path(args.manifest).expanduser().parent
+    problems = []
+    for number, part in enumerate(parts, 1):
+        if not isinstance(part, dict):
+            problems.append(f"часть {number}: некорректная запись (нужен объект с name, size, sha256)")
+            continue
+        name, size, sha256 = part.get("name"), part.get("size"), part.get("sha256")
+        if not isinstance(name, str) or not isinstance(size, int) or not isinstance(sha256, str):
+            problems.append(f"часть {number}: некорректная запись (нужны name, size, sha256)")
+            continue
+        if Path(name).name != name:
+            problems.append(f"часть {number}: имя {name!r} не должно содержать путь")
+            continue
+        problem = _check_named_file(directory / name, size, sha256)
+        if problem:
+            problems.append(problem)
+    whole_name, whole_size, whole_sha = manifest.get("file"), manifest.get("size"), manifest.get("sha256")
+    whole_note = "целый файл не проверялся (отсутствует)"
+    if isinstance(whole_name, str) and Path(whole_name).name == whole_name:
+        whole = directory / whole_name
+        if whole.exists():
+            problem = _check_named_file(whole, whole_size, whole_sha)
+            if problem:
+                problems.append(problem)
+            else:
+                whole_note = "целый файл сходится"
+    if problems:
+        raise ValidationError(
+            "Промпт не принят: " + "; ".join(problems) + ". Запросите перепосылку, промпт не выполняйте.")
+    return f"OK: {args.manifest}: частей {len(parts)} проверено, {whole_note}"
+
+
+INVALID_ANSWER_MAX_CORRECTIONS = 3  # коррекций на шаг — и дальше пауза+эскалация (D-015)
+
+
+class _StartGateRefused(ValidationError):
+    """Отказ гейта старта B0 (репетиция/лимит перевыдач).
+
+    Это не дефект формата ответа агента, поэтому apply/watch такой отказ не
+    карантинят и коррекцию не выдают: файл остаётся у подателя/в inbox, а
+    решает оператор (репетиция заново, правка плана или stop).
+    """
+
+
+def _mission_rehearsal_context(store: Store, project_id: str) -> dict[str, Any] | None:
+    """Активная миссия проекта и её репетиционный контекст B0 из базы и журнала.
+
+    None — активной миссии нет: тогда работают обычные отказы store. Критерии
+    берутся из последнего применённого proposal (тот же источник, что
+    ``store._mission_criteria``), bootstrap — из деталей ``mission_started``;
+    репетиция требуется только обычной миссии v2 с критериями.
+    """
+    with store._read() as conn:
+        mission = conn.execute(
+            "SELECT id, base_sha, stage, cards_json, paused FROM missions"
+            " WHERE project_id = ? AND status = 'active' ORDER BY rowid DESC LIMIT 1",
+            (project_id,)).fetchone()
+        if mission is None:
+            return None
+        mission_id = mission["id"]
+        criteria = None
+        plan_event_id = None
+        row = conn.execute(
+            "SELECT id, details_json FROM events WHERE mission_id = ?"
+            " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
+            (mission_id,)).fetchone()
+        if row is not None:
+            plan_event_id = row["id"]
+            criteria = json.loads(row["details_json"]).get("criteria") or None
+        bootstrap = False
+        row = conn.execute(
+            "SELECT details_json FROM events WHERE mission_id = ? AND event_type = 'mission_started'"
+            " ORDER BY id LIMIT 1", (mission_id,)).fetchone()
+        if row is not None:
+            bootstrap = bool(json.loads(row["details_json"]).get("bootstrap"))
+        latest = None
+        rehearsal_event_id = None
+        row = conn.execute(
+            "SELECT id, details_json FROM events WHERE mission_id = ? AND event_type = 'rehearsal_result'"
+            " ORDER BY id DESC LIMIT 1", (mission_id,)).fetchone()
+        if row is not None:
+            rehearsal_event_id = row["id"]
+            latest = json.loads(row["details_json"])
+        # Замечание 3: запись репетиции старше последнего принятого плана
+        # недействительна (перевыдача обнуляет прежнюю запись).
+        rehearsal_stale = (rehearsal_event_id is not None and plan_event_id is not None
+                           and rehearsal_event_id <= plan_event_id)
+        prompts_issued = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ? AND event_type = 'prompt_issued'",
+            (mission_id,)).fetchone()[0]
+        executor_results = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
+            " AND event_type = 'executor_result_applied'", (mission_id,)).fetchone()[0]
+        try:
+            cards = json.loads(mission["cards_json"] or "[]")
+        except (TypeError, ValueError):
+            cards = []
+    return {
+        "mission_id": mission_id,
+        "base_sha": mission["base_sha"],
+        "stage": mission["stage"],
+        "cards": cards if isinstance(cards, list) else [],
+        "required": bool(criteria) and not bootstrap,
+        "latest_rehearsal": latest,
+        "rehearsal_stale": rehearsal_stale,
+        "paused": bool(mission["paused"]),
+        "prompts_issued": prompts_issued,
+        "executor_results": executor_results,
+    }
+
+
+def _rehearsal_missing_text() -> str:
+    return (process.rehearsal_refusal_text({"required": True, "clear": False, "stale": False,
+                                            "blocked": []})
+            + " Запишите результат ответом rehearsal_result через apply "
+              "(конверт: type, project_id, mission_id, base_sha; записи — по карточкам плана).")
+
+
+def _require_latest_rehearsal_clear(context: dict[str, Any]) -> None:
+    """Актуальная запись репетиции обязана существовать, быть после последнего
+    принятого плана и не содержать blocked (тот же текст, что у гейта ядра)."""
+    latest = context["latest_rehearsal"]
+    if latest is None:
+        raise _StartGateRefused(_rehearsal_missing_text())
+    if context.get("rehearsal_stale"):
+        raise _StartGateRefused(process.rehearsal_refusal_text(
+            {"stale": True, "blocked": process.blocked_cards(latest.get("results") or [])}))
+    try:
+        process.require_rehearsal_clear(latest.get("results") or [])
+    except ValidationError as exc:
+        raise _StartGateRefused(str(exc)) from exc
+
+
+def _require_rehearsal_before_start(store: Store, project_id: str) -> None:
+    """B0 слой 2 у выдачи первого промпта Executor (команды prompt и handoff).
+
+    Гейт действует только до старта: обычная миссия v2 с применённым планом и
+    ни разу не выданным промптом Executor — в обоих режимах исполнения
+    (последовательном и параллельном: этап миссии там разный, а старт один).
+    После первого промпта репетиция старт уже не гейтит (миссия с выданным
+    промптом не застревает); отсутствующая/устаревшая запись и любой blocked
+    запрещают выдачу.
+    """
+    context = _mission_rehearsal_context(store, project_id)
+    if context is None or not context["required"] or not context["cards"]:
+        return
+    if context["prompts_issued"]:
+        return
+    _require_latest_rehearsal_clear(context)
+
+
+def _require_plan_revision_budget(store: Store, payload: Any) -> None:
+    """B0 критерий 4: перевыдач плана до старта — не более трёх.
+
+    Считаются уже применённые версии плана (события ``mission_proposal_applied``):
+    первая версия и до ``MAX_PLAN_REVISIONS`` перевыдач проходят, следующая
+    отклоняется до любой записи и без карантина. Попытки карточек петля не
+    тратит — карточки ещё не открывались (см. ``process._require_reproposal_allowed``).
+
+    Замечание 11 (попытка 3): повтор уже принятого ответа распознаётся раньше
+    бюджета — шаг такого payload уже закрыт принятым ответом, поэтому проверку
+    выполняет Store (duplicate), а не бюджетный отказ.
+    """
+    if not isinstance(payload, dict) or payload.get("type") != "mission_proposal":
+        return
+    mission_id = payload.get("mission_id") if isinstance(payload.get("mission_id"), str) else None
+    step_id = payload.get("step_id") if isinstance(payload.get("step_id"), str) else None
+    with store._read() as conn:
+        if mission_id is None and step_id:
+            row = conn.execute("SELECT mission_id FROM steps WHERE id = ?", (step_id,)).fetchone()
+            mission_id = row["mission_id"] if row is not None else None
+        if mission_id is None:
+            return
+        if step_id is not None:
+            answered = conn.execute(
+                "SELECT 1 FROM answers WHERE step_id = ? LIMIT 1", (step_id,)).fetchone()
+            if answered is not None:
+                # Повтор уже принятого ответа: duplicate распознаёт Store раньше бюджета.
+                return
+        applied = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
+            " AND event_type = 'mission_proposal_applied'", (mission_id,)).fetchone()[0]
+    if applied > process.MAX_PLAN_REVISIONS:
+        raise _StartGateRefused(
+            f"Перевыдача плана (B0): лимит {process.MAX_PLAN_REVISIONS} перевыдач до первого "
+            f"промпта Executor исчерпан (уже применено версий плана: {applied}). Дальше — "
+            "только stop этой миссии и новая миссия; попытки карточек не потрачены.")
+
+
+def _require_rehearsal_before_first_result(store: Store, payload: Any) -> None:
+    """B0 слой 2 у приёмки первого результата Executor (apply и watch).
+
+    Даже если промпт получен в обход prompt/handoff, старт миссии без чистой
+    репетиции не принимается: отсутствие записи или blocked — отказ до записи
+    и без карантина. После первого принятого результата гейт не действует.
+
+    Замечание 10 (попытка 3): старт считается одинаково везде — выданный
+    промпт (``prompt_issued`` в журнале, как у ядра ``execution_started``)
+    означает, что миссия уже стартовала, и гейт её больше не держит. Иначе
+    миссия с промптом, выданным прежней версией базы, застревает: Store
+    результат принимает, cli отклоняет, записать репетицию уже нельзя.
+    """
+    if not isinstance(payload, dict) or payload.get("type") != "executor_result":
+        return
+    project_id = payload.get("project_id") if isinstance(payload.get("project_id"), str) else None
+    mission_id = payload.get("mission_id") if isinstance(payload.get("mission_id"), str) else None
+    step_id = payload.get("step_id") if isinstance(payload.get("step_id"), str) else None
+    with store._read() as conn:
+        if step_id:
+            row = conn.execute(
+                "SELECT project_id, mission_id FROM steps WHERE id = ?", (step_id,)).fetchone()
+            if row is not None:
+                project_id, mission_id = row["project_id"], row["mission_id"]
+        if project_id is None or mission_id is None:
+            return
+        accepted = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
+            " AND event_type = 'executor_result_applied'", (mission_id,)).fetchone()[0]
+        if accepted:
+            return
+    context = _mission_rehearsal_context(store, project_id)
+    if context is None or context["mission_id"] != mission_id or not context["required"]:
+        return
+    if context["prompts_issued"]:
+        # Промпт уже выдан — миссия стартовала (ядро решает так же); гейт не держит.
+        return
+    _require_latest_rehearsal_clear(context)
+
+
+def _record_rehearsal_result(store: Store, payload: Any) -> dict[str, Any]:
+    """Записать результат репетиции B0 (слой 2) в журнал активной миссии.
+
+    Отдельной команды у репетиции нет: запись идёт обычным каналом ответов —
+    ``apply`` с типом ``rehearsal_result`` (watch принимает такой же файл из
+    inbox). Оракулы во временной копии base_sha запускает оператор/агент;
+    программа команды из результата не исполняет — ответ есть только данные.
+    Запись осмысленна только до первого промпта Executor и только для обычной
+    миссии v2: принятый план уже известен, старт ещё не начался. Состоятельные
+    отказы (нет миссии, старт уже был, пауза) — _StartGateRefused без карантина;
+    ошибка формата — ValidationError как у остальных ответов: caller её карантинит.
+    """
+    project_id = payload.get("project_id") if isinstance(payload, dict) else None
+    if not isinstance(project_id, str) or not project_id:
+        raise _StartGateRefused("rehearsal_result.project_id: ожидается строка с id проекта")
+    context = _mission_rehearsal_context(store, project_id)
+    if context is None:
+        raise _StartGateRefused("rehearsal_result: у проекта нет активной миссии.")
+    if not context["cards"]:
+        raise _StartGateRefused(
+            "rehearsal_result: план миссии ещё не применён — сначала примите proposal, "
+            "репетиция идёт по его карточкам.")
+    if not context["required"]:
+        raise _StartGateRefused(
+            "rehearsal_result: репетиция B0 требуется только обычной миссии proposal v2 "
+            "(с критериями миссии); у этой миссии критериев нет или она планировочная (bootstrap).")
+    if context["prompts_issued"] or context["executor_results"]:
+        raise _StartGateRefused(
+            "rehearsal_result: репетиция выполняется до первого промпта Executor, а миссия уже "
+            "стартовала — поздняя запись репетиции не пишется.")
+    if context.get("paused"):
+        # Замечание 8: пауза действует и на запись репетиции, как на ответы шагов.
+        raise _StartGateRefused(
+            "rehearsal_result: процесс приостановлен, запись не выполнена. "
+            "После resume эту же запись можно применить повторно.")
+    # Ошибка формата ответа — ValidationError как у остальных ответов (D-015):
+    # caller карантинит файл с причиной. Состоятельные отказы выше — без карантина.
+    result = read_rehearsal_result(payload, context["cards"], base_sha=context["base_sha"])
+    if result["mission_id"] != context["mission_id"]:
+        raise _StartGateRefused(
+            f"rehearsal_result: миссия {result['mission_id']} не соответствует "
+            f"активной миссии {context['mission_id']}.")
+    blocked = process.blocked_cards(result["results"])
+    with store._write() as conn:
+        _add_event(conn, project_id, context["mission_id"], "rehearsal_result",
+                   context["stage"], context["stage"],
+                   {"base_sha": result["base_sha"], "results": result["results"], "blocked": blocked})
+    returned: dict[str, Any] = {"mission_id": context["mission_id"], "base_sha": result["base_sha"],
+                                "results": result["results"], "blocked": blocked}
+    if blocked:
+        returned["next"] = (f"Старт запрещён: заблокированы карточки {', '.join(blocked)}. "
+                            "Исправьте план перевыдачей proposal и запишите репетицию заново.")
+    return returned
+
+
+def _apply_answer(store: Store, args: argparse.Namespace) -> Any:
+    """Ручной apply: отказ валидации карантинит ответ и выдаёт коррекцию (D-015).
+
+    Прямой ``--file`` bridge-проекта обязан называться канонически (D-010);
+    stdin и ``--json`` имени файла не имеют. Ошибка чтения входа — отказ как
+    раньше: карантинить нечего. Занятая база и неподтверждённая запись — тоже
+    не карантин: исход неизвестен, файл остаётся для повторной попытки.
+    """
+    raw = _read_answer(args)
+    source = Path(args.file) if args.file else None
+    payload = None
+    try:
+        payload = parse_agent_answer(raw)
+        # Гейты старта B0 — до записи и без карантина (см. _StartGateRefused):
+        # бюджет перевыдач плана и чистая репетиция у первого результата.
+        _require_plan_revision_budget(store, payload)
+        _require_rehearsal_before_first_result(store, payload)
+        if isinstance(payload, dict) and payload.get("type") == "rehearsal_result":
+            # Репетиция B0 — не шаг-ответ: записывается в журнал напрямую.
+            return _record_rehearsal_result(store, payload)
+        result = store.apply_result(payload, answer_filename=source.name if source else None)
+    except (_StartGateRefused, process.StartRefused):
+        raise
+    except (ConcurrencyError, UnconfirmedWriteError):
+        raise
+    except OrchestratorError as exc:
+        error = add_error_context(raw, exc) if isinstance(exc, ValidationError) else exc
+        try:
+            info = _quarantine_invalid_answer(store, raw=raw, payload=payload,
+                                              error=str(error), source=source)
+        except (OSError, ValidationError) as quarantine_error:
+            raise ValidationError(
+                f"{error}\nКарантин не выполнен ({quarantine_error}); исходный файл оставлен на месте."
+            ) from exc
+        if info is None:  # пауза/blocked: отказ не о содержимом ответа — файл не трогаем
+            raise
+        raise ValidationError(f"{error}\n{_invalid_answer_note(info)}") from exc
+    if result.get("applied"):
+        _record_invalid_answer_corrected(store, payload)
+    return result
+
+
+_STEP_CONTEXT_SQL = (
+    "SELECT steps.id AS step_id, steps.project_id AS project_id, steps.mission_id AS mission_id,"
+    " steps.stage AS stage, steps.status AS step_status, steps.card_index AS card_index,"
+    " steps.attempt AS attempt, missions.status AS mission_status, missions.paused AS paused,"
+    " missions.execution_mode AS execution_mode, missions.cards_json AS cards_json"
+    " FROM steps JOIN missions ON missions.id = steps.mission_id"
+)
+
+
+def _context_from_row(row: Any) -> dict[str, Any]:
+    card_id = None
+    code_change = None
+    if row["card_index"] is not None:
+        try:
+            cards = json.loads(row["cards_json"] or "[]")
+        except (TypeError, ValueError):
+            cards = []
+        if isinstance(cards, list) and 0 <= row["card_index"] < len(cards) \
+                and isinstance(cards[row["card_index"]], dict):
+            card = cards[row["card_index"]]
+            card_id = card.get("id")
+            code_change = bool(card["code_change"]) if "code_change" in card else None
+    return {
+        "step_id": row["step_id"],
+        "project_id": row["project_id"],
+        "mission_id": row["mission_id"],
+        "stage": row["stage"],
+        "step_status": row["step_status"],
+        "attempt": row["attempt"],
+        "card_id": card_id,
+        "code_change": code_change,
+        "parallel": row["execution_mode"] == process.PARALLEL_MODE,
+        "paused": bool(row["paused"]) and row["mission_status"] == "active",
+        "blocked": row["mission_status"] == "blocked",
+    }
+
+
+def _invalid_answer_context(store: Store, payload: Any) -> dict[str, Any] | None:
+    """Шаг, на который претендовал ответ, либо единственный открытый шаг (D-015).
+
+    Битый JSON и чужой ``step_id`` шага не называют — тогда коррекция выдаётся
+    на единственный открытый шаг (миссия последовательная), а в параллельной
+    без точного шага коррекцию некому адресовать: ответ всё равно уходит в
+    карантин с причиной.
+    """
+    payload_step = payload.get("step_id") if isinstance(payload, dict) else None
+    payload_project = payload.get("project_id") if isinstance(payload, dict) else None
+    payload_mission = payload.get("mission_id") if isinstance(payload, dict) else None
+    with store._read() as conn:
+        row = None
+        if isinstance(payload_step, str) and payload_step:
+            row = conn.execute(f"{_STEP_CONTEXT_SQL} WHERE steps.id = ?", (payload_step,)).fetchone()
+        if row is None:
+            candidates = conn.execute(
+                f"{_STEP_CONTEXT_SQL} WHERE steps.status = 'open'"
+                " AND missions.status IN ('active', 'blocked') ORDER BY steps.number").fetchall()
+            if isinstance(payload_mission, str) and \
+                    any(item["mission_id"] == payload_mission for item in candidates):
+                candidates = [item for item in candidates if item["mission_id"] == payload_mission]
+            elif isinstance(payload_project, str) and \
+                    any(item["project_id"] == payload_project for item in candidates):
+                candidates = [item for item in candidates if item["project_id"] == payload_project]
+            if len(candidates) == 1:
+                row = candidates[0]
+        if row is not None:
+            return _context_from_row(row)
+        # Шаг не определён: события привяжем к миссии/проекту из ответа, если они есть в базе.
+        if isinstance(payload_mission, str):
+            mission = conn.execute(
+                "SELECT id, project_id, execution_mode, status, paused FROM missions WHERE id = ?",
+                (payload_mission,)).fetchone()
+            if mission is not None:
+                return {
+                    "step_id": None, "project_id": mission["project_id"], "mission_id": mission["id"],
+                    "stage": None, "step_status": None, "attempt": None, "card_id": None,
+                    "code_change": None,
+                    "parallel": mission["execution_mode"] == process.PARALLEL_MODE,
+                    "paused": bool(mission["paused"]) and mission["status"] == "active",
+                    "blocked": mission["status"] == "blocked",
+                }
+        if isinstance(payload_project, str) and conn.execute(
+                "SELECT 1 FROM projects WHERE id = ?", (payload_project,)).fetchone():
+            return {
+                "step_id": None, "project_id": payload_project, "mission_id": None, "stage": None,
+                "step_status": None, "attempt": None, "card_id": None, "code_change": None,
+                "parallel": False, "paused": False, "blocked": False,
+            }
+    return None
+
+
+def _invalid_answer_note(info: dict[str, Any]) -> str:
+    """Одна строка для подателя и владельца: куда ушёл ответ и где коррекция."""
+    parts = [f"ответ в карантине rejected/: {info['quarantined_file']}; "
+             f"машинная причина: {info['error_json']}"]
+    if info["correction_file"]:
+        parts.append(f"исправляющий промпт: {info['correction_file']} "
+                     f"(коррекция {info['correction_number']} из {INVALID_ANSWER_MAX_CORRECTIONS}, "
+                     "попытка не потрачена)")
+    if info["paused"]:
+        parts.append("шаг поставлен на паузу с эскалацией владельцу")
+    return " ".join(parts) + "."
+
+
+def _quarantine_invalid_answer(store: Store, *, raw: str, payload: Any, error: str,
+                               source: Path | None, rejected_dir: Path | None = None) -> dict[str, Any] | None:
+    """Невалидный ответ: rejected/ с машинной причиной и коррекция подателю (D-015).
+
+    Возвращает сведения для сообщения либо ``None``, когда отказ вызван паузой
+    или блокировкой миссии: такой ответ не бракуется — после resume он
+    применим как есть, шаг и попытка сохранены.
+    """
+    context = _invalid_answer_context(store, payload)
+    if context is not None and (context["paused"] or context["blocked"]):
+        return None
+    rejected_dir = rejected_dir or store.path.absolute().parent / "rejected"
+    rejected_dir.mkdir(parents=True, exist_ok=True)
+    step_id = context["step_id"] if context else None
+    payload_step = payload.get("step_id") if isinstance(payload, dict) else None
+    known_step = step_id or (payload_step if isinstance(payload_step, str) and payload_step else None)
+    expected_type = None
+    if context is not None and context["stage"]:
+        expected_type = process.EXPECTED_ANSWER.get(context["stage"])
+    if expected_type is None and isinstance(payload, dict) and payload.get("type") in ANSWER_TYPES:
+        expected_type = payload["type"]
+    allowed_fields = answer_allowed_fields(
+        expected_type, code_change=context["code_change"] if context else None,
+        parallel=bool(context and context["parallel"])) if expected_type else []
+    expected_filename = answer_file_name(known_step) if known_step else None
+    first_error = error.splitlines()[0] if error.splitlines() else error
+
+    correction_number = None
+    correction_path = None
+    paused_after = False
+    if context is not None and step_id and context["step_status"] == "open":
+        with store._read() as conn:
+            issued = len(_correction_ids(conn, step_id))
+        if issued + 1 > INVALID_ANSWER_MAX_CORRECTIONS:
+            paused_after = True  # лимит исчерпан: коррекции больше нет, сразу пауза+эскалация
+        else:
+            correction_number = issued + 1
+            paused_after = correction_number == INVALID_ANSWER_MAX_CORRECTIONS
+            outbox = store.path.absolute().parent / "outbox"
+            outbox.mkdir(parents=True, exist_ok=True)
+            correction_path = _unique_path(outbox, f"correction-{step_id}-{correction_number}.txt")
+            _save(build_correction_prompt(
+                step_id=step_id, project_id=context["project_id"], mission_id=context["mission_id"],
+                card_id=context["card_id"], attempt=context["attempt"], expected_type=expected_type,
+                expected_filename=expected_filename, allowed_fields=allowed_fields, error_text=error,
+                correction_number=correction_number,
+                max_corrections=INVALID_ANSWER_MAX_CORRECTIONS, paused_after=paused_after),
+                str(correction_path), prefix="correction")
+
+    source_name = source.name if source else (expected_filename or "answer-unknown.json")
+    destination = _unique_path(rejected_dir, source_name)
+    reason = {
+        "reason": first_error,
+        "error": error,
+        "expected_filename": expected_filename,
+        "expected_type": expected_type,
+        "allowed_fields": allowed_fields,
+        "step_id": known_step,
+        "source_file": source_name,
+        "quarantined_file": destination.name,
+        "correction_number": correction_number,
+        "max_corrections": INVALID_ANSWER_MAX_CORRECTIONS,
+        "correction_file": correction_path.name if correction_path else None,
+        "attempt_consumed": False,
+        "paused_after_correction": paused_after,
+        "escalation": "owner" if paused_after else None,
+    }
+    suffix = [
+        f"Машинно-читаемая причина: {destination.stem}.error.json",
+        f"Ожидаемое имя файла: {expected_filename or '—'}",
+        f"Ожидаемый тип ответа: {expected_type or '—'}",
+        f"Допустимые поля: {', '.join(allowed_fields) or '—'}",
+        f"Шаг: {known_step or '—'}",
+        "Коррекция: " + (f"{correction_number} из {INVALID_ANSWER_MAX_CORRECTIONS}"
+                         f" ({correction_path.name})" if correction_path else "не выдавалась"),
+    ]
+    if correction_path:
+        suffix.append("Попытка не потрачена: шаг остаётся открытым.")
+    _save(error.rstrip() + "\n\n" + "\n".join(suffix),
+          str(rejected_dir / f"{destination.stem}.error.txt"), prefix="error")
+    _save(json.dumps(reason, ensure_ascii=False, indent=2),
+          str(rejected_dir / f"{destination.stem}.error.json"), prefix="error")
+    if source is not None:
+        _move_without_overwrite(source, destination)
+    else:
+        _save(raw, str(destination), prefix="answer")
+
+    if context is not None and context["project_id"] and context["mission_id"]:
+        # answer_step_id ссылается на answers(step_id): у открытого (или уже
+        # закрытого чужим ответом) шага сослаться на него нельзя, поэтому шаг
+        # назван в details; событие видно в истории проекта.
+        with store._write() as conn:
+            _add_event(conn, context["project_id"], context["mission_id"], "invalid_answer_detected",
+                       context["stage"], context["stage"],
+                       {"reason": first_error, "source_file": source_name,
+                        "expected_filename": expected_filename, "expected_type": expected_type,
+                        "allowed_fields": allowed_fields, "step_id": known_step,
+                        "correction_number": correction_number,
+                        "max_corrections": INVALID_ANSWER_MAX_CORRECTIONS,
+                        "attempt_consumed": False})
+            if correction_path:
+                _add_event(conn, context["project_id"], context["mission_id"], "correction_issued",
+                           context["stage"], context["stage"],
+                           {"correction_number": correction_number,
+                            "max_corrections": INVALID_ANSWER_MAX_CORRECTIONS,
+                            "correction_file": correction_path.name, "step_id": step_id,
+                            "expected_filename": expected_filename, "allowed_fields": allowed_fields,
+                            "attempt_consumed": False, "paused_after_correction": paused_after,
+                            "escalation": "owner" if paused_after else None})
+    if paused_after and context is not None:
+        try:
+            store.pause(context["project_id"])
+        except OrchestratorError:
+            pass  # уже на паузе (гонка): эскалация уже записана событиями выше
+    return {
+        "quarantined_file": str(destination),
+        "error_json": str(rejected_dir / f"{destination.stem}.error.json"),
+        "correction_file": str(correction_path) if correction_path else None,
+        "correction_number": correction_number,
+        "paused": paused_after,
+        "step_id": known_step,
+    }
+
+
+def _correction_ids(conn: Any, step_id: str) -> list[int]:
+    """События correction_issued шага в порядке журнала.
+
+    ``answer_step_id`` у них пуст (FK на answers, а ответа ещё нет), поэтому
+    шаг берётся из ``details``.
+    """
+    ids = []
+    for row in conn.execute(
+            "SELECT id, details_json FROM events WHERE event_type = 'correction_issued' ORDER BY id"):
+        try:
+            details = json.loads(row["details_json"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(details, dict) and details.get("step_id") == step_id:
+            ids.append(row["id"])
+    return ids
+
+
+def _record_invalid_answer_corrected(store: Store, payload: Any) -> None:
+    """После применённого исправления — событие ``invalid_answer_corrected`` (D-015).
+
+    Применённый ответ уже в базе: сбой записи этого события не должен
+    превращать успех в отказ, поэтому исключение здесь только глушится.
+    """
+    step_id = payload.get("step_id") if isinstance(payload, dict) else None
+    if not isinstance(step_id, str) or not step_id:
+        return
+    try:
+        with store._write() as conn:
+            row = conn.execute(
+                "SELECT project_id, mission_id, stage FROM steps WHERE id = ?", (step_id,)).fetchone()
+            if row is None:
+                return
+            correction_ids = _correction_ids(conn, step_id)
+            if not correction_ids:
+                return
+            last_corrected = conn.execute(
+                "SELECT MAX(id) FROM events WHERE event_type = 'invalid_answer_corrected'"
+                " AND answer_step_id = ?", (step_id,)).fetchone()[0]
+            if last_corrected is not None and last_corrected > correction_ids[-1]:
+                return
+            corrections = len(correction_ids)
+            _add_event(conn, row["project_id"], row["mission_id"], "invalid_answer_corrected",
+                       row["stage"], row["stage"],
+                       {"corrections": corrections, "step_id": step_id}, answer_step_id=step_id)
+    except Exception:
+        return
+
+
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
     """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C, SIGTERM или паузы миссии.
 
     Применённый ответ уходит в соседнюю applied/ с файлом результата, отклонённый —
-    в rejected/ с файлом точной ошибки; повтор уже применённого ответа отмечает
-    duplicate и второй раз не применяется (как apply). В паузе приёмка не работает:
+    в rejected/ с точной ошибкой (текст и машинный JSON: ожидаемое имя файла,
+    допустимые поля), а подателю выдаётся исправляющий промпт на тот же открытый
+    шаг без траты попытки (D-015, не более трёх коррекций — дальше пауза);
+    повтор уже применённого ответа отмечает duplicate и второй раз не
+    применяется (как apply). В паузе приёмка не работает:
     watch останавливается сам, файлы остаются в inbox до resume и нового запуска.
     """
     if not math.isfinite(interval) or interval <= 0:
@@ -600,21 +1342,48 @@ def process_inbox_once(store: Store, inbox: Path) -> list[str]:
 def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path) -> str:
     """Применить один файл из inbox ровно как apply; исходник уходит в applied/ или rejected/."""
     raw = ""
+    payload = None
     try:
         raw = _read_file(str(path))
         payload = parse_agent_answer(raw)
     except ValidationError as exc:
-        return _reject_answer(path, rejected, str(add_error_context(raw, exc)))
+        return _reject_invalid_answer(store, path, rejected, raw, payload,
+                                      str(add_error_context(raw, exc)))
+    if isinstance(payload, dict) and payload.get("type") == "rehearsal_result":
+        try:
+            recorded = _record_rehearsal_result(store, payload)
+        except _StartGateRefused as exc:
+            return (f"{path.name}: репетиция не записана ({exc}); "
+                    "файл оставлен в inbox для повторной попытки.")
+        except (ConcurrencyError, UnconfirmedWriteError) as exc:
+            # Замечание 8: занятая база не останавливает watch — файл остаётся в inbox.
+            return f"{path.name}: репетиция не записана ({exc}); файл оставлен в inbox для повторной попытки."
+        except ValidationError as exc:
+            # Ошибка формата записи — карантин с причиной (D-015), файл уходит из inbox.
+            return _reject_invalid_answer(store, path, rejected, raw, payload,
+                                          str(add_error_context(raw, exc)))
+        destination = _unique_path(applied, path.name)
+        _save(json.dumps(recorded, ensure_ascii=False, indent=2),
+              str(applied / f"{destination.stem}.result.json"), prefix="result")
+        _move_without_overwrite(path, destination)
+        return f"{path.name}: репетиция B0 записана для миссии {recorded['mission_id']}."
     try:
+        # Те же гейты старта B0, что у apply: отказ — не карантин, файл остаётся
+        # в inbox до записи репетиции/новой миссии оператором.
+        _require_plan_revision_budget(store, payload)
+        _require_rehearsal_before_first_result(store, payload)
         result = store.apply_result(payload)
+    except (_StartGateRefused, process.StartRefused) as exc:
+        return f"{path.name}: не применён ({exc}); файл оставлен в inbox для повторной попытки."
     except (ConcurrencyError, UnconfirmedWriteError) as exc:
         # Исход перехода неизвестен или база временно занята: файл не отклоняем
         # окончательно, следующий проход повторит попытку.
         return f"{path.name}: не применён ({exc}); файл оставлен в inbox для повторной попытки."
-    except ValidationError as exc:
-        return _reject_answer(path, rejected, str(add_error_context(raw, exc)))
     except OrchestratorError as exc:
-        return _reject_answer(path, rejected, str(exc))
+        error = add_error_context(raw, exc) if isinstance(exc, ValidationError) else exc
+        return _reject_invalid_answer(store, path, rejected, raw, payload, str(error))
+    if result.get("applied"):
+        _record_invalid_answer_corrected(store, payload)
     destination = _unique_path(applied, path.name)
     _save(json.dumps(result, ensure_ascii=False, indent=2), str(applied / f"{destination.stem}.result.json"),
           prefix="result")
@@ -624,13 +1393,15 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
     return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}."
 
 
-def _reject_answer(path: Path, rejected: Path, reason: str) -> str:
-    """Отклонённый ответ и точная первая ошибка — файлами в rejected/."""
-    destination = _unique_path(rejected, path.name)
-    _save(reason, str(rejected / f"{destination.stem}.error.txt"), prefix="error")
-    _move_without_overwrite(path, destination)
-    first = reason.splitlines()[0] if reason.splitlines() else reason
-    return f"{path.name}: отклонён — {first}"
+def _reject_invalid_answer(store: Store, path: Path, rejected: Path, raw: str, payload: Any,
+                           error_text: str) -> str:
+    """Отклонённый ответ: карантин rejected/ с машинной причиной и коррекция подателю (D-015)."""
+    info = _quarantine_invalid_answer(store, raw=raw, payload=payload, error=error_text,
+                                     source=path, rejected_dir=rejected)
+    first = error_text.splitlines()[0] if error_text.splitlines() else error_text
+    if info is None:  # пауза/blocked посреди прохода: файл остаётся в inbox до resume
+        return f"{path.name}: не применён ({first}); файл оставлен в inbox для повторной попытки."
+    return f"{path.name}: отклонён — {first} {_invalid_answer_note(info)}"
 
 
 def _unique_path(directory: Path, name: str) -> Path:
@@ -729,7 +1500,11 @@ def _save(text: str, name: str, *, prefix: str = "prompt") -> dict[str, str]:
     Данные пишутся в черновик рядом. О черновике, который остался, владелец узнаёт при любом исходе —
     кроме одного: если процесс убьют, сказать об этом будет некому.
     """
-    data = _saved_bytes(text)
+    return _save_bytes(_saved_bytes(text), name, prefix=prefix)
+
+
+def _save_bytes(data: bytes, name: str, *, prefix: str = "prompt") -> dict[str, str]:
+    """Как ``_save``, но с готовыми байтами: используется для частей промпта и манифеста."""
     draft = os.path.join(os.path.dirname(name), f"{prefix}-{uuid.uuid4().hex}.partial")
     try:
         file = open(draft, "xb")
@@ -748,6 +1523,27 @@ def _save(text: str, name: str, *, prefix: str = "prompt") -> dict[str, str]:
     if stopped is not None:
         raise type(stopped)(f"{stopped} {left}".strip()) from stopped
     return {"saved": name, **({"warning": left} if left else {})}
+
+
+def _write_exact(path: Path, data: bytes, *, prefix: str) -> bool:
+    """Записать готовые байты в ``path``, не перезаписывая чужой файл.
+
+    ``True`` — файл уже был и совпадал байт-в-байт (повторный handoff), записывать нечего.
+    Любое расхождение — явный отказ, а не молчаливая замена.
+    """
+    if path.exists():
+        try:
+            existing = path.read_bytes()
+        except OSError as exc:
+            raise ValidationError(f"Не удалось прочитать файл {path}: {exc.strerror or exc}.") from exc
+        if existing != data:
+            raise ValidationError(
+                f"Файл {path} уже существует и не совпадает с готовым содержимым: он не будет "
+                "перезаписан. Переименуйте или удалите его вручную и повторите handoff."
+            )
+        return True
+    _save_bytes(data, str(path), prefix=prefix)
+    return False
 
 
 def _write_and_publish(file: BinaryIO, draft: str, name: str, data: bytes) -> None:

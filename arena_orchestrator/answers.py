@@ -28,6 +28,7 @@ from .validation import (
     require_keys,
     require_line,
     require_objects,
+    require_optional_text,
     require_sha,
     require_text,
     require_texts,
@@ -43,9 +44,27 @@ KINDS = ("mission_proposal", "executor_result", "auditor_result", "clarification
 ANSWER_TYPES = KINDS + ("executor_feedback", "feedback_resolution")
 FEEDBACK_KINDS = ("question", "blocker", "scope_request", "spec_conflict", "proposal", "dispute")
 RESOLUTIONS = ("answer", "revise_card", "physical_blocker")
+# Claim-freeze и Arbiter (Этап 3): со второй попытки у proposal v2-карточки
+# критерии заморожены, rework аудитора обязан нести структурированные
+# blocking_findings, а спор Executor<->Auditor решает Arbiter. Шаг Arbiter —
+# стадия AUDITOR, а его ответ — та же форма auditor_result плюс поле
+# arbiter_verdict: поэтому проверка типа шага в store и replay по verdict
+# (pass/rework/clarification) работают без изменений. Соответствие вердиктов
+# фиксировано здесь и проверяется в read_auditor_result.
+ARBITER_VERDICTS = ("UPHOLD_EXECUTOR", "UPHOLD_AUDITOR", "BAD_SPEC")
+_ARBITER_VERDICT_FOR = {"UPHOLD_EXECUTOR": "pass", "UPHOLD_AUDITOR": "rework",
+                        "BAD_SPEC": "clarification"}
+FINDING_FIELDS = {"id", "file", "symptom", "failing_check", "required_fix"}
 # Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
 # попыток (revision считается по принятым ответам в replay, а не по попыткам).
 MAX_CARD_REVISIONS = 1
+# Репетиция B0 (Этап 3, слой 2): между принятым планом и первым промптом
+# Executor оракул запускается на base_sha во временной копии; реально
+# выполненных прогонов (ready-now и blocked с ran=true) — не более пяти,
+# остальные карточки получают future-card-ready — проверено только наличие
+# инструмента. blocked запрещает старт миссии.
+REHEARSAL_STATUSES = ("ready-now", "future-card-ready", "blocked")
+MAX_REHEARSAL_RUNS = 5
 _ENVELOPE = {"type", "project_id", "mission_id", "step_id"}
 _CARD_ENVELOPE = _ENVELOPE | {"card_id", "attempt"}
 _IF_NOT_PASS = "on pass — how it was confirmed; on rework and clarification replace the whole list with []"
@@ -78,6 +97,48 @@ def answer_file_name(step_id: str) -> str:
     проверяет: файлы со старыми именами продолжают разбираться.
     """
     return f"answer-{step_id}.json"
+
+
+def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
+                          parallel: bool = False) -> list[str]:
+    """Допустимые поля ответа заданного типа — те же наборы, что проверяют ``read_*``.
+
+    Нужно коррекции невалидного ответа (D-015): карантинная причина называет не
+    только первую ошибку, но и полный список полей, которые примет повторная
+    подача. ``code_change`` различает два вида ``executor_result`` (коммит или
+    текст): при ``None`` возвращается объединение обоих вариантов.
+    """
+    if answer_type == "mission_proposal":
+        fields = _ENVELOPE | {"goal", "cards", "tool_feedback", "phase", "criteria", "plan"}
+    elif answer_type == "executor_result":
+        fields = _CARD_ENVELOPE | {"summary", "files_changed", "tool_feedback", "checks_run",
+                                   "checks_seconds"}
+        if code_change is not False:
+            fields |= {"sha", "branch", "pushed"}
+        if code_change is not True:
+            fields |= {"result_text"}
+    elif answer_type == "auditor_result":
+        fields = (_CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
+                                    "critical_security_issues", "resolved_security_issues"}
+                  | {"sha", "clarification_question", "unavailable_commits", "compared_commits",
+                     "tool_feedback", "blocking_findings", "arbiter_verdict", "card"})
+    elif answer_type == "executor_feedback":
+        fields = (_CARD_ENVELOPE | {"kind", "message", "blocking"}
+                  | {"tool_feedback", "requested_paths", "finding_ids"})
+    elif answer_type in ("feedback_resolution", "clarification_answer"):
+        fields = _CARD_ENVELOPE | {"answer", "tool_feedback", "resolution", "card"}
+    elif answer_type == "final_acceptance":
+        fields = (_ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues",
+                               "tool_feedback", "minor_dispositions"})
+        if parallel:
+            fields |= {"integrated_sha", "integration_basis"}
+    elif answer_type == "rehearsal_result":
+        # Репетиция B0 записывается оператором через apply, а не ответом на
+        # шаг: step_id у неё нет, конверт уже остального (см. read_rehearsal_result).
+        fields = {"type", "project_id", "mission_id", "base_sha", "results"}
+    else:
+        fields = set(_ENVELOPE)
+    return sorted(fields)
 
 
 def fingerprint(payload: dict[str, Any]) -> str:
@@ -212,6 +273,29 @@ def auditor_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids:
     }
 
 
+def arbiter_template(envelope: dict[str, Any], card: dict[str, Any], remark_ids: list[str],
+                     issue_ids: list[str], *, concerns: tuple[str, ...], compare: bool,
+                     compared_shas: Iterable[str] = (), include_compared: bool = False) -> dict[str, Any]:
+    """Шаблон шага Arbiter: та же форма auditor_result плюс arbiter_verdict.
+
+    Вердикты Arbiter отображаются на verdict replay-совместимо (см.
+    _ARBITER_VERDICT_FOR): UPHOLD_EXECUTOR — pass, UPHOLD_AUDITOR — rework,
+    BAD_SPEC — clarification с полной новой версией карточки в "card".
+    Поля blocking_findings в шаблоне нет, как у fix_cards в final_template:
+    их форму называет текст промпта Arbiter.
+    """
+    template = auditor_template(envelope, card, remark_ids, issue_ids, concerns=concerns,
+                                compare=compare, compared_shas=compared_shas,
+                                include_compared=include_compared)
+    # arbiter_verdict — настоящее допустимое значение по умолчанию (как verdict).
+    ordered: dict[str, Any] = {}
+    for key, value in template.items():
+        ordered[key] = value
+        if key == "verdict":
+            ordered["arbiter_verdict"] = "UPHOLD_EXECUTOR"
+    return ordered
+
+
 def _new_issues_template(concerns: tuple[str, ...]) -> list[dict[str, str]]:
     return [{
         "description": placeholder("a new critical issue and where it is; if there are none, replace the whole list with []"),
@@ -266,6 +350,8 @@ def final_template(envelope: dict[str, Any], card_ids: list[str], concerns: tupl
         ],
         "remarks": [placeholder("a remark; if there are none — an empty list []")],
         "critical_security_issues": _new_issues_template(concerns),
+        # D-016: опциональные return_for_rework/fix_cards в шаблон не входят —
+        # их форму и правила называет текст промпта финальной приёмки.
         "tool_feedback": [],
     }
     minors = list(minor_ids)
@@ -307,8 +393,8 @@ def read_envelope(payload: Any) -> dict[str, str]:
 
 
 _CARD_BASE_FIELDS = {"id", "title", "description", "criteria", "code_change"}
-_CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files"}
-_CARD_V2_OPTIONAL = {"commands", "cost", "risk"}
+_CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files", "commands"}
+_CARD_V2_OPTIONAL = {"cost", "risk"}
 
 
 def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[str, Any]:
@@ -326,6 +412,11 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
     # изменений. Поля карточек v2 сохраняются в cards_json как есть после
     # проверки формы; их исполнение (allowed_paths у executor-ответа, команды
     # и роли) — следующие карточки Этапа 2, здесь не добавляются.
+    # B0 слой 1: у карточки v2 oracle-команды обязательны — поля commands нет,
+    # список пуст или строка пуста: отказ называет карточку и поле, базу не
+    # трогает (условие миссии «нет oracle — карточка невалидна»). Наследие
+    # Этапа 2 в промптах (запасная строка регрессии без команд) остаётся
+    # только для legacy v1-карточек, у которых поля commands нет по определению.
     require_keys(payload, _ENVELOPE | {"goal", "cards"}, {"tool_feedback", "phase", "criteria", "plan"},
                  "mission_proposal")
     goal = require_text(payload["goal"], "goal")
@@ -346,6 +437,11 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
     cards = []
     for index, card in enumerate(raw_cards):
         where = f"cards[{index}]"
+        if v2 and isinstance(card, dict) and "commands" not in card:
+            raise ValidationError(
+                f"{where} (карточка {card.get('id')}): отсутствует обязательное поле commands: "
+                "у карточки v2 обязан быть непустой список oracle-команд "
+                "(нет oracle — карточка невалидна)")
         # depends_on необязателен для совместимости: старые ответы его не содержат
         # и означают отсутствие зависимостей. Режим миссии проверяет process.
         require_keys(card, required, optional, where)
@@ -365,9 +461,8 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
                                                   allow_empty=not parsed["code_change"])
             parsed["context_files"] = _read_paths(card["context_files"], f"{where}.context_files",
                                                   allow_empty=True)
-            if "commands" in card:
-                parsed["commands"] = require_texts(card["commands"], f"{where}.commands",
-                                                   allow_empty=True)
+            parsed["commands"] = require_texts(
+                card["commands"], f"{where} (карточка {parsed['id']}).commands", allow_empty=False)
             if "cost" in card:
                 parsed["cost"] = require_text(card["cost"], f"{where}.cost")
             if "risk" in card:
@@ -399,6 +494,96 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
             "plan: поле плана допустимо только в планировочной (bootstrap) миссии; "
             "начните её командой new-mission --bootstrap")
     return {"goal": goal, "cards": cards, "phase": phase, "criteria": mission_criteria, "plan": plan}
+
+
+def read_rehearsal_result(payload: Any, cards: list[dict[str, Any]], *, base_sha: str) -> dict[str, Any]:
+    """Проверить результат репетиции B0 (слой 2) по карточкам принятого плана.
+
+    Репетиция — не ответ на шаг: оператор записывает её ответом
+    ``rehearsal_result`` через обычную приёмку (``apply``/watch) до первого
+    промпта Executor. Оракулы во временной копии на ``base_sha``
+    запускает агент/оператор; программа команды из результата не исполняет —
+    ответ есть только данные, как у всех ответов агентов. Запись нужна по
+    каждой карточке плана; реально выполненных прогонов — не более пяти
+    (``ready-now`` и ``blocked`` с ``ran=true``), остальные —
+    ``future-card-ready`` (проверен только инструмент, ``ran=false``).
+    ``detail`` обязателен для ``ready-now`` (что запускалось и с каким
+    итогом, включая пробную правку из allowed_paths) и для ``blocked``
+    (причина и был ли прогон — поле ``ran``), чтобы аудитор мог перепроверить
+    результат. Статус ``ready-now`` требует объявленных команд оракула и
+    выполненного прогона. ``blocked`` запись не отменяет: он запрещает старт
+    (гейт ядра, слой 2, критерий 3).
+    """
+    if not isinstance(payload, dict):
+        raise ValidationError("rehearsal_result: ожидается JSON-объект")
+    require_keys(payload, {"type", "project_id", "mission_id", "base_sha", "results"}, set(),
+                 "rehearsal_result")
+    if payload["type"] != "rehearsal_result":
+        raise ValidationError("rehearsal_result.type: ожидается «rehearsal_result»")
+    project_id = require_text(payload["project_id"], "rehearsal_result.project_id")
+    mission_id = require_text(payload["mission_id"], "rehearsal_result.mission_id")
+    sha = require_sha(payload["base_sha"], "rehearsal_result.base_sha")
+    if sha != base_sha:
+        raise ValidationError(
+            f"rehearsal_result.base_sha: ожидается базовый SHA миссии {base_sha}, получен {sha}: "
+            "репетиция запускается во временной копии именно этого коммита")
+    raw = payload["results"]
+    if not isinstance(raw, list) or not raw:
+        raise ValidationError("rehearsal_result.results: ожидается непустой список записей по карточкам плана")
+    by_id = {card["id"]: card for card in cards}
+    results = []
+    seen: set[str] = set()
+    runs = 0
+    for index, item in enumerate(raw):
+        where = f"rehearsal_result.results[{index}]"
+        require_keys(item, {"card_id", "status"}, {"detail", "ran"}, where)
+        card_id = require_id(item["card_id"], f"{where}.card_id")
+        if card_id not in by_id:
+            raise ValidationError(f"{where}.card_id: карточки {card_id} нет в принятом плане миссии")
+        if card_id in seen:
+            raise ValidationError(f"rehearsal_result.results: карточка {card_id} указана дважды")
+        seen.add(card_id)
+        status = require_choice(item["status"], f"{where}.status", REHEARSAL_STATUSES)
+        ran_declared = item.get("ran")
+        if ran_declared is not None and not isinstance(ran_declared, bool):
+            raise ValidationError(f"{where}.ran: ожидается true или false")
+        if status == "ready-now":
+            if ran_declared is False:
+                raise ValidationError(
+                    f"{where}: статус ready-now означает выполненный прогон оракула, "
+                    "а ran=false это отрицает")
+            if not by_id[card_id].get("commands"):
+                raise ValidationError(
+                    f"{where}: статус ready-now требует объявленных команд оракула у карточки "
+                    f"{card_id}, а карточка их не объявляет: запускать нечего")
+            detail = require_text(item.get("detail"), f"{where}.detail")
+            ran = True
+        elif status == "blocked":
+            detail = require_text(item.get("detail"), f"{where}.detail")
+            ran = bool(ran_declared)
+        else:  # future-card-ready: запуска не было, проверен только инструмент
+            if ran_declared:
+                raise ValidationError(
+                    f"{where}: статус future-card-ready означает, что oracle не запускался, "
+                    "а ran=true это отрицает")
+            detail = require_optional_text(item.get("detail"), f"{where}.detail")
+            ran = False
+        if ran:
+            runs += 1
+        entry = {"card_id": card_id, "status": status, "ran": ran}
+        if detail is not None:
+            entry["detail"] = detail
+        results.append(entry)
+    missing = [card["id"] for card in cards if card["id"] not in seen]
+    if missing:
+        raise ValidationError(
+            "rehearsal_result.results: нет статуса для карточек принятого плана: "
+            f"{', '.join(missing)} (статус нужен по каждой карточке)")
+    if runs > MAX_REHEARSAL_RUNS:
+        raise ValidationError(
+            f"rehearsal_result.results: реально выполнено прогонов oracle {runs} "
+            f"(ready-now и blocked с ran=true), максимум {MAX_REHEARSAL_RUNS}")
+    return {"project_id": project_id, "mission_id": mission_id, "base_sha": sha, "results": results}
 
 
 def _read_bootstrap_plan(value: Any) -> dict[str, Any]:
@@ -596,12 +781,116 @@ def _require_valid_dependencies(cards: list[dict[str, Any]]) -> None:
             stack.append((dep, iter(graph[dep])))
 
 
+def require_disjoint_allowed_paths(cards: list[dict[str, Any]]) -> None:
+    """Параллельный план: allowed_paths несравнимых карточек не пересекаются (D-014).
+
+    Сравнимые карточки (зависимая идёт после своей зависимости) пересекаться
+    могут — они не готовятся одновременно. Несравнимые готовятся одновременно,
+    поэтому общий путь у них — отказ с именованием пары: разделите пути или
+    постройте зависимость между карточками. Карточки без ``allowed_paths``
+    (legacy v1) проверка пропускает: ограничивать нечего.
+    """
+    graph = {card["id"]: list(card.get("depends_on") or []) for card in cards}
+    ancestors: dict[str, set[str]] = {}
+    for card_id in graph:
+        seen: set[str] = set()
+        stack = list(graph[card_id])
+        while stack:
+            dep = stack.pop()
+            if dep in seen:
+                continue
+            seen.add(dep)
+            stack.extend(graph.get(dep) or [])
+        ancestors[card_id] = seen
+    for index, first in enumerate(cards):
+        if first.get("allowed_paths") is None:
+            continue
+        for second in cards[index + 1:]:
+            if second.get("allowed_paths") is None:
+                continue
+            if second["id"] in ancestors[first["id"]] or first["id"] in ancestors[second["id"]]:
+                continue
+            for left in first["allowed_paths"]:
+                for right in second["allowed_paths"]:
+                    if _path_patterns_overlap(str(left), str(right)):
+                        raise ValidationError(
+                            f"cards: allowed_paths карточек {first['id']} и {second['id']} пересекаются "
+                            f"({left} / {right}): несравнимые в графе зависимостей карточки готовятся "
+                            "одновременно и не должны трогать одни файлы. Разделите пути или "
+                            "добавьте зависимость между карточками.")
+
+
+def _path_patterns_overlap(first: str, second: str) -> bool:
+    """Пересекаются ли два шаблона allowed_paths в смысле ``_path_allowed``."""
+    left, right = _normalize_repo_path(first), _normalize_repo_path(second)
+    if not left or not right or left == ".." or right == ".." \
+            or left.startswith("../") or right.startswith("../"):
+        return False
+    if left == "**" or right == "**" or left == right:
+        return True
+    if fnmatch.fnmatchcase(right, left) or fnmatch.fnmatchcase(left, right):
+        return True
+    if left.startswith("**/") and fnmatch.fnmatchcase(right, left[3:]):
+        return True
+    if right.startswith("**/") and fnmatch.fnmatchcase(left, right[3:]):
+        return True
+
+    def directory(pattern: str) -> str:
+        return (pattern[:-3] if pattern.endswith("/**") else pattern).rstrip("/")
+
+    dl, dr = directory(left), directory(right)
+    if dl == dr or dl.startswith(dr + "/") or dr.startswith(dl + "/"):
+        return True
+
+    def literal_prefix(pattern: str) -> str:
+        cut = len(pattern)
+        for symbol in "*?[":
+            pos = pattern.find(symbol)
+            if pos != -1:
+                cut = min(cut, pos)
+        return pattern[:cut].rstrip("/")
+
+    pl, pr = literal_prefix(left), literal_prefix(right)
+    return bool(pl and pr and (pl == pr or pl.startswith(pr + "/") or pr.startswith(pl + "/")))
+
+
+# Детерминированный маркер упоминания критерия в summary (RU+EN): корни
+# «критери»/«criteri». Прежний список фраз-переформулировок ловил только
+# дословные обороты (прямой вызов пропускал 4 из 5 любых формулировок),
+# поэтому правило одно и проверяемо: со второй попытки summary вообще не
+# упоминает критерии — исполнитель отчитывается о замечаниях и захваченных
+# findings, а не о критериях. Проверка — подстраховка: основной запрет
+# называет промпт Executor, а критерии карточки напечатаны в нём как
+# замороженные.
+_CRITERIA_MENTION = re.compile(r"критери|criteri", re.IGNORECASE)
+
+
+def _require_criteria_frozen(summary: str) -> None:
+    """Claim-freeze: summary второй попытки не упоминает критерии вообще.
+
+    Отказ называет режим и правильный выход (отчитываться о замечаниях и
+    blocking_findings, а спор о спеке — через executor_feedback), а не
+    конкретную фразу: запрещено само упоминание критериев задним числом.
+    """
+    if _CRITERIA_MENTION.search(summary):
+        raise ValidationError(
+            "summary: claim-freeze со второй попытки: критерии карточки заморожены, "
+            "summary не упоминает критерии вообще. Отчитывайтесь о замечаниях и "
+            "blocking_findings аудитора; если критерий невозможно выполнить как "
+            "написанный, отправьте executor_feedback (spec_conflict или dispute), "
+            "а не рассуждение о критериях в summary")
+
+
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
                  {"sha", "branch", "pushed", "result_text", "tool_feedback",
                   "checks_run", "checks_seconds"}, "executor_result")
     _check_card(payload, card, attempt)
-    require_text(payload["summary"], "summary")
+    summary = require_text(payload["summary"], "summary")
+    if attempt >= 2:
+        # Заморозка summary — для любой версии карточки со второй попытки:
+        # критерий 2 версии не делит (как и findings-гейт аудитора ниже).
+        _require_criteria_frozen(summary)
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
     if card["code_change"]:
         _require_absent(payload, ("result_text",),
@@ -782,6 +1071,33 @@ def _normalize_repo_path(value: str) -> str:
     return "/".join(resolved)
 
 
+def _read_blocking_findings(value: Any) -> list[dict[str, str]]:
+    """Структурированные blocking_findings rework (claim-freeze, Этап 3).
+
+    Каждая находка называет ровно пять полей: стабильный id, файл симптома,
+    сам симптом, падающую проверку и требуемое исправление. Отсутствие поля
+    или пустой текст — отказ; дубли id внутри ответа не допускаются. Пустой
+    список и отсутствующее поле означают «находок нет» (легаси-путь remarks).
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValidationError("blocking_findings: ожидается список объектов или null")
+    findings: list[dict[str, str]] = []
+    for index, item in enumerate(value):
+        where = f"blocking_findings[{index}]"
+        require_keys(item, FINDING_FIELDS, set(), where)
+        findings.append({
+            "id": require_id(item["id"], f"{where}.id"),
+            "file": require_line(item["file"], f"{where}.file"),
+            "symptom": require_text(item["symptom"], f"{where}.symptom"),
+            "failing_check": require_text(item["failing_check"], f"{where}.failing_check"),
+            "required_fix": require_text(item["required_fix"], f"{where}.required_fix"),
+        })
+    _require_unique([finding["id"] for finding in findings], "blocking_findings: id находок")
+    return findings
+
+
 def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
                         audited_sha: str | None, remark_ids: list[str], open_issues: list[dict[str, Any]],
                         concerns: tuple[str, ...], rejected_shas: list[str],
@@ -790,7 +1106,7 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
     require_keys(payload, _CARD_ENVELOPE | {"verdict", "criteria_results", "remarks", "resolved_remarks",
                                             "critical_security_issues", "resolved_security_issues"},
                  {"sha", "clarification_question", "unavailable_commits", "compared_commits",
-                  "tool_feedback"}, "auditor_result")
+                  "tool_feedback", "blocking_findings", "arbiter_verdict", "card"}, "auditor_result")
     _check_card(payload, card, attempt)
     if card["code_change"]:
         sha = require_sha(payload.get("sha"), "sha")
@@ -834,8 +1150,35 @@ def read_auditor_result(payload: dict[str, Any], card: dict[str, Any], attempt: 
             "Проблема вне его верному результату не мешает: её можно вернуть вместе с pass, она останется открытой"
             if critical else "rework требует хотя бы одно конкретное замечание в remarks"
         )
+
+    # Arbiter (Этап 3): форма ответа та же, но вердикт Arbiter обязан совпадать
+    # с verdict по фиксированной карте, а полная версия карточки — только у
+    # BAD_SPEC (её проверяет уже process через read_arbiter_revision).
+    arbiter_verdict = None
+    if payload.get("arbiter_verdict") is not None:
+        arbiter_verdict = require_choice(payload["arbiter_verdict"], "arbiter_verdict", ARBITER_VERDICTS)
+        mapped = _ARBITER_VERDICT_FOR[arbiter_verdict]
+        if verdict != mapped:
+            raise ValidationError(
+                f"arbiter_verdict: {arbiter_verdict} обязан идти с verdict={mapped}, а не {verdict}")
+    if arbiter_verdict != "BAD_SPEC" and payload.get("card") is not None:
+        raise ValidationError(
+            "card: полная новая версия карточки допустима только при arbiter_verdict=BAD_SPEC")
+    # blocking_findings: структура проверяется всегда, когда находки присланы;
+    # обязательность — у любого rework (любая попытка, любая версия карточки,
+    # кодовая и текстовая): rework без единого finding невалиден.
+    findings = _read_blocking_findings(payload.get("blocking_findings"))
+    if findings and verdict != "rework":
+        raise ValidationError(
+            "blocking_findings: структурированные находки допустимы только при verdict=rework")
+    if verdict == "rework" and not findings:
+        raise ValidationError(
+            "rework: rework обязан нести непустой список blocking_findings "
+            "{id, file, symptom, failing_check, required_fix}; rework без единого "
+            "finding невалиден")
     return {"verdict": verdict, "critical": critical, "resolved_issues": resolved_issues,
-            "unavailable_commits": unavailable, "remarks": remarks}
+            "unavailable_commits": unavailable, "remarks": remarks,
+            "arbiter_verdict": arbiter_verdict, "blocking_findings": findings}
 
 
 def read_executor_feedback(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
@@ -896,6 +1239,11 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
     v2 = "covers" in old_card
     required = _CARD_BASE_FIELDS | (_CARD_V2_REQUIRED if v2 else set())
     optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
+    if v2 and isinstance(value, dict) and "commands" not in value:
+        raise ValidationError(
+            f"card (карточка {old_card['id']}): отсутствует обязательное поле commands: "
+            "у карточки v2 обязан быть непустой список oracle-команд "
+            "(нет oracle — карточка невалидна)")
     require_keys(value, required, optional, "card")
     parsed = {
         "id": require_id(value["id"], "card.id"),
@@ -926,8 +1274,8 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
                                               allow_empty=not parsed["code_change"])
         parsed["context_files"] = _read_paths(value["context_files"], "card.context_files",
                                               allow_empty=True)
-        if "commands" in value:
-            parsed["commands"] = require_texts(value["commands"], "card.commands", allow_empty=True)
+        parsed["commands"] = require_texts(
+            value["commands"], f"card (карточка {old_card['id']}).commands", allow_empty=False)
         if "cost" in value:
             parsed["cost"] = require_text(value["cost"], "card.cost")
         if "risk" in value:
@@ -1018,15 +1366,124 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
                             mission_criteria=mission_criteria, sibling_cards=sibling_cards)
 
 
+def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
+                          mission_criteria: list[dict[str, str]] | None = None,
+                          sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Новая версия карточки по вердикту Arbiter BAD_SPEC.
+
+    Те же правила, что у resolution revise_card: бюджет ревизий на карточку
+    (MAX_CARD_REVISIONS) общий с feedback/clarification путями — process
+    передаёт сюда суммарное число прежних ревизий — а карточка v2 проверяется
+    на покрытии критериев всей миссии. Сам вердикт BAD_SPEC попытка не тратит:
+    исполнитель переделывает карточку по новой спеке с тем же номером.
+    """
+    if revisions_used >= MAX_CARD_REVISIONS:
+        raise ValidationError(
+            f"arbiter_verdict: карточка {card['id']} уже ревизилась ({revisions_used} из "
+            f"{MAX_CARD_REVISIONS}); BAD_SPEC с ревизией запрещён — вынесите "
+            "UPHOLD_EXECUTOR или UPHOLD_AUDITOR")
+    if payload.get("card") is None:
+        raise ValidationError(
+            "card: BAD_SPEC обязан вернуть полную новую версию карточки")
+    revised = _read_revised_card(payload["card"], card)
+    _require_revision_coverage(revised, list(sibling_cards or [card]), mission_criteria)
+    return revised
+
+
+def _read_fix_cards(raw: Any, remarks: list[str], existing_ids: list[str],
+                    mission_criteria: list[dict[str, str]] | None) -> list[dict[str, Any]]:
+    """Fix-карточки возврата миссии на доработку (D-016).
+
+    Каждая карточка — обычная карточка плана (при критериях миссии — со всеми
+    полями v2, включая обязательные commands) плюс ``covers_remarks``: непустые
+    индексы замечаний финала, которые карточка закрывает. Покрытие проверяется
+    здесь, на валидации финального ответа: непокрытое замечание делает ответ
+    невалидным. Id fix-карточек обязаны быть новыми относительно принятого плана.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise ValidationError("fix_cards: ожидается непустой список объектов")
+    v2 = mission_criteria is not None
+    required = _CARD_BASE_FIELDS | {"covers_remarks"} | (_CARD_V2_REQUIRED if v2 else set())
+    optional = {"depends_on"} | (_CARD_V2_OPTIONAL if v2 else set())
+    criteria_ids = [item["id"] for item in mission_criteria] if v2 else []
+    known_ids = set(existing_ids)
+    covered: set[int] = set()
+    cards = []
+    for index, card in enumerate(raw):
+        where = f"fix_cards[{index}]"
+        if v2 and isinstance(card, dict) and "commands" not in card:
+            raise ValidationError(
+                f"{where} (карточка {card.get('id')}): отсутствует обязательное поле commands: "
+                "у карточки v2 обязан быть непустой список oracle-команд "
+                "(нет oracle — карточка невалидна)")
+        require_keys(card, required, optional, where)
+        parsed = {
+            "id": require_id(card["id"], f"{where}.id"),
+            "title": require_line(card["title"], f"{where}.title"),
+            "description": require_text(card["description"], f"{where}.description"),
+            "criteria": require_texts(card["criteria"], f"{where}.criteria", allow_empty=False),
+            "code_change": require_bool(card["code_change"], f"{where}.code_change"),
+        }
+        if parsed["id"] in known_ids:
+            raise ValidationError(
+                f"{where}.id: карточка {parsed['id']} уже есть в принятом плане — "
+                "fix-карточка обязана быть новой")
+        known_ids.add(parsed["id"])
+        if "depends_on" in card:
+            parsed["depends_on"] = _read_depends_on(card["depends_on"], where, parsed["id"])
+        cover_value = card["covers_remarks"]
+        if not isinstance(cover_value, list) or not cover_value:
+            raise ValidationError(f"{where}.covers_remarks: ожидается непустой список индексов замечаний")
+        covers = []
+        for item in cover_value:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValidationError(f"{where}.covers_remarks: индексы обязаны быть целыми числами")
+            if not 0 <= item < len(remarks):
+                raise ValidationError(
+                    f"{where}.covers_remarks: индекс {item} вне списка замечаний "
+                    f"(всего замечаний: {len(remarks)})")
+            if item in covers:
+                raise ValidationError(f"{where}.covers_remarks: индекс {item} указан дважды")
+            covers.append(item)
+        covered.update(covers)
+        parsed["covers_remarks"] = covers
+        if v2:
+            parsed["covers"] = _read_covers(card["covers"], f"{where}.covers")
+            unknown = [cid for cid in parsed["covers"] if cid not in criteria_ids]
+            if unknown:
+                raise ValidationError(
+                    f"{where}.covers: неизвестные критерии миссии: {', '.join(unknown)}")
+            parsed["negative_case"] = require_text(card["negative_case"], f"{where}.negative_case")
+            parsed["allowed_paths"] = _read_paths(card["allowed_paths"], f"{where}.allowed_paths",
+                                                  allow_empty=not parsed["code_change"])
+            parsed["context_files"] = _read_paths(card["context_files"], f"{where}.context_files",
+                                                  allow_empty=True)
+            parsed["commands"] = require_texts(
+                card["commands"], f"{where} (карточка {parsed['id']}).commands", allow_empty=False)
+            if "cost" in card:
+                parsed["cost"] = require_text(card["cost"], f"{where}.cost")
+            if "risk" in card:
+                parsed["risk"] = require_text(card["risk"], f"{where}.risk")
+        cards.append(parsed)
+    uncovered = [index for index in range(len(remarks)) if index not in covered]
+    if uncovered:
+        named = "; ".join(f"[{index}] {remarks[index]}" for index in uncovered)
+        raise ValidationError(
+            "fix_cards: замечания финала без fix-карточки (ответ невалиден): " + named)
+    return cards
+
+
 def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_issue_ids: list[str],
                           concerns: tuple[str, ...], parallel: bool = False, has_code: bool = False,
                           base_sha: str | None = None,
                           accepted_code_shas: Iterable[str] = (),
                           rejected_code_shas: Iterable[str] = (),
-                          open_minor_ids: Iterable[str] = ()) -> dict[str, Any]:
+                          open_minor_ids: Iterable[str] = (),
+                          mission_criteria: list[dict[str, str]] | None = None) -> dict[str, Any]:
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
-                 | extra_required, {"tool_feedback", "minor_dispositions"}, "final_acceptance")
+                 | extra_required, {"tool_feedback", "minor_dispositions", "return_for_rework",
+                                    "fix_cards"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",
@@ -1058,7 +1515,28 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             )
     elif not remarks and not critical:
         raise ValidationError("reject требует хотя бы одно конкретное замечание в remarks")
+    # D-016: возврат миссии на доработку возможен только рядом с terminal reject,
+    # с непустыми remarks и fix-карточками, покрывающими каждое замечание.
+    return_for_rework = payload.get("return_for_rework", False)
+    if not isinstance(return_for_rework, bool):
+        raise ValidationError("return_for_rework: ожидается true или false")
+    fix_cards: list[dict[str, Any]] = []
+    if return_for_rework:
+        if decision != "reject":
+            raise ValidationError(
+                "return_for_rework возможен только вместе с reject: миссия возвращается "
+                "на доработку из финального отклонения, а не из приёмки")
+        if not remarks:
+            raise ValidationError(
+                "return_for_rework требует непустых remarks[]: каждое замечание обязано "
+                "получить fix-карточку")
+        fix_cards = _read_fix_cards(payload.get("fix_cards"), remarks, card_ids, mission_criteria)
+    elif payload.get("fix_cards"):
+        raise ValidationError(
+            "fix_cards допустимы только при return_for_rework=true: без возврата "
+            "миссии новые карточки движок не создаёт")
     return {"decision": decision, "critical": critical, "minor_dispositions": dispositions,
+            "remarks": remarks, "return_for_rework": return_for_rework, "fix_cards": fix_cards,
             **integration}
 
 

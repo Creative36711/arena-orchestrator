@@ -23,6 +23,9 @@ def v2_card(allowed_paths, card_id="card-1"):
         "allowed_paths": list(allowed_paths),
         "context_files": ["docs/process/PLAN.md"],
         "commands": ["python3 -m unittest tests.test_feedback_channel"],
+        # Этап 4: ревизии v2 валидируются по ролям; executor ("**") сохраняет
+        # прежний предмет этих тестов — scope ревизии, а не роли.
+        "role_id": "executor",
     }
 
 

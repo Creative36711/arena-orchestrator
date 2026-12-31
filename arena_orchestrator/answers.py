@@ -476,13 +476,14 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False,
     if mission_criteria is not None:
         _require_criterion_coverage(cards, mission_criteria)
     # Этап 4: привязка карточек v2 к ролям проекта. Если роли переданы (проект
-    # уже содержит записи project_roles), каждая карточка обязана указать role_id
-    # и уложиться в glob-шаблоны этой роли. Без ролей (старые базы) проверка
-    # пропускается — backward compatibility с миссиями, запущенными до Этапа 4.
+    # уже содержит записи project_roles), каждая карточка v2 (включая карточки
+    # без role_id или с role_id=null) проходит валидацию через check_card_role:
+    # роль должна существовать, а allowed_paths — лежать внутри glob-шаблонов.
+    # Без ролей (roles=None, старые базы) проверка пропускается — backward
+    # compatibility с миссиями, запущенными до Этапа 4.
     if v2 and roles is not None:
         for card in cards:
-            if "role_id" in card and card["role_id"] is not None:
-                check_card_role(card, roles)
+            check_card_role(card, roles)
     # Bootstrap: первая миссия нового проекта может быть только планировочной.
     # Reviewer возвращает план проекта (инварианты, варианты, фазы с гейтами,
     # первую миссию), а карточки самой миссии не меняют код: code_change=true
@@ -1291,6 +1292,15 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
             parsed["cost"] = require_text(value["cost"], "card.cost")
         if "risk" in value:
             parsed["risk"] = require_text(value["risk"], "card.risk")
+        # Этап 4: role_id сохраняется из ревизии (если передан) или наследуется
+        # от старой карточки. Это предотвращает потерю привязки к роли при revise_card.
+        if "role_id" in value:
+            if value["role_id"] is not None:
+                parsed["role_id"] = require_id(value["role_id"], "card.role_id")
+            else:
+                parsed["role_id"] = None
+        elif old_card.get("role_id") is not None:
+            parsed["role_id"] = old_card["role_id"]
     parsed["version"] = int(old_card.get("version", 1)) + 1
     return parsed
 
@@ -1298,7 +1308,8 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
 def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
                      pending_feedback: dict[str, Any] | None = None,
                      mission_criteria: list[dict[str, str]] | None = None,
-                     sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                     sibling_cards: list[dict[str, Any]] | None = None,
+                     project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Общий resolution Reviewer: feedback_resolution и clarification_answer.
 
     Отсутствующий resolution — прежний ответ «answer» (старые clarification
@@ -1322,6 +1333,12 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
             raise ValidationError(
                 "card: resolution revise_card обязан вернуть полную новую версию карточки")
         revised = _read_revised_card(payload["card"], card)
+        # Этап 4: ревизия v2-карточки проверяется на соответствие ролям проекта.
+        # Ревизия не может сослаться на несуществующую роль или расширить allowed_paths
+        # за пределы glob-шаблонов роли.
+        v2_revision = "covers" in card
+        if v2_revision and project_roles is not None:
+            check_card_role(revised, project_roles)
         _require_revision_coverage(revised, list(sibling_cards or [card]), mission_criteria)
         if pending_feedback and pending_feedback.get("kind") == "scope_request":
             # Расширение scope — строгое надмножество прежнего: запрошенные пути
@@ -1357,29 +1374,33 @@ def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], atte
                              revisions_used: int = 0,
                              pending_feedback: dict[str, Any] | None = None,
                              mission_criteria: list[dict[str, str]] | None = None,
-                             sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                             sibling_cards: list[dict[str, Any]] | None = None,
+                             project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback", "resolution", "card"},
                  "feedback_resolution")
     _check_card(payload, card, attempt)
     return _read_resolution(payload, card, revisions_used=revisions_used,
                             pending_feedback=pending_feedback, mission_criteria=mission_criteria,
-                            sibling_cards=sibling_cards)
+                            sibling_cards=sibling_cards, project_roles=project_roles)
 
 
 def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
                               revisions_used: int = 0,
                               mission_criteria: list[dict[str, str]] | None = None,
-                              sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                              sibling_cards: list[dict[str, Any]] | None = None,
+                              project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"answer"},
                  {"tool_feedback", "resolution", "card"}, "clarification_answer")
     _check_card(payload, card, attempt)
     return _read_resolution(payload, card, revisions_used=revisions_used,
-                            mission_criteria=mission_criteria, sibling_cards=sibling_cards)
+                            mission_criteria=mission_criteria, sibling_cards=sibling_cards,
+                            project_roles=project_roles)
 
 
 def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
                           mission_criteria: list[dict[str, str]] | None = None,
-                          sibling_cards: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                          sibling_cards: list[dict[str, Any]] | None = None,
+                          project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Новая версия карточки по вердикту Arbiter BAD_SPEC.
 
     Те же правила, что у resolution revise_card: бюджет ревизий на карточку
@@ -1397,12 +1418,17 @@ def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revi
         raise ValidationError(
             "card: BAD_SPEC обязан вернуть полную новую версию карточки")
     revised = _read_revised_card(payload["card"], card)
+    # Этап 4: ревизия v2-карточки по BAD_SPEC проверяется на соответствие ролям проекта.
+    v2_revision = "covers" in card
+    if v2_revision and project_roles is not None:
+        check_card_role(revised, project_roles)
     _require_revision_coverage(revised, list(sibling_cards or [card]), mission_criteria)
     return revised
 
 
 def _read_fix_cards(raw: Any, remarks: list[str], existing_ids: list[str],
-                    mission_criteria: list[dict[str, str]] | None) -> list[dict[str, Any]]:
+                    mission_criteria: list[dict[str, str]] | None,
+                    roles: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Fix-карточки возврата миссии на доработку (D-016).
 
     Каждая карточка — обычная карточка плана (при критериях миссии — со всеми
@@ -1477,6 +1503,11 @@ def _read_fix_cards(raw: Any, remarks: list[str], existing_ids: list[str],
                 parsed["risk"] = require_text(card["risk"], f"{where}.risk")
             if "role_id" in card and card["role_id"] is not None:
                 parsed["role_id"] = require_id(card["role_id"], f"{where}.role_id")
+        # Этап 4: fix-карточки v2 подчиняются той же ролевой проверке, что и
+        # карточки плана, — иначе возврат миссии на доработку стал бы третьим
+        # путём в обход валидатора ролей. roles=None — явный legacy-путь.
+        if v2 and roles is not None:
+            check_card_role(parsed, roles)
         cards.append(parsed)
     uncovered = [index for index in range(len(remarks)) if index not in covered]
     if uncovered:
@@ -1492,7 +1523,8 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
                           accepted_code_shas: Iterable[str] = (),
                           rejected_code_shas: Iterable[str] = (),
                           open_minor_ids: Iterable[str] = (),
-                          mission_criteria: list[dict[str, str]] | None = None) -> dict[str, Any]:
+                          mission_criteria: list[dict[str, str]] | None = None,
+                          roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
                  | extra_required, {"tool_feedback", "minor_dispositions", "return_for_rework",
@@ -1543,7 +1575,8 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             raise ValidationError(
                 "return_for_rework требует непустых remarks[]: каждое замечание обязано "
                 "получить fix-карточку")
-        fix_cards = _read_fix_cards(payload.get("fix_cards"), remarks, card_ids, mission_criteria)
+        fix_cards = _read_fix_cards(payload.get("fix_cards"), remarks, card_ids, mission_criteria,
+                                    roles=roles)
     elif payload.get("fix_cards"):
         raise ValidationError(
             "fix_cards допустимы только при return_for_rework=true: без возврата "
@@ -1941,8 +1974,9 @@ def _path_covered_by_role(card_path: str, role_patterns: list[str]) -> bool:
 def check_card_role(card: dict[str, Any], roles: list[dict[str, Any]]) -> dict[str, Any]:
     """Найти роль карточки и проверить, что её allowed_paths в пределах роли.
 
-    Возвращает найденную роль. Если role_id не задан — возвращается None
-    (проверка пропускается для обратной совместимости с карточками без ролей).
+    Возвращает найденную роль. Карточка без role_id (отсутствует или null)
+    отклоняется: вызывающий код пропускает эту проверку только в явном
+    legacy-пути (роли не переданы вовсе — roles=None), а не по молчанию.
     """
     role_id = card.get("role_id")
     if role_id is None:

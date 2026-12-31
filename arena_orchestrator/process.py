@@ -243,14 +243,17 @@ def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
 
 
 def _coverage_context(view: dict[str, Any]) -> dict[str, Any]:
-    """Критерии миссии и карточки-братья для проверки ревизии карточки.
+    """Критерии миссии, карточки-братья и роли проекта для проверки ревизии карточки.
 
     Критерии известны только по применённому proposal v2; у legacy v1 их нет,
     и ревизия идёт по прежним правилам. Проверка покрытия этими данными идёт
     в decide, то есть до любой записи: неудачная ревизия не трогает базу.
+    Роли проекта (Этап 4) передаются для валидации role_id и allowed_paths
+    при revise_card через clarification/feedback/arbiter пути.
     """
     return {"mission_criteria": view["mission"].get("criteria"),
-            "sibling_cards": [record["card"] for record in view["cards"]]}
+            "sibling_cards": [record["card"] for record in view["cards"]],
+            "project_roles": view.get("roles")}
 
 
 def _pending_feedback(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -720,7 +723,8 @@ def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
                                           open_issue_ids=_ids(view["open_issues"]),
                                           concerns=possible_concerns(view),
                                           open_minor_ids=_ids(view.get("open_minors", [])),
-                                          mission_criteria=view["mission"].get("criteria"))
+                                          mission_criteria=view["mission"].get("criteria"),
+                                          roles=view.get("roles"))
     details = {"decision": final["decision"], "sha": view["mission"]["result_sha"]}
     _minor_details(details, final)
     if final["decision"] == "accept":
@@ -897,7 +901,7 @@ def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Tra
         base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code,
         rejected_code_shas=[item["sha"] for item in rejected_commits(view)],
         open_minor_ids=_ids(view.get("open_minors", [])),
-        mission_criteria=view["mission"].get("criteria"))
+        mission_criteria=view["mission"].get("criteria"), roles=view.get("roles"))
     details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
                "integrated_sha": final.get("integrated_sha"),
                "integration_basis": final.get("integration_basis")}

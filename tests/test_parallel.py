@@ -43,6 +43,7 @@ def v2card(card_id, deps=None, allowed=(), covers=("c1",)):
         "allowed_paths": list(allowed),
         "context_files": [],
         "commands": ["python3 -m unittest tests.test_parallel"],
+        "role_id": "executor",
     })
     return parsed
 

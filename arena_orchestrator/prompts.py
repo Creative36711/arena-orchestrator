@@ -413,24 +413,25 @@ def _findings_note(view: dict[str, Any]) -> str | None:
         '- list the same defects in "remarks" too: the executor and the next auditor read them '
         "verbatim, the findings are the structured form of the same demands.\n"
         "- from attempt 2 the criteria are frozen: the executor fixes the findings; it does not "
-        "reinterpret the criteria, and a summary that rewords a criterion is refused."
+        "mention the criteria in its summary at all, and validation refuses any such mention."
     )
 
 
 def _claim_freeze_note(view: dict[str, Any]) -> str | None:
-    """Claim-freeze для исполнителя со второй попытки (proposal v2): критерии
-    заморожены, чинятся только замечания и находки аудитора. Раздел есть ровно
-    тогда, когда проверка summary его требует (freeze_applies)."""
+    """Claim-freeze для исполнителя со второй попытки (любая версия карточки):
+    критерии заморожены, чинятся только замечания и находки аудитора. Раздел
+    есть ровно тогда, когда проверка summary его требует (попытка >= 2)."""
     attempt = view["step"]["attempt"]
-    if not freeze_applies(view["current"]["card"], attempt):
+    if attempt < 2:
         return None
     return (
         f"Claim-freeze (attempt {attempt}): the criteria of this card are frozen exactly as "
         "written above.\n"
         "- fix only the auditor's remarks and blocking findings; do not change the criteria or "
         "their interpretation retroactively;\n"
-        '- do not reword a criterion in "summary" ("the criterion now means..."): validation '
-        "refuses a reworded criterion;\n"
+        '- do not mention the criteria in "summary" at all — not even to say a criterion is met '
+        'or "now means" something else: validation refuses any criterion mention from attempt 2; '
+        "report what you fixed for the remarks and findings instead;\n"
         "- if a criterion cannot be met as written, or the auditor's finding is wrong, use "
         "executor_feedback (spec_conflict or dispute) instead of reinterpreting the card here."
     )
@@ -553,8 +554,9 @@ def _arbiter(view: dict[str, Any]) -> list[str | None]:
         '- "arbiter_verdict": "UPHOLD_AUDITOR" together with "verdict": "rework" — the auditor is '
         'right: list in "remarks" what the executor must fix and restate the upheld findings in '
         '"blocking_findings" (objects {"id", "file", "symptom", "failing_check", "required_fix"}; '
-        "an upheld rework without findings is refused like the auditor's). The dispute did not "
-        "spend the attempt: the executor redoes the current attempt.\n"
+        "an upheld rework without findings is refused like the auditor's). Like an ordinary "
+        "rework it spends the attempt: the executor redoes the card at the next attempt, and "
+        "if the dispute came at the last attempt the mission stops (attempts_exhausted).\n"
         '- "arbiter_verdict": "BAD_SPEC" together with "verdict": "clarification" — the card '
         'specification itself is bad: put the reason in "clarification_question" and return the '
         'corrected full card in "card" (same id and code_change, the same fields as in the '

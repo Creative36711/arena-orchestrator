@@ -864,39 +864,31 @@ def _path_patterns_overlap(first: str, second: str) -> bool:
     return bool(pl and pr and (pl == pr or pl.startswith(pr + "/") or pr.startswith(pl + "/")))
 
 
-# Маркеры переформулировки критерия в summary (RU+EN) — попытка обойти
-# claim-freeze задним числом. Проверка — подстраховка: основной запрет называет
-# промпт Executor, а критерии карточки напечатаны в нём как замороженные.
-_CRITERIA_REWORDING = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
-    r"критери\w*\s+теперь\b",
-    r"критери\w*\s+(отныне|сейчас)\s+(означает|понимается|читается|трактуется)",
-    r"критери\w*\s+следует\s+(понимать|читать|трактовать)",
-    r"под\s+критери\w*\s+понимается",
-    r"критери\w*\s+(измен[её]н\w*|переформулирован\w*|отмен[её]н\w*)",
-    r"переопредел\w*\s+критери\w*",
-    r"новая\s+интерпретаци\w*\s+критери\w*",
-    r"снял\w*\s+критери\w*|отказ\w*\s+от\s+критери\w*",
-    r"\bcriteria\s+(now\s+)?(means|is\s+understood|should\s+be\s+"
-    r"(read|understood|interpreted)|changed|redefined|reinterpreted)\b",
-    r"\bcriterion\s+(now\s+)?(means|is\s+understood|should\s+be\s+(read|understood|interpreted))\b",
-    r"\breinterpret\w*\s+(the\s+)?criteria\b",
-    r"\bunder\s+(this|the)\s+criterion\b[^.]{0,40}\b(mean|understand)s?\b",
-))
+# Детерминированный маркер упоминания критерия в summary (RU+EN): корни
+# «критери»/«criteri». Прежний список фраз-переформулировок ловил только
+# дословные обороты (прямой вызов пропускал 4 из 5 любых формулировок),
+# поэтому правило одно и проверяемо: со второй попытки summary вообще не
+# упоминает критерии — исполнитель отчитывается о замечаниях и захваченных
+# findings, а не о критериях. Проверка — подстраховка: основной запрет
+# называет промпт Executor, а критерии карточки напечатаны в нём как
+# замороженные.
+_CRITERIA_MENTION = re.compile(r"критери|criteri", re.IGNORECASE)
 
 
 def _require_criteria_frozen(summary: str) -> None:
-    """Claim-freeze: summary второй попытки не переформулирует критерии.
+    """Claim-freeze: summary второй попытки не упоминает критерии вообще.
 
-    Отказ называет режим и правильный выход (чинить только замечания аудитора,
-    а спор о спеке — через executor_feedback), а не конкретную фразу: фраза
-    может быть любой, запрещена сама переформулировка.
+    Отказ называет режим и правильный выход (отчитываться о замечаниях и
+    blocking_findings, а спор о спеке — через executor_feedback), а не
+    конкретную фразу: запрещено само упоминание критериев задним числом.
     """
-    if any(pattern.search(summary) for pattern in _CRITERIA_REWORDING):
+    if _CRITERIA_MENTION.search(summary):
         raise ValidationError(
-            "summary: claim-freeze со второй попытки: критерии карточки заморожены и не "
-            "переформулируются задним числом. Чините только замечания и blocking_findings "
-            "аудитора; если критерий невозможно выполнить как написанный, отправьте "
-            "executor_feedback (spec_conflict или dispute), а не новую интерпретацию в summary")
+            "summary: claim-freeze со второй попытки: критерии карточки заморожены, "
+            "summary не упоминает критерии вообще. Отчитывайтесь о замечаниях и "
+            "blocking_findings аудитора; если критерий невозможно выполнить как "
+            "написанный, отправьте executor_feedback (spec_conflict или dispute), "
+            "а не рассуждение о критериях в summary")
 
 
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
@@ -905,7 +897,10 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
                   "checks_run", "checks_seconds"}, "executor_result")
     _check_card(payload, card, attempt)
     summary = require_text(payload["summary"], "summary")
-    if freeze_applies(card, attempt):
+    if attempt >= 2:
+        # Заморозка summary — для любой версии карточки со второй попытки:
+        # критерий 2 версии не делит. Строгий findings-гейт аудитора остаётся
+        # за freeze_applies (попытка >= 2 и proposal v2).
         _require_criteria_frozen(summary)
     files = require_texts(payload["files_changed"], "files_changed", allow_empty=True)
     if card["code_change"]:

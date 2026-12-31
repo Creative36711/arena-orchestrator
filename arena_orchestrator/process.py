@@ -503,9 +503,11 @@ def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: 
 
     Форма ответа — auditor_result с arbiter_verdict (см. answers): UPHOLD_EXECUTOR
     идёт как pass (карточка принята по оспариваемому результату), UPHOLD_AUDITOR
-    как rework (исполнитель переделывает ту же попытку — спор её не тратил),
+    как rework (исполнитель переделывает следующую попытку — вердикт списывает
+    попытку спора, как обычный rework аудитора; на последней попытке миссия
+    останавливается attempts_exhausted, иначе спор на ней не исчерпался бы),
     BAD_SPEC как clarification с полной новой версией карточки (revise_card,
-    попытка тоже не тратится). События pass/rework — те же auditor_* (store по
+    попытка не тратится). События pass/rework — те же auditor_* (store по
     ним регистрирует миноры и в параллели открывает готовые карточки), детали
     несут arbiter_verdict и текст спора.
     """
@@ -552,9 +554,17 @@ def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: 
                           minor_remarks=audit["remarks"], **common)
 
     if audit["verdict"] == "rework":
-        # Спор попытку не тратил: исполнитель переделывает эту же попытку.
+        # Вердикт в пользу аудитора списывает попытку спора, как обычный rework:
+        # исполнитель переделывает следующую попытку, а на последней миссия
+        # останавливается — прежняя ветка возвращала тот же номер попытки, и
+        # спор на попытке 3 уводил в тот же номер бесконечно.
+        if step["attempt"] >= MAX_ATTEMPTS:
+            return Transition(event="auditor_rework", stage=STOPPED,
+                              stop_kind="attempts_exhausted",
+                              stop_reason=f"Карточка {card['id']}: исчерпаны попытки ({MAX_ATTEMPTS}).",
+                              **common)
         return Transition(event="auditor_rework", stage=EXECUTOR,
-                          attempt=step["attempt"], **common)
+                          attempt=step["attempt"] + 1, **common)
 
     # BAD_SPEC: спека карточки плоха — ревизия без траты попытки.
     revised = answers.read_arbiter_revision(

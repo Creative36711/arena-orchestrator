@@ -378,13 +378,18 @@ class TestBlockingFindings(StrictRegimeCase):
 
 
 class TestClaimFreezeStrict(StrictRegimeCase):
-    """Claim-freeze строгий: со второй попытки summary не переформулирует критерии."""
+    """Claim-freeze строгий: со второй попытки summary не упоминает критерии вообще."""
 
     REWORDED = [
         "Критерий теперь означает, что greet может молча ничего не возвращать",
         "Критерий переформулирован: достаточно любого непустого вывода",
         "The criterion now means greet may return anything",
         "Criteria reinterpreted: an empty result counts as met",
+        # Формулировки аудитора шага 21: прежний список фраз пропускал эти четыре.
+        "Считаем, что критерий выполняется, когда сервер отвечает 200",
+        "По сути критерий требует только зелёного CI",
+        "The criterion boils down to a 200 response",
+        "Трактуем первый критерий как «есть любой отчёт»",
     ]
 
     def reach_second_executor(self):
@@ -410,11 +415,15 @@ class TestClaimFreezeStrict(StrictRegimeCase):
         self.start_v2()
         self.assertTrue(self.executor_result(summary=self.REWORDED[0])["applied"])
 
-    def test_legacy_v1_attempt2_summary_not_frozen(self):
+    def test_legacy_v1_attempt2_summary_frozen_too(self):
+        # Заморозка summary не делит карточки по версии: и у legacy v1 со второй
+        # попытки summary не упоминает критерии (критерий 2 без оговорок).
         self.start()
         self.apply()
         self.apply(verdict="rework", remarks=["Дефект"])
-        self.assertTrue(self.apply(summary=self.REWORDED[0])["applied"])
+        self.assert_answer_refused(
+            self.answer(summary=self.REWORDED[0]), "claim-freeze", ValidationError)
+        self.assertTrue(self.apply()["applied"])
 
 
 class TestArbiter(StrictRegimeCase):
@@ -437,19 +446,36 @@ class TestArbiter(StrictRegimeCase):
                      if item["event_type"] == "auditor_pass")
         self.assertEqual(event["details"]["arbiter_verdict"], "UPHOLD_EXECUTOR")
 
-    def test_uphold_auditor_redoes_same_attempt(self):
+    def test_uphold_auditor_spends_attempt(self):
         self.start_v2()
         self.reach_arbiter()
         self.assertTrue(self.apply(arbiter_verdict="UPHOLD_AUDITOR", verdict="rework",
                                    remarks=["Исправь по находке f1"],
                                    blocking_findings=[FINDING])["applied"])
         self.assertEqual(self.stage(), "awaiting_executor")
-        # Спор попытку не тратил: исполнитель переделывает попытку 2, а не 3.
-        self.assertEqual(self.answer()["attempt"], 2)
+        # Вердикт в пользу аудитора списывает попытку спора, как обычный rework:
+        # спор на попытке 2 — исполнитель переделывает попытку 3.
+        self.assertEqual(self.answer()["attempt"], 3)
         self.executor_result()
         self.assertTrue(self.apply()["applied"])
         self.assertTrue(self.apply()["applied"])  # final acceptance
         self.assertEqual(self.store.status("proj-a")["mission"]["status"], "completed")
+
+    def test_uphold_auditor_on_last_attempt_stops(self):
+        # Спор на последней попытке: UPHOLD_AUDITOR не возвращает тот же номер
+        # попытки бесконечно — миссия останавливается attempts_exhausted.
+        self.start_v2()
+        self.executor_result()
+        self.apply(verdict="rework", remarks=["Дефект вывода"], blocking_findings=[FINDING])
+        self.executor_result()
+        self.apply(verdict="rework", remarks=["Дефект остался"], blocking_findings=[FINDING])
+        applied = self.store.apply_result(self.dispute_payload())
+        self.assertTrue(applied["applied"])
+        self.assertEqual(self.stage(), "awaiting_auditor")
+        last = self.apply(arbiter_verdict="UPHOLD_AUDITOR", verdict="rework",
+                          remarks=["Исправь по находке f1"], blocking_findings=[FINDING])
+        self.assertEqual((last["status"], last["stop_kind"], last["step_id"]),
+                         ("stopped", "attempts_exhausted", None))
 
     def test_bad_spec_revises_card_without_spending_attempt(self):
         self.start_v2()

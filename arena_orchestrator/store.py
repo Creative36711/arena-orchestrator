@@ -294,7 +294,8 @@ class Store:
     def promote_skill(self, project_id: str, slug: str, skill_md: str, verify_command: str) -> dict[str, Any]:
         """Продвинуть кандидата в активные скиллы с SKILL.md и verify-командой.
 
-        Активных скиллов не более 15. SKILL.md должен содержать front-matter и verify-command.
+        Активных скиллов не более 15. SKILL.md должен содержать front-matter и verify-команду.
+        Кандидат должен быть предложен в 2+ миссиях (DUE).
         """
         slug = require_id(slug, "slug")
         skill_md = require_text(skill_md, "skill_md")
@@ -315,6 +316,13 @@ class Store:
                 (project_id, slug)).fetchone()
             if not candidate:
                 raise ValidationError(f"skills: кандидат {slug!r} не найден в inbox")
+            # Проверка DUE: кандидат должен быть предложен в 2+ миссиях
+            mission_count = conn.execute(
+                "SELECT COUNT(DISTINCT mission_id) FROM skill_candidates WHERE project_id = ? AND slug = ?",
+                (project_id, slug)).fetchone()[0]
+            if mission_count < 2:
+                raise ValidationError(
+                    f"skills: кандидат {slug!r} предложен только в {mission_count} миссии(ях), требуется 2+ (DUE)")
             conn.execute(
                 "INSERT INTO skills (project_id, slug, skill_md, verify_command, promoted_at) VALUES (?, ?, ?, ?, ?)",
                 (project_id, slug, skill_md, verify_command, now()))
@@ -2401,11 +2409,11 @@ def _save_skill_candidates(conn: sqlite3.Connection, project_id: str, mission_id
 
 
 def _validate_skill_md(skill_md: str, verify_command: str) -> None:
-    """Проверить формат SKILL.md: front-matter и verify-command (Этап 4, card-2).
+    """Проверить формат SKILL.md: front-matter и verify-команда (Этап 4, card-2).
 
     SKILL.md должен содержать:
     - front-matter с полями slug, title, description (между ---)
-    - раздел с verify-командой (строка, начинающаяся с verify_command)
+    - явную запись verify: <command> (начинается с 'verify:' в начале строки)
     """
     if not skill_md.strip():
         raise ValidationError("skill_md: документ не может быть пустым")
@@ -2431,9 +2439,15 @@ def _validate_skill_md(skill_md: str, verify_command: str) -> None:
     missing = required_fields - found_fields
     if missing:
         raise ValidationError(f"skill_md: front-matter отсутствует обязательные поля: {', '.join(sorted(missing))}")
-    # Проверка verify-команды
-    if verify_command not in skill_md:
-        raise ValidationError(f"skill_md: verify-команда {verify_command!r} не найдена в документе")
+    # Проверка явной записи verify: (должна начинаться с 'verify:' в начале строки)
+    verify_entry_found = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("verify:"):
+            verify_entry_found = True
+            break
+    if not verify_entry_found:
+        raise ValidationError("skill_md: отсутствует явная запись verify: (должна начинаться с 'verify:' в начале строки)")
 
 
 def _is_bridge_project(project: dict[str, Any]) -> bool:

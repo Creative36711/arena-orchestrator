@@ -153,11 +153,27 @@ description: Desc
 """
         with self.assertRaises(ValidationError) as ctx:
             _validate_skill_md(skill_md, "verify-cmd")
-        self.assertIn("verify-команда", str(ctx.exception))
+        self.assertIn("verify:", str(ctx.exception))
 
     def test_empty_skill_md(self):
         with self.assertRaises(ValidationError):
             _validate_skill_md("", "verify-cmd")
+
+    def test_verify_command_mentioned_but_no_verify_entry(self):
+        """SKILL.md без явной записи verify: отклоняется, даже если verify_command упоминается в тексте."""
+        skill_md = """---
+slug: test-skill
+title: Test
+description: Desc
+---
+
+# Test Skill
+
+Этот документ упоминает verify-cmd в тексте, но не имеет явной записи verify:.
+"""
+        with self.assertRaises(ValidationError) as ctx:
+            _validate_skill_md(skill_md, "verify-cmd")
+        self.assertIn("verify:", str(ctx.exception))
 
 
 class TestSkillsInbox(StoreTestCase):
@@ -188,19 +204,19 @@ class TestSkillsInbox(StoreTestCase):
         self.store.new_mission("proj-a", "Цель 1", BASE, "mission-a")
         status = self.store.status("proj-a")
         step_id_a = status["mission"]["step_id"]
-        
+
         # Добавляем кандидата из первой миссии
         self.store.add_skill_candidate(
             "proj-a", "test-skill", "mission-a", step_id_a, "Reason 1", ["cmd1"])
-        
+
         # Завершаем первую миссию (останавливаем)
         self.store.stop_mission("proj-a", "Завершена для теста")
-        
+
         # Создаём вторую миссию
         self.store.new_mission("proj-a", "Цель 2", BASE, "mission-b")
         status = self.store.status("proj-a")
         step_id_b = status["mission"]["step_id"]
-        
+
         # Добавляем того же кандидата из второй миссии
         self.store.add_skill_candidate(
             "proj-a", "test-skill", "mission-b", step_id_b, "Reason 2", ["cmd2"])
@@ -240,11 +256,22 @@ class TestSkillPromotion(StoreTestCase):
         self.store.create_project("Проект", REPO, "proj-a")
 
     def test_promote_skill(self):
+        # Создаём две миссии для DUE
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
         status = self.store.status("proj-a")
         step_id = status["mission"]["step_id"]
         self.store.add_skill_candidate(
             "proj-a", "test-skill", "mission-a", step_id, "Reason", ["cmd1"])
+
+        # Завершаем первую миссию
+        self.store.stop_mission("proj-a", "Завершена")
+
+        # Создаём вторую миссию
+        self.store.new_mission("proj-a", "Цель 2", BASE, "mission-b")
+        status = self.store.status("proj-a")
+        step_id = status["mission"]["step_id"]
+        self.store.add_skill_candidate(
+            "proj-a", "test-skill", "mission-b", step_id, "Reason", ["cmd1"])
 
         skill_md = """---
 slug: test-skill
@@ -276,19 +303,52 @@ verify: cmd
             self.store.promote_skill("proj-a", "nonexistent", skill_md, "cmd")
         self.assertIn("не найден", str(ctx.exception))
 
-    def test_fifteen_skills_cap(self):
-        # Создаём одну миссию и добавляем 15 кандидатов из неё
+    def test_promote_without_due_rejected(self):
+        """promote_skill отклоняет кандидата, предложенного менее чем в 2 миссиях."""
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
         status = self.store.status("proj-a")
         step_id = status["mission"]["step_id"]
-        
-        # Создать 15 кандидатов и продвинуть их
+        self.store.add_skill_candidate(
+            "proj-a", "test-skill", "mission-a", step_id, "Reason", ["cmd1"])
+
+        skill_md = """---
+slug: test-skill
+title: Test Skill
+description: A test skill
+---
+
+verify: cmd
+"""
+        # Кандидат предложен только в 1 миссии, не DUE
+        with self.assertRaises(ValidationError) as ctx:
+            self.store.promote_skill("proj-a", "test-skill", skill_md, "cmd")
+        self.assertIn("2+", str(ctx.exception))
+
+    def test_fifteen_skills_cap(self):
+        # Создаём первую миссию
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        status = self.store.status("proj-a")
+        step_id_a = status["mission"]["step_id"]
+
+        # Добавляем 15 кандидатов из первой миссии
         for i in range(15):
             slug = f"skill-{i}"
-            # Все кандидаты из одной миссии (это нормально - миссия может
-            # предложить несколько скиллов через разные ответы агентов)
             self.store.add_skill_candidate(
-                "proj-a", slug, "mission-a", step_id, "Reason", ["cmd"])
+                "proj-a", slug, "mission-a", step_id_a, "Reason", ["cmd"])
+
+        # Завершаем первую миссию
+        self.store.stop_mission("proj-a", "Завершена")
+
+        # Создаём вторую миссию
+        self.store.new_mission("proj-a", "Цель 2", BASE, "mission-b")
+        status = self.store.status("proj-a")
+        step_id_b = status["mission"]["step_id"]
+
+        # Продвигаем 15 скиллов (каждый должен быть в 2+ миссиях для DUE)
+        for i in range(15):
+            slug = f"skill-{i}"
+            self.store.add_skill_candidate(
+                "proj-a", slug, "mission-b", step_id_b, "Reason", ["cmd"])
             skill_md = f"""---
 slug: {slug}
 title: Skill {i}
@@ -300,8 +360,17 @@ verify: cmd
             self.store.promote_skill("proj-a", slug, skill_md, "cmd")
 
         # 16-й скилл должен быть отклонён
+        # Создаём третью миссию для 16-го кандидата
+        self.store.stop_mission("proj-a", "Завершена")
+        self.store.new_mission("proj-a", "Цель 16", BASE, "mission-c")
+        status = self.store.status("proj-a")
+        step_id_c = status["mission"]["step_id"]
+
+        # Добавляем в mission-a и mission-c для DUE
         self.store.add_skill_candidate(
-            "proj-a", "skill-16", "mission-a", step_id, "Reason", ["cmd"])
+            "proj-a", "skill-16", "mission-a", step_id_a, "Reason", ["cmd"])
+        self.store.add_skill_candidate(
+            "proj-a", "skill-16", "mission-c", step_id_c, "Reason", ["cmd"])
         skill_md = """---
 slug: skill-16
 title: Skill 16
@@ -315,11 +384,19 @@ verify: cmd
         self.assertIn("15", str(ctx.exception))
 
     def test_promote_already_active_skill_rejected(self):
+        # Создаём две миссии для DUE
         self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
         status = self.store.status("proj-a")
         step_id = status["mission"]["step_id"]
         self.store.add_skill_candidate(
             "proj-a", "test-skill", "mission-a", step_id, "Reason", ["cmd1"])
+
+        self.store.stop_mission("proj-a", "Завершена")
+        self.store.new_mission("proj-a", "Цель 2", BASE, "mission-b")
+        status = self.store.status("proj-a")
+        step_id = status["mission"]["step_id"]
+        self.store.add_skill_candidate(
+            "proj-a", "test-skill", "mission-b", step_id, "Reason", ["cmd1"])
 
         skill_md = """---
 slug: test-skill

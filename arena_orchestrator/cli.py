@@ -71,6 +71,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("project-list", help="список проектов")
 
+    command = commands.add_parser("role-add", help="добавить роль проекту (executor/audit/curator)")
+    _require_project(command)
+    command.add_argument("--id", required=True, help="id роли в одну строку")
+    command.add_argument("--type", required=True, choices=("executor", "audit", "curator"),
+                         help="вид роли: executor, audit или curator")
+    command.add_argument("--paths", required=True,
+                         help="JSON-список glob-шаблонов разрешённых путей (например '[\"arena_orchestrator/**\"]')")
+    command.add_argument("--min-commands",
+                         help="JSON-список минимальных команд роли; по умолчанию пустой")
+
+    command = commands.add_parser("role-list", help="список ролей проекта")
+    _require_project(command)
+
     command = commands.add_parser(
         "phase-create", help="создать фазу проекта из JSON-гейтов; гейты версии нельзя перезаписать")
     _require_project(command)
@@ -361,6 +374,13 @@ def _run(args: argparse.Namespace) -> Any:
         return store.set_project_pc_context(args.project, updates)
     if args.command == "project-list":
         return store.list_projects()
+    if args.command == "role-add":
+        paths = parse_json(args.paths)
+        min_commands = parse_json(args.min_commands) if args.min_commands else []
+        return store.add_project_role(args.project, args.id, args.type, paths,
+                                      min_commands=min_commands)
+    if args.command == "role-list":
+        return {"roles": store.list_project_roles(args.project)}
     if args.command == "phase-create":
         return store.create_phase(args.project, parse_json(_read_file(args.file)))
     if args.command == "phase-status":

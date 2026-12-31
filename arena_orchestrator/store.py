@@ -143,11 +143,26 @@ class Store:
                 (*project.values(), now()))
             _add_event(conn, project["id"], None, "project_created",
                        details={"name": project["name"], "repo_url": project["repo_url"]})
-            # Этап 4: встроенная роль process_curator создаётся автоматически
-            # для каждого нового проекта. Разрешает только skills/docs-процессные пути.
-            from .answers import BUILTIN_PROCESS_CURATOR
-            builtin = BUILTIN_PROCESS_CURATOR
+            # Этап 4: стандартные роли создаются автоматически для каждого нового проекта.
+            # executor — все пути репозитория, audit — тесты и документация, curator — только skills/docs.
             try:
+                # executor: полный доступ к коду
+                conn.execute(
+                    "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    (project["id"], "executor", "executor",
+                     json.dumps(["**"], ensure_ascii=False),
+                     json.dumps([], ensure_ascii=False), now()))
+                # audit: доступ к тестам и документации
+                conn.execute(
+                    "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    (project["id"], "audit", "audit",
+                     json.dumps(["tests/**", "docs/**"], ensure_ascii=False),
+                     json.dumps([], ensure_ascii=False), now()))
+                # curator: встроенная роль process_curator для skills/docs
+                from .answers import BUILTIN_PROCESS_CURATOR
+                builtin = BUILTIN_PROCESS_CURATOR
                 conn.execute(
                     "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
                     " VALUES (?, ?, ?, ?, ?, 1, ?)",

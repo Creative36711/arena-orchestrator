@@ -448,7 +448,49 @@ def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
                     conn.execute(statement)
             _mark(conn)
             unclear = _unclear_issues(conn) if state in (LEGACY, PREVIOUS) else {}
+            _backfill_project_roles(conn)
     return {"migrated": True, "database": str(path), "backup": str(ready[0]), "stopped_missions": stopped, **unclear}
+
+
+def _backfill_project_roles(conn: sqlite3.Connection) -> None:
+    """Дозаполнить стандартные роли для существующих проектов после миграции."""
+    try:
+        import json as json_module
+        projects = conn.execute("SELECT id FROM projects").fetchall()
+        for proj in projects:
+            pid = proj["id"]
+            # executor: полный доступ
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = 'executor'",
+                (pid,)).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_roles "
+                    "(project_id, id, role_type, allowed_paths, min_commands, built_in, created_at) "
+                    "VALUES (?, 'executor', 'executor', ?, '[]', 0, datetime('now'))",
+                    (pid, json_module.dumps(["**"], ensure_ascii=False)))
+            # audit: тесты и документация
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = 'audit'",
+                (pid,)).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_roles "
+                    "(project_id, id, role_type, allowed_paths, min_commands, built_in, created_at) "
+                    "VALUES (?, 'audit', 'audit', ?, '[]', 0, datetime('now'))",
+                    (pid, json_module.dumps(["tests/**", "docs/**"], ensure_ascii=False)))
+            # curator: встроенная роль process_curator
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = 'process_curator'",
+                (pid,)).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_roles "
+                    "(project_id, id, role_type, allowed_paths, min_commands, built_in, created_at) "
+                    "VALUES (?, 'process_curator', 'curator', ?, '[]', 1, datetime('now'))",
+                    (pid, json_module.dumps(["skills/**", "docs/process/**"], ensure_ascii=False)))
+    except sqlite3.OperationalError:
+        pass  # Таблица project_roles ещё не создана (старая база до миграции)
 
 
 def _confirm_current(path: Path) -> None:

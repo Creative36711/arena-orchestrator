@@ -394,10 +394,11 @@ def read_envelope(payload: Any) -> dict[str, str]:
 
 _CARD_BASE_FIELDS = {"id", "title", "description", "criteria", "code_change"}
 _CARD_V2_REQUIRED = {"covers", "negative_case", "allowed_paths", "context_files", "commands"}
-_CARD_V2_OPTIONAL = {"cost", "risk"}
+_CARD_V2_OPTIONAL = {"cost", "risk", "role_id"}
 
 
-def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[str, Any]:
+def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False,
+                  roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     # phase необязателен для старых ответов: отсутствующий блок и null не создают
     # новую фазу и не сбрасывают уже заданную привязку; у legacy-миссии она остаётся NULL.
     # Объект проходит те же проверки, что phase-create.
@@ -467,11 +468,21 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False) -> dict[s
                 parsed["cost"] = require_text(card["cost"], f"{where}.cost")
             if "risk" in card:
                 parsed["risk"] = require_text(card["risk"], f"{where}.risk")
+            if "role_id" in card and card["role_id"] is not None:
+                parsed["role_id"] = require_id(card["role_id"], f"{where}.role_id")
         cards.append(parsed)
     _require_unique([card["id"] for card in cards], "cards: id карточек")
     _require_valid_dependencies(cards)
     if mission_criteria is not None:
         _require_criterion_coverage(cards, mission_criteria)
+    # Этап 4: привязка карточек v2 к ролям проекта. Если роли переданы (проект
+    # уже содержит записи project_roles), каждая карточка обязана указать role_id
+    # и уложиться в glob-шаблоны этой роли. Без ролей (старые базы) проверка
+    # пропускается — backward compatibility с миссиями, запущенными до Этапа 4.
+    if v2 and roles is not None:
+        for card in cards:
+            if "role_id" in card and card["role_id"] is not None:
+                check_card_role(card, roles)
     # Bootstrap: первая миссия нового проекта может быть только планировочной.
     # Reviewer возвращает план проекта (инварианты, варианты, фазы с гейтами,
     # первую миссию), а карточки самой миссии не меняют код: code_change=true
@@ -1464,6 +1475,8 @@ def _read_fix_cards(raw: Any, remarks: list[str], existing_ids: list[str],
                 parsed["cost"] = require_text(card["cost"], f"{where}.cost")
             if "risk" in card:
                 parsed["risk"] = require_text(card["risk"], f"{where}.risk")
+            if "role_id" in card and card["role_id"] is not None:
+                parsed["role_id"] = require_id(card["role_id"], f"{where}.role_id")
         cards.append(parsed)
     uncovered = [index for index in range(len(remarks)) if index not in covered]
     if uncovered:
@@ -1840,3 +1853,109 @@ def _require_unique(values: list[str], what: str) -> None:
 
 def _listing(items: list[str]) -> str:
     return f" ({', '.join(items)})" if items else ""
+
+
+# --- роли проекта (Этап 4, card-1) -----------------------------------------------
+
+ROLE_TYPES = ("executor", "audit", "curator")
+
+# Встроенная роль process_curator: только skills/docs-процессные пути.
+BUILTIN_PROCESS_CURATOR = {
+    "id": "process_curator",
+    "role_type": "curator",
+    "allowed_paths": ["skills/**", "docs/process/**"],
+    "min_commands": [],
+    "built_in": True,
+}
+
+
+def read_role(value: Any, where: str) -> dict[str, Any]:
+    """Разобрать запись роли проекта: id, role_type, allowed_paths, min_commands."""
+    if not isinstance(value, dict):
+        raise ValidationError(f"{where}: ожидается JSON-объект")
+    required = {"id", "role_type", "allowed_paths"}
+    optional = {"min_commands"}
+    require_keys(value, required, optional, where)
+    role_id = require_id(value["id"], f"{where}.id")
+    role_type = require_choice(value["role_type"], f"{where}.role_type", ROLE_TYPES)
+    allowed_paths = _read_paths(value["allowed_paths"], f"{where}.allowed_paths", allow_empty=False)
+    min_commands: list[str] = []
+    if "min_commands" in value:
+        min_commands = require_texts(value["min_commands"], f"{where}.min_commands", allow_empty=True)
+    return {"id": role_id, "role_type": role_type, "allowed_paths": allowed_paths,
+            "min_commands": min_commands, "built_in": False}
+
+
+def require_role_allowed_paths(card_allowed_paths: list[str], role: dict[str, Any],
+                               card_id: str) -> None:
+    """Проверить, что все allowed_paths карточки лежат внутри glob-шаблонов роли.
+
+    Каждый шаблон карточки должен быть покрыт хотя бы одним шаблоном роли:
+    либо совпадать, либо быть подчинённым (fnmatch). Иначе карточка получает
+    право писать файлы, которые роль не разрешает.
+    """
+    role_patterns = role["allowed_paths"]
+    for card_path in card_allowed_paths:
+        if not _path_covered_by_role(card_path, role_patterns):
+            raise ValidationError(
+                f"cards: allowed_paths карточки {card_id} выходят за пределы роли "
+                f"{role['id']}: путь «{card_path}» не покрыт glob-шаблонами роли "
+                f"({', '.join(role_patterns)}).")
+
+
+def _path_covered_by_role(card_path: str, role_patterns: list[str]) -> bool:
+    """Покрыт ли шаблон карточки хотя бы одним glob-шаблоном роли.
+
+    Проверка смотрит на шаблон карточки целиком, не на отдельные файлы:
+    карточка с ``arena_orchestrator/**`` должна быть покрыта ролью, у которой
+    есть шаблон ``arena_orchestrator/**`` или ``**`` (иначе карточка получит
+    право записи шире, чем разрешает роль).
+    """
+    normalized = _normalize_repo_path(card_path)
+    if not normalized or normalized == ".." or normalized.startswith("../"):
+        return False
+    for raw_pattern in role_patterns:
+        pattern = _normalize_repo_path(raw_pattern)
+        if not pattern or pattern == ".." or pattern.startswith("../"):
+            continue
+        # Шаблон роли «**» покрывает всё.
+        if pattern == "**":
+            return True
+        # Точное совпадение.
+        if normalized == pattern:
+            return True
+        # Шаблон роли — директория или более широкий glob: шаблон карточки
+        # должен совпасть через fnmatch с ролью или лежать внутри её.
+        if fnmatch.fnmatchcase(normalized, pattern):
+            return True
+        # Роль с ``**/`` — покрывает шаблон карточки, если его хвост совпадает.
+        if pattern.startswith("**/") and fnmatch.fnmatchcase(normalized, pattern[3:]):
+            return True
+        # Шаблон роли — директория: шаблон карточки начинается с неё.
+        role_dir = pattern[:-3].rstrip("/") if pattern.endswith("/**") else pattern.rstrip("/")
+        if role_dir and (normalized == role_dir or normalized.startswith(role_dir + "/")):
+            return True
+    return False
+
+
+def check_card_role(card: dict[str, Any], roles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Найти роль карточки и проверить, что её allowed_paths в пределах роли.
+
+    Возвращает найденную роль. Если role_id не задан — возвращается None
+    (проверка пропускается для обратной совместимости с карточками без ролей).
+    """
+    role_id = card.get("role_id")
+    if role_id is None:
+        raise ValidationError(
+            f"cards: карточка {card['id']} не указывает role_id: proposal v2 обязан "
+            "привязывать каждую карточку к роли проекта.")
+    if not isinstance(role_id, str):
+        raise ValidationError(f"cards: карточка {card['id']}: role_id должен быть строкой")
+    role = next((r for r in roles if r["id"] == role_id), None)
+    if role is None:
+        available = [r["id"] for r in roles]
+        raise ValidationError(
+            f"cards: карточка {card['id']} ссылается на роль «{role_id}», которой нет "
+            f"в проекте{_listing(available)}.")
+    require_role_allowed_paths(card.get("allowed_paths") or [], role, card["id"])
+    return role

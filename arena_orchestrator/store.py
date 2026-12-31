@@ -143,6 +143,19 @@ class Store:
                 (*project.values(), now()))
             _add_event(conn, project["id"], None, "project_created",
                        details={"name": project["name"], "repo_url": project["repo_url"]})
+            # Этап 4: встроенная роль process_curator создаётся автоматически
+            # для каждого нового проекта. Разрешает только skills/docs-процессные пути.
+            from .answers import BUILTIN_PROCESS_CURATOR
+            builtin = BUILTIN_PROCESS_CURATOR
+            try:
+                conn.execute(
+                    "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    (project["id"], builtin["id"], builtin["role_type"],
+                     json.dumps(builtin["allowed_paths"], ensure_ascii=False),
+                     json.dumps(builtin["min_commands"], ensure_ascii=False), now()))
+            except sqlite3.OperationalError:
+                pass  # Таблица project_roles ещё не создана (старая база до миграции)
         same = [other["id"] for other in others if _same_repo(other["repo_url"], project["repo_url"])]
         if same:
             project["warning"] = (
@@ -150,6 +163,44 @@ class Store:
                 "Если проект создан повторно по ошибке, работайте с прежним."
             )
         return project
+
+    def add_project_role(self, project_id: str, role_id: str, role_type: str,
+                         allowed_paths: list[str], *,
+                         min_commands: list[str] | None = None) -> dict[str, Any]:
+        """Добавить роль проекту (Этап 4, card-1).
+
+        Запись попадает в project_roles. Проверки: role_type из (executor, audit,
+        curator), allowed_paths — непустой список glob-шаблонов, role_id уникален
+        в пределах проекта.
+        """
+        from .answers import ROLE_TYPES, _read_paths, require_texts
+        require_id(role_id, "role_id")
+        if role_type not in ROLE_TYPES:
+            raise ValidationError(f"role_type: ожидается одно из значений: {', '.join(ROLE_TYPES)}")
+        paths = _read_paths(allowed_paths, "allowed_paths", allow_empty=False)
+        cmds = require_texts(min_commands or [], "min_commands", allow_empty=True)
+        with self._write() as conn:
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = ?",
+                (project_id, role_id)).fetchone()
+            if existing:
+                raise ValidationError(f"Роль {role_id} уже есть у проекта {project_id}.")
+            conn.execute(
+                "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (project_id, role_id, role_type,
+                 json.dumps(paths, ensure_ascii=False),
+                 json.dumps(cmds, ensure_ascii=False), now()))
+            _add_event(conn, project_id, None, "role_added",
+                       details={"role_id": role_id, "role_type": role_type,
+                                "allowed_paths": paths})
+        return {"project_id": project_id, "id": role_id, "role_type": role_type,
+                "allowed_paths": paths, "min_commands": cmds, "built_in": False}
+
+    def list_project_roles(self, project_id: str) -> list[dict[str, Any]]:
+        """Список ролей проекта (Этап 4)."""
+        with self._read() as conn:
+            return _project_roles(conn, project_id)
 
     def set_project_pc_context(self, project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Задать или снять поля контекста ПК проекта одной явной операцией.
@@ -2174,6 +2225,32 @@ def _project(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     return dict(row)
 
 
+def _project_roles(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
+    """Загрузить роли проекта из project_roles (Этап 4).
+
+    Возвращает список записей с разобранными allowed_paths и min_commands.
+    Если таблица project_roles ещё не создана (старая база до миграции),
+    возвращается пустой список — проверка ролей пропускается.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, role_type, allowed_paths, min_commands, built_in"
+            " FROM project_roles WHERE project_id = ? ORDER BY id",
+            (project_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    roles = []
+    for row in rows:
+        roles.append({
+            "id": row["id"],
+            "role_type": row["role_type"],
+            "allowed_paths": json.loads(row["allowed_paths"]),
+            "min_commands": json.loads(row["min_commands"]),
+            "built_in": bool(row["built_in"]),
+        })
+    return roles
+
+
 def _is_bridge_project(project: dict[str, Any]) -> bool:
     """Bridge-режим проекта (D-010): доступ к ПК владельца — только через мост."""
     return str(project.get("access_mode") or "").strip().casefold() == "through the bridge"
@@ -2765,6 +2842,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
         "tool_feedback": _feedback_records(conn, mission["project_id"], lang=lang),
         "previous_rejection": _previous_final_rejection(conn, mission),
+        "roles": _project_roles(conn, mission["project_id"]),
     }
 
 

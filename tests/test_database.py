@@ -821,6 +821,7 @@ class TestMigrationFromSchema6(TempDirTestCase):
         store.new_mission("proj-a", "Цель", BASE, "mission-a")
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("DROP TABLE minor_remarks")
+            conn.execute("DROP TABLE IF EXISTS project_roles")
             conn.execute("PRAGMA user_version = 6")
             conn.commit()
 

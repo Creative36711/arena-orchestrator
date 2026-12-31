@@ -221,7 +221,8 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
 # --- решения по стадиям ----------------------------------------------------------------
 
 def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
-    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
+    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view),
+                                     roles=view.get("roles"))
     declared = [card["id"] for card in proposal["cards"] if card.get("depends_on")]
     if declared:
         raise ValidationError(
@@ -756,7 +757,8 @@ def _subject(view: dict[str, Any]) -> int:
 
 
 def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
-    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
+    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view),
+                                     roles=view.get("roles"))
     # Ацикличность и покрытие критериев проверены внутри read_proposal; здесь —
     # непересечение allowed_paths одновременно готовых карточек (D-014).
     answers.require_disjoint_allowed_paths(proposal["cards"])

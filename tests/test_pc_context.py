@@ -113,7 +113,9 @@ class TestPcContext(StoreTestCase):
         path = self.dir / "old.db"
         database.initialize(path)
         with closing(sqlite3.connect(path)) as conn:
-            # Сначала убрать объекты схем 8, 7 и 6, затем контекст ПК (схема 5).
+            # Сначала убрать объекты схем 9, 8, 7 и 6, затем контекст ПК (схема 5).
+            conn.execute("DROP TABLE IF EXISTS skill_candidates")
+            conn.execute("DROP TABLE IF EXISTS skills")
             conn.execute("DROP TABLE IF EXISTS project_roles")
             conn.execute("DROP TABLE minor_remarks")
             conn.execute("ALTER TABLE missions DROP COLUMN phase_id")

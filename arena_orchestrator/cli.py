@@ -84,6 +84,19 @@ def build_parser() -> argparse.ArgumentParser:
     command = commands.add_parser("role-list", help="список ролей проекта")
     _require_project(command)
 
+    command = commands.add_parser("skills-inbox", help="список кандидатов в скиллы с флагом DUE")
+    _require_project(command)
+
+    command = commands.add_parser("skill-promote", help="продвинуть кандидата в активные скиллы")
+    _require_project(command)
+    command.add_argument("--slug", required=True, help="идентификатор скилла")
+    command.add_argument("--file", required=True, metavar="PATH",
+                         help="путь к файлу SKILL.md с front-matter и verify-командой")
+    command.add_argument("--verify", required=True, help="verify-команда для проверки скилла")
+
+    command = commands.add_parser("skills-list", help="список активных скиллов проекта")
+    _require_project(command)
+
     command = commands.add_parser(
         "phase-create", help="создать фазу проекта из JSON-гейтов; гейты версии нельзя перезаписать")
     _require_project(command)
@@ -381,6 +394,13 @@ def _run(args: argparse.Namespace) -> Any:
                                       min_commands=min_commands)
     if args.command == "role-list":
         return {"roles": store.list_project_roles(args.project)}
+    if args.command == "skills-inbox":
+        return {"skills": store.skills_inbox(args.project)}
+    if args.command == "skill-promote":
+        skill_md = _read_file(args.file)
+        return store.promote_skill(args.project, args.slug, skill_md, args.verify)
+    if args.command == "skills-list":
+        return {"skills": store.list_skills(args.project)}
     if args.command == "phase-create":
         return store.create_phase(args.project, parse_json(_read_file(args.file)))
     if args.command == "phase-status":

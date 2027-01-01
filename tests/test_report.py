@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arena_orchestrator import cli, report
+from arena_orchestrator import cli, database, report
 from arena_orchestrator.store import Store
-from support import BASE, REPO, StoreTestCase, card, dump, fill, run_cli, template_of
+from support import (BASE, LEGACY_SQL, REPO, StoreTestCase, TempDirTestCase, card, dump,
+                     fill, run_cli, template_of)
 
 FINDING = {"id": "finding-1", "file": "widget.py", "symptom": "Дефект в виджете",
            "failing_check": "аудиторская проверка результата",
@@ -217,6 +221,42 @@ class TestReportDetails(ReportTestCase):
         self.assertLess(text.index("результат исполнителя"), text.index("итоговая приёмка"))
 
 
+class ReportMissionPhaseCase(ReportTestCase):
+    """Гейты в отчёте — от фазы миссии, а не от текущей фазы проекта."""
+
+    def test_report_shows_the_mission_phase_when_a_newer_phase_exists(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.create_phase("proj-a", {"id": "phase-1", "name": "Этап 1", "gates_version": 1,
+                                           "gates": [{"id": "G1", "text": "тесты фазы 1"}]})
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a", phase_id="phase-1")
+        for _ in range(4):
+            self.apply("proj-a")
+        self.store.record_phase_gate_status("proj-a", "phase-1", [
+            {"id": "G1", "status": "green", "basis": "прогон в CI"}])
+        # Фаз created позже: текущая фаза проекта — phase-2 со своими гейтами.
+        self.store.create_phase("proj-a", {"id": "phase-2", "name": "Этап 2", "gates_version": 1,
+                                           "gates": [{"id": "G2", "text": "тесты фазы 2"}]})
+        self.store.record_phase_gate_status("proj-a", "phase-2", [
+            {"id": "G2", "status": "red", "basis": "прогон в CI"}])
+        self.write_report()
+        text = self.text()
+        self.assertIn("`phase-1`", text)
+        self.assertIn("`G1`", text)
+        self.assertIn("тесты фазы 1", text)
+        self.assertIn("прогон в CI", text)
+        # Чужие гейты и фаза не проникают в отчёт по mission-a.
+        self.assertNotIn("`G2`", text)
+        self.assertNotIn("тесты фазы 2", text)
+        self.assertNotIn("`phase-2`", text)
+
+    def test_mission_without_phase_shows_the_project_phase(self):
+        # Миссия без привязки (legacy или новая до create-phase): как раньше —
+        # фаза проекта, её нет, если фаза не заведена.
+        self.complete()
+        self.write_report()
+        self.assertIn("Фаза не заведена", self.text())
+
+
 class TestReportOnFinish(ReportTestCase):
     def test_report_is_written_when_the_mission_finishes(self):
         self.start()
@@ -333,6 +373,48 @@ class ReportOutCase(ReportTestCase):
         self.assertEqual([item.name for item in self.dir.glob("*.report.md")], ["orch.report.md"])
 
 
+class ReportDefaultPathCase(ReportTestCase):
+    """Файл <имя базы>.report.md обновляется только если это отчёт команды."""
+
+    def test_foreign_file_at_the_report_name_is_refused_and_kept(self):
+        self.complete()
+        foreign = self.report_file()
+        foreign.write_text("чужое содержимое, не отчёт\n", encoding="utf-8")
+        before = foreign.read_bytes()
+        done = run_cli(self.db, "report", "--project", "proj-a")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("не является отчётом команды report", done.stderr)
+        self.assertIn("не будет перезаписан", done.stderr)
+        self.assertEqual(foreign.read_bytes(), before)
+        self.assertEqual([path.name for path in self.dir.glob("*.draft")], [])
+
+    def test_report_of_another_project_at_the_default_path_is_refused(self):
+        # Файл рядом с базой держит отчёт одного проекта: отчёт другого
+        # проекта под этим именем — тоже не наш, его не заменяем.
+        self.complete()
+        self.write_report()
+        before = self.report_file().read_bytes()
+        self.store.create_project("Проект 2", REPO, "proj-b")
+        done = run_cli(self.db, "report", "--project", "proj-b")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("не является отчётом команды report для проекта proj-b", done.stderr)
+        self.assertEqual(self.report_file().read_bytes(), before)
+
+    @unittest.skipUnless(os.name != "nt", "символические ссылки без привилегий только на Unix")
+    def test_symlink_at_the_report_name_is_refused_and_kept(self):
+        self.complete()
+        target = self.dir / "elsewhere.md"
+        target.write_text("чужое содержимое\n", encoding="utf-8")
+        link = self.report_file()
+        link.symlink_to(target)
+        done = run_cli(self.db, "report", "--project", "proj-a")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("символическая ссылка", done.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "чужое содержимое\n")
+        self.assertEqual([path.name for path in self.dir.glob("*.draft")], [])
+
+
 class ReportRehearsalCase(ReportTestCase):
     """Гейт «Репетиция B0» повторяет правило движка и показывает журнал."""
 
@@ -414,6 +496,59 @@ class ReportRehearsalCase(ReportTestCase):
         block = self.block()
         self.assertIn("| Требуется | нет: миссия планировочная (bootstrap)", block)
         self.assertNotIn("| Действует | да", block)
+
+    def test_bootstrap_mission_with_criteria_requires_rehearsal(self):
+        # Критерии последнего плана решают, а не статус bootstrap: bootstrap
+        # миссия с критериями — та же обычная миссия v2.
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Черновые документы", BASE, "mission-a", bootstrap=True)
+        self.store.apply_result(self.answer("proj-a", cards=[{**v2_card(), "code_change": False}],
+                                            plan=bootstrap_plan(), criteria=CRITERIA))
+        block = self.block()
+        self.assertIn("| Требуется | да", block)
+        self.assertIn("критерии миссии", block)
+
+    def test_reissued_plan_without_criteria_needs_no_rehearsal(self):
+        # Перевыдача плана без критериев: критерии берутся только от последнего
+        # плана, старые уже не действуют — репетиция не требуется.
+        self.criteria_mission()
+        template = template_of(self.store.next_prompt("proj-a"))
+        payload = {key: template[key] for key in ("project_id", "mission_id", "step_id")}
+        payload.update(type="mission_proposal", goal="Та же цель", cards=[card()])
+        done = run_cli(self.db, "apply", "--json", json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        block = self.block()
+        self.assertIn("| Требуется | нет: у последнего принятого плана нет критериев миссии",
+                      block)
+        self.assertNotIn("| Требуется | да", block)
+        self.assertIn("Критериев миссии нет", self.text())
+
+
+class TestLegacyReport(TempDirTestCase):
+    """Отчёт по миссии версии 0.1.0: ход карточек — только в истории."""
+
+    def setUp(self):
+        super().setUp()
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript(LEGACY_SQL)
+        database.migrate(self.db)
+
+    def test_legacy_mission_report_names_history_as_the_card_record(self):
+        # completed и stopped в базе: писать «план ещё не принят» — неправда,
+        # карточки этой миссии сохранились только в истории.
+        report_file = self.db.with_name("orch.report.md")
+        for project, status in (("legacy-done", "completed"), ("legacy-active", "stopped")):
+            with self.subTest(project=project, status=status):
+                mission = Store(self.db).status(project)["mission"]
+                self.assertEqual(mission["status"], status)
+                self.assertIsNone(mission["base_sha"])
+                done = run_cli(self.db, "report", "--project", project)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                text = report_file.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+                self.assertIn(f"\n## {report.SECTIONS[2]}\n", text)
+                self.assertIn("Карточек в базе нет: миссия версии 0.1.0", text)
+                self.assertIn("ход карточек сохранился только в истории", text)
+                report_file.unlink()   # отчёт одного проекта не заменяет чужой
 
 
 class TestReportRendering(unittest.TestCase):

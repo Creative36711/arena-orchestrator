@@ -3,7 +3,7 @@
 Команда ``report`` собирает в один markdown то, что владелец иначе собирал бы
 руками: таймлайн миссии, карточки с попытками и SHA, вопросы аудитора и
 находки, гейты фазы и следующий шаг. Отчёт только читает базу через
-``status``/``history``/``phase_status``: он не открывает шагов, не меняет
+``status``/``history`` и фазу миссии: он не открывает шагов, не меняет
 состояние и ничего не выполняет из ответов агентов.
 
 Стоимость в долларах не считается (D-1): тарифов, цен и денежных сумм в
@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from typing import Any
 
 from . import process
 from .answers import MAX_REHEARSAL_RUNS
-from .errors import ValidationError
+from .errors import StateError, ValidationError
 from .files import publish, sha256_hex
 from .store import MAX_HISTORY_LIMIT
 
@@ -121,26 +122,131 @@ def collect(store: Any, project_id: str, *, events_limit: int = MAX_HISTORY_LIMI
     """Собрать снимок для отчёта: только чтение базы.
 
     Таймлайн — журнал событий миссии, самые старые сверху; карточки и итоговый
-    SHA — из ``status``, гейты — из ``phase_status``. Чего движок не хранит,
+    SHA — из ``status``, гейты — из фазы миссии. Чего движок не хранит,
     того в отчёте нет: додумывать за него отчёт не должен.
     """
     status = store.status(project_id)
     mission = status.get("mission")
-    # phase_status отдаёт саму фазу полями, а при её отсутствии — {"phase": None}.
-    phase_record = store.phase_status(project_id)
-    phase = phase_record["phase"] if "phase" in phase_record else phase_record
     events = store.history(project_id, events_limit)
     mission_id = mission.get("mission_id") if mission else None
     timeline = [event for event in reversed(events) if event.get("mission_id") == mission_id]
     return {
         "project": status["project"],
         "mission": mission,
-        "phase": phase,
+        # Фаза именно этой миссии (mission.phase_id), а не текущая фаза проекта:
+        # после создания следующей фазы отчёт по старой миссии иначе показал
+        # бы чужие гейты и потерял свои.
+        "phase": _mission_phase(store, project_id, mission),
         "timeline": timeline,
         "timeline_truncated": len(events) >= events_limit,
         "security_issues": status.get("security_issues") or [],
         "next_action": status.get("next_action") or "",
     }
+
+
+def _mission_phase(store: Any, project_id: str,
+                   mission: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Фаза миссии — по ``mission.phase_id``, а не текущая фаза проекта.
+
+    phase_status отдаёт текущую фазу проекта; если за её время создали фазу
+    позднее, отчёт по старой миссии показал бы чужие гейты. Миссия без
+    ``phase_id`` (legacy) не привязана к фазам: для неё — фаза проекта, как
+    прежде.
+    """
+    if mission is None:
+        return None
+    phase_id = mission.get("phase_id")
+    if not phase_id:
+        record = store.phase_status(project_id)
+        return record["phase"] if "phase" in record else record
+    return _phase_by_id(store, project_id, phase_id)
+
+
+def _phase_by_id(store: Any, project_id: str, phase_id: str) -> dict[str, Any] | None:
+    """Читать фазу по её id тем же способом, как ``Store.phase_status``.
+
+    Схема и формат записей одинаковые: рекорд фазы, счётчик миссий и результаты
+    гейтов (последняя запись событий, иначе встроенная evidence).
+    """
+    with store._read() as conn:
+        row = conn.execute("SELECT * FROM phases WHERE id = ? AND project_id = ?",
+                           (phase_id, project_id)).fetchone()
+        if row is None:
+            return None
+        mission_count = conn.execute(
+            "SELECT COUNT(*) FROM missions WHERE phase_id = ? AND project_id = ?",
+            (phase_id, project_id)).fetchone()[0]
+        gates = _loads_gates(row["gates"])
+        return {"id": row["id"], "status": row["status"], "gates_version": row["gates_version"],
+                "mission_count": mission_count, "project_id": row["project_id"],
+                "name": row["name"], "gates": gates,
+                "gate_results": _gate_results(conn, project_id, phase_id, row["gates_version"], gates)}
+
+
+def _loads_gates(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise StateError(f"gates: сохранённое значение не является JSON ({exc}); база требует проверки") from exc
+
+
+def _gate_results(conn: Any, project_id: str, phase_id: str, gates_version: Any,
+                  gates: Any) -> list[dict[str, str]]:
+    """Результаты гейтов фазы: последняя запись событий, иначе встроенная evidence.
+
+    Повтор записи добавляет новое событие: берётся последнее для этой версии
+    гейтов, как при закрытии фазы.
+    """
+    rows = conn.execute(
+        "SELECT details_json FROM events WHERE project_id = ? AND event_type = ? ORDER BY id",
+        (project_id, "phase_gate_status_recorded")).fetchall()
+    for event in reversed(rows):
+        try:
+            details = json.loads(event["details_json"])
+        except (TypeError, ValueError) as exc:
+            raise StateError("phase gate results: повреждён details_json события") from exc
+        if not isinstance(details, dict):
+            raise StateError("phase gate results: details_json события должен быть объектом")
+        if details.get("phase_id") != phase_id or details.get("gates_version") != gates_version:
+            continue
+        return _parse_results(details.get("results", details.get("gate_results")))
+    embedded = _embedded_results(gates)
+    return embedded if embedded is not None else []
+
+
+def _parse_results(specification: Any) -> list[dict[str, str]]:
+    """Разобрать список результатов гейтов {id, status, basis} без побочных эффектов."""
+    if isinstance(specification, dict) and "results" in specification:
+        specification = specification["results"]
+    if not isinstance(specification, list):
+        raise StateError("phase gate results: ожидается список объектов {id, status, basis}")
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(specification):
+        where = f"phase gate results[{index}]"
+        if not isinstance(item, dict) or {"id", "status", "basis"} - item.keys():
+            raise StateError(f"{where}: ожидается объект с полями id, status, basis")
+        gate_id = str(item["id"])
+        if gate_id in seen:
+            raise StateError(f"{where}: дубликат гейта {gate_id}")
+        seen.add(gate_id)
+        results.append({"id": gate_id, "status": str(item["status"]), "basis": str(item["basis"])})
+    return results
+
+
+def _embedded_results(gates: Any) -> list[dict[str, str]] | None:
+    """Поддержать результат, уже записанный в неизменяемом JSON гейтов."""
+    if isinstance(gates, dict) and isinstance(gates.get("id"), str):
+        gates = [gates]
+    if not isinstance(gates, list) or not gates:
+        return None
+    if not all(isinstance(gate, dict) and ("status" in gate or "basis" in gate) for gate in gates):
+        return None
+    try:
+        return _parse_results([{"id": gate.get("id"), "status": gate.get("status"),
+                                "basis": gate.get("basis")} for gate in gates])
+    except StateError:
+        return None
 
 
 def render(snapshot: dict[str, Any], *, created_at: datetime | None = None) -> str:
@@ -169,7 +275,9 @@ def write(store: Any, project_id: str, db_path: str | Path, *, out: str | Path |
     """Записать отчёт рядом с базой (или в новый файл ``out``).
 
     Разница между путями — не косметика. Файл рядом с базой принадлежит
-    программе и у него постоянное имя: повтор отчёта обновляет его. ``--out``
+    программе и у него постоянное имя: повтор отчёта обновляет его — но
+    только если там уже лежит отчёт этой команды; чужой файл или ссылка
+    с этим именем — отказ с кодом 2, а не тихая замена. ``--out``
     выбирает владелец, под этим именем может лежать что угодно — вплоть до
     самой базы, — поэтому там имя только занимается, а занятое имя это отказ,
     как у ``prompt --out``: тихая замена чужого файла недопустима.
@@ -179,7 +287,7 @@ def write(store: Any, project_id: str, db_path: str | Path, *, out: str | Path |
     data = _encoded(text)
     if out is None:
         target = report_path(db_path)
-        _replace(target, data)
+        _replace(target, data, project_id)
     else:
         target = Path(out)
         _create(target, data)
@@ -202,14 +310,23 @@ def _encoded(text: str) -> bytes:
     return f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding)
 
 
-def _replace(target: Path, data: bytes) -> None:
+def _replace(target: Path, data: bytes, project_id: str) -> None:
     """Заменить файл отчёта целиком: черновик рядом, потом одно действие системы.
 
     Отчёт — собственный файл программы с постоянным именем, поэтому обновлять
-    его можно. Прерванная запись оставит черновик, а не половину отчёта.
+    его можно — но только если на месте уже лежит отчёт этой команды для того
+    же проекта. Чужой файл, отчёт другого проекта или ссылка с этим именем
+    затираются молча меньше не при каких условиях: это отказ с кодом 2, как у
+    ``--out``. Прерванная запись оставит черновик, а не половину отчёта.
     """
     if not target.parent.is_dir():
         raise ValidationError(f"Папка отчёта не существует: {target.parent}.")
+    if target.is_symlink():
+        raise ValidationError(
+            f"Файл {target} — символическая ссылка, а не отчёт команды report: он не будет "
+            "заменён. Удалите ссылку вручную или укажите другой путь через --out.")
+    if target.exists():
+        _check_own_report(target, project_id)
     draft = target.with_name(f"{target.name}-{uuid.uuid4().hex}.draft")
     try:
         with open(draft, "xb") as file:
@@ -225,15 +342,46 @@ def _replace(target: Path, data: bytes) -> None:
         raise ValidationError(f"Не удалось записать отчёт {target}: {exc.strerror or exc}.") from exc
 
 
+def _check_own_report(target: Path, project_id: str) -> None:
+    """Существующий файл — отчёт этой команды для этого проекта? Иначе отказ.
+
+    Файл рядом с базой держит отчёт одного проекта: повтор отчёта обновляет
+    его только если там уже лежит отчёт этого же проекта. Всё, что не отчёт
+    этой команды для этого проекта (чужой файл, отчёт другого проекта,
+    повреждённый текст) — не наш: его не трогать, как файл под ``--out``.
+    """
+    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
+    try:
+        text = target.read_bytes().decode(encoding)
+    except OSError as exc:
+        raise ValidationError(f"Не удалось прочитать файл {target}: {exc.strerror or exc}.") from exc
+    except UnicodeDecodeError as exc:
+        raise ValidationError(
+            f"Файл {target} не является отчётом команды report (не UTF-8): он не будет перезаписан.") from exc
+    if f"| Проект | `{project_id}`" in text:
+        return
+    raise ValidationError(
+        f"Файл {target} уже существует, но не является отчётом команды report для проекта "
+        f"{project_id}: он не будет перезаписан. Удалите файл вручную или укажите другой "
+        "путь через --out.")
+
+
 def _create(target: Path, data: bytes) -> None:
     """Занять свободное имя под отчёт (``--out``), не заменяя существующий файл.
 
     Имя занимается одним действием системы (``files.publish``), поэтому
     чужой файл не может быть затёрт даже наполовину: занятое имя — это отказ с
-    понятным текстом, а черновик рядом удаляется.
+    понятным текстом, а черновик рядом удаляется. Путь, который не признаёт
+    имя файла (пустая строка, корень, папка) — тоже отказ, а не сбой.
     """
     if not target.parent.is_dir():
         raise ValidationError(f"Папка отчёта не существует: {target.parent}.")
+    if not target.name:
+        raise ValidationError(
+            f"Путь {target} не содержит имя файла: --out требует путь к файлу, а не к папке.")
+    if target.is_dir():
+        raise ValidationError(
+            f"Путь {target} — папка, а не файл: --out требует имя файла, куда записать отчёт.")
     draft = target.with_name(f"{target.name}-{uuid.uuid4().hex}.draft")
     try:
         with open(draft, "xb") as file:
@@ -346,6 +494,12 @@ def _section_cards(mission: dict[str, Any] | None, facts: dict[str, dict[str, An
     lines = ["", f"## {SECTIONS[2]}", ""]
     cards = (mission or {}).get("cards") or []
     if not cards:
+        if mission and mission.get("base_sha") is None:
+            # Миссия версии 0.1.0: карточки в базе ведра не лежат — ход
+            # сохранился только в истории. Сказать, что «план ещё не принят»,
+            # при completed/stopped было бы неправдой.
+            return lines + ["Карточек в базе нет: миссия версии 0.1.0 — ход карточек "
+                            "сохранился только в истории (history).", ""]
         return lines + ["Карточек пока нет: план миссии ещё не принят.", ""]
     rows = []
     for number, card in enumerate(cards, start=1):
@@ -439,7 +593,7 @@ def _section_gates(mission: dict[str, Any] | None, phase: dict[str, Any] | None,
         lines += _table([(f"`{_code(item.get('id'))}`", _text(item.get("text")))
                          for item in criteria], ("Критерий", "Формулировка"))
     else:
-        lines += ["Критериев миссии нет: план либо не принят, либо принят без них (proposal v1).", ""]
+        lines += ["Критериев миссии нет: план либо не принят, либо принят без критериев.", ""]
     lines += ["### Итоговая приёмка карточек", ""]
     if reviews:
         lines += [f"Карточек подтверждено: {_confirmed(reviews)} из {len(reviews)}.", ""]
@@ -496,8 +650,9 @@ def _rehearsal_facts(timeline: list[dict[str, Any]],
                      mission: dict[str, Any] | None) -> dict[str, Any]:
     """Что журнал знает о репетиции B0: нужна ли, когда записана, действует ли.
 
-    Правило берётся у гейта старта, а не у отчёта: репетиция нужна обычной
-    миссии proposal v2 с критериями миссии, а bootstrap-миссии и плану без
+    Правило берётся у гейта старта, а не у отчёта: репетиция требуется
+    ровно тогда, когда у последнего принятого плана есть критерии миссии —
+    bootstrap-миссия с критериями требует её так же, как обычная, а плану без
     критериев — нет; запись действует, только если она новее последнего
     принятого плана (перевыдача обнуляет прежнюю) и в ней нет blocked.
     """
@@ -524,7 +679,7 @@ def _rehearsal_facts(timeline: list[dict[str, Any]],
              and rehearsal_index <= plan_index)
     return {
         "bootstrap": bootstrap,
-        "required": bool(criteria) and not bootstrap,
+        "required": bool(criteria),
         "has_criteria": bool(criteria),
         "recorded": rehearsal_index is not None,
         "recorded_at": record.get("created_at"),
@@ -539,12 +694,12 @@ def _rehearsal_facts(timeline: list[dict[str, Any]],
 
 def _rehearsal_required_text(rehearsal: dict[str, Any]) -> str:
     if rehearsal["required"]:
-        return ("да: обычная миссия proposal v2 с критериями миссии — до первого промпта "
+        return ("да: у последнего принятого плана есть критерии миссии — до первого промпта "
                 "Executor нужна чистая запись репетиции")
     if rehearsal["bootstrap"]:
         return "нет: миссия планировочная (bootstrap) — репетиция B0 не требуется"
     if not rehearsal["has_criteria"]:
-        return "нет: у последнего принятого плана нет критериев миссии (proposal v1)"
+        return "нет: у последнего принятого плана нет критериев миссии"
     return "нет"
 
 
@@ -668,14 +823,16 @@ def _add_remarks(fact: dict[str, Any], answer: dict[str, Any], attempt: Any, ver
 
 
 def _plan_criteria(timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Критерии миссии из последнего применённого плана (proposal v2)."""
+    """Критерии миссии из последнего применённого плана (proposal v2).
+
+    Поиск назад по всем планам нельзя: перевыдача плана без критериев снимает
+    их, а старые критерии уже не действуют. Берётся именно последний
+    ``mission_proposal_applied`` — с критериями или без.
+    """
     for event in reversed(timeline):
-        if event.get("event_type") != "mission_proposal_applied":
-            continue
-        criteria = (event.get("details") or {}).get("criteria")
-        items = [item for item in criteria or [] if isinstance(item, dict)]
-        if items:
-            return items
+        if event.get("event_type") == "mission_proposal_applied":
+            criteria = (event.get("details") or {}).get("criteria")
+            return [item for item in criteria or [] if isinstance(item, dict)]
     return []
 
 

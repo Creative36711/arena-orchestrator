@@ -580,9 +580,10 @@ def _arbiter(view: dict[str, Any]) -> list[str | None]:
         '- "arbiter_verdict": "BAD_SPEC" together with "verdict": "clarification" — the card '
         'specification itself is bad: put the reason in "clarification_question" and return the '
         'corrected full card in "card" (same id and code_change, the same fields as in the '
-        'proposal, no "version" field — the program increments it; a card can be revised once '
-        "across all revision paths). The executor redoes the card under the new specification "
-        "at the same attempt: BAD_SPEC does not spend an attempt.\n"
+        'proposal, no "version" field — the program increments it; BAD_SPEC counts as one spec '
+        "revision with a limit of 1 per card, while scope revisions are separate with a limit "
+        "of 2 per card and do not spend the spec budget). The executor redoes the card under "
+        "the new specification at the same attempt: BAD_SPEC does not spend an attempt.\n"
         '- With "rework" and "clarification" the lists "resolved_remarks" and '
         '"resolved_security_issues" must be empty: a closure is recorded only together with pass.\n'
         '- Record a new critical security issue in "critical_security_issues" as an auditor would.',

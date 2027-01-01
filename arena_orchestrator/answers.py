@@ -1402,29 +1402,35 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
         "answer": require_text(payload["answer"], "answer"),
     }
     if resolution == "revise_card":
-        # Классифицируем ревизию перед проверкой бюджета
+        # Сначала разбираем карточку (_read_revised_card наследует опущенные
+        # role_id/depends_on и нормализует allowed_paths), и только распарсенную
+        # классифицируем: одна классификация — для бюджета здесь и для
+        # revision_kind в replay через resolved["revision_kind"] (finding-2).
+        # Классификация сырого payload до разбора называла чистой scope-ревизии
+        # без role_id spec-ревизией.
         revised_card = payload.get("card")
         if revised_card is None:
             raise ValidationError(
                 "card: resolution revise_card обязан вернуть полную новую версию карточки")
-        revision_kind = classify_revision(card, revised_card)
-        
+        revised = _read_revised_card(revised_card, card)
+        revision_kind = classify_revision(card, revised)
+
         # Подсчитываем фактическое использование после этой ревизии
-        effective_spec = (spec_revisions_used or revisions_used) + (1 if revision_kind == "spec" else 0)
+        spec_used = spec_revisions_used or revisions_used
+        effective_spec = spec_used + (1 if revision_kind == "spec" else 0)
         effective_scope = scope_revisions_used + (1 if revision_kind == "scope" else 0)
-        
+
         # Проверяем соответствующий бюджет
         if revision_kind == "spec" and effective_spec > MAX_SPEC_REVISIONS:
             raise ValidationError(
                 f"resolution: карточка {card['id']} уже ревизилась "
-                f"({spec_revisions_used} из {MAX_SPEC_REVISIONS}); вторая ревизия спеки запрещена — "
+                f"({spec_used} из {MAX_SPEC_REVISIONS}); вторая ревизия спеки запрещена — "
                 "ответьте answer или остановите работу как physical_blocker")
         if revision_kind == "scope" and effective_scope > MAX_SCOPE_REVISIONS:
             raise ValidationError(
                 f"resolution: карточка {card['id']} уже расширяла scope "
                 f"({scope_revisions_used} из {MAX_SCOPE_REVISIONS}); лимит scope-ревизий исчерпан — "
                 "ответьте answer")
-        revised = _read_revised_card(revised_card, card)
         # Этап 4: ревизия v2-карточки проверяется на соответствие ролям проекта.
         # Ревизия не может сослаться на несуществующую роль или расширить allowed_paths
         # за пределы glob-шаблонов роли.
@@ -1456,6 +1462,7 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
                     "card.allowed_paths: scope_request обязан расширить scope: новый набор "
                     f"{sorted(allowed)} не шире прежнего {sorted(previous)}")
         resolved["card"] = revised
+        resolved["revision_kind"] = revision_kind
     elif payload.get("card") is not None:
         raise ValidationError(
             "card: полное тело карточки допустимо только при resolution revise_card")

@@ -3471,6 +3471,15 @@ def _replay_audit(record: dict[str, Any], result: dict[str, Any], step: sqlite3.
     first = len(record["remarks"]) + 1
     record["remarks"] += [{"id": f"remark-{number}", "attempt": step["attempt"], "text": text}
                           for number, text in enumerate(payload["remarks"], start=first)]
+    if payload.get("arbiter_verdict") == "BAD_SPEC":
+        # finding-1: каждая принятая BAD_SPEC — ровно одна spec-ревизия в
+        # replay. Записи clarification она не создаёт: вопроса, ждущего
+        # answer, у BAD_SPEC нет (шаг уходит исполнителю с новой спекой), а
+        # фантомное неотвеченное clarification раньше прятало этот расход
+        # от промптов и бюджетов feedback/clarification.
+        record["spec_revisions"] = record.get("spec_revisions", 0) + 1
+        record["revisions"] = record["spec_revisions"] + record.get("scope_revisions", 0)
+        return
     if payload["verdict"] == "rework":
         record["rejected"].append({**result, "criteria_results": payload["criteria_results"]})
     else:

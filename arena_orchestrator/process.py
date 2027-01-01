@@ -209,9 +209,19 @@ def classify_revision(old_card: dict[str, Any], new_card: dict[str, Any]) -> str
     Scope-ревизия: все поля (кроме allowed_paths и version) дословно прежние И
     allowed_paths строго шире (все прежние пути сохранены, хотя бы один добавлен).
     Не тратит spec-счётчик. Всё остальное — spec-ревизия.
+
+    Опущенные наследуемые поля (role_id, depends_on) не считаются изменением:
+    ``_read_revised_card`` их наследует от старой карточки, и та же
+    классификация обязана получаться и по распарсенной карточке, и по сырому
+    payload без этих полей (finding-2). Явно переданное значение (включая
+    ``role_id: None``) изменением остаётся.
     """
-    old_paths = set(old_card.get("allowed_paths") or [])
-    new_paths = set(new_card.get("allowed_paths") or [])
+    # Сравнение по нормализованным путям — тем же, что у разобранной карточки:
+    # "./arena/x.py" и "arena/x.py" — один прежний путь, а не потеря плюс добавка
+    old_paths = {answers._normalize_repo_path(str(path))
+                 for path in old_card.get("allowed_paths") or []} - {""}
+    new_paths = {answers._normalize_repo_path(str(path))
+                 for path in new_card.get("allowed_paths") or []} - {""}
     # allowed_paths должны быть строго шире (все прежние сохранены + новые)
     if not new_paths > old_paths:
         return "spec"
@@ -219,6 +229,17 @@ def classify_revision(old_card: dict[str, Any], new_card: dict[str, Any]) -> str
     skip = {"version", "allowed_paths"}
     old_fields = {k: v for k, v in old_card.items() if k not in skip}
     new_fields = {k: v for k, v in new_card.items() if k not in skip}
+    # Опущенное наследуемое поле равно прежнему значению
+    for field in ("role_id", "depends_on"):
+        if field not in new_fields and field in old_fields:
+            new_fields[field] = old_fields[field]
+    # Отсутствие depends_on и пустой список зависимостей — одно и то же
+    if old_fields.get("depends_on") in (None, []) and new_fields.get("depends_on") in (None, []):
+        old_fields.pop("depends_on", None)
+        new_fields.pop("depends_on", None)
+    if old_fields.get("role_id") is None and new_fields.get("role_id") is None:
+        old_fields.pop("role_id", None)
+        new_fields.pop("role_id", None)
     if old_fields != new_fields:
         return "spec"
     return "scope"
@@ -412,7 +433,7 @@ def _feedback_resolution_transition(view: dict[str, Any], resolved: dict[str, An
                           stop_kind="physical_blocker", stop_reason=resolved["answer"], **subject)
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
-        details["revision_kind"] = classify_revision(card, resolved["card"])
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
     return Transition(event="feedback_resolution_applied", stage=EXECUTOR,
                       attempt=step["attempt"], details=details,
                       revised_card=resolved.get("card"),
@@ -569,14 +590,15 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
 
 
 def _arbiter_spec_revisions_used(record: dict[str, Any]) -> int:
-    """Spec-ревизии для бюджета BAD_SPEC: прежние spec + прежние BAD_SPEC.
+    """Spec-ревизии для бюджета BAD_SPEC: только replay-счётчик spec_revisions.
 
-    Replay считает spec_revisions по шагам clarification/feedback (BAD_SPEC
-    считается spec-ревизией). Arbiter приходит auditor-формой и в replay
-    выглядит как clarification без ответа — это прежние BAD_SPEC.
+    Replay считает каждую принятую BAD_SPEC ровно одной spec-ревизией
+    (finding-1), поэтому прибавлять «неотвеченные clarification» здесь нельзя:
+    это двойной счёт того же расхода, а очередной неотвеченный вопрос
+    аудитора — ещё и чужой расход. Промпты и бюджеты feedback/clarification
+    читают тот же spec_revisions.
     """
-    unanswered = sum(1 for item in record.get("clarifications") or [] if item.get("answer") is None)
-    return int(record.get("spec_revisions", record.get("revisions", 0))) + unanswered
+    return int(record.get("spec_revisions", record.get("revisions", 0)))
 
 
 def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: bool) -> Transition:
@@ -648,12 +670,16 @@ def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: 
                           attempt=step["attempt"] + 1, **common)
 
     # BAD_SPEC: спека карточки плоха — ревизия без траты попытки.
+    # BAD_SPEC всегда ровно одна spec-ревизия (finding-1): бюджет выше смотрит
+    # на тот же replay-счётчик, а revision_kind="spec" уходит в replay.
     revised = answers.read_arbiter_revision(
         payload, card, revisions_used=_arbiter_spec_revisions_used(record), **_coverage_context(view))
     details["card"] = revised
+    details["revision_kind"] = "spec"
     details["basis"] = payload["clarification_question"]
     return Transition(event="arbiter_bad_spec", stage=EXECUTOR,
-                      attempt=step["attempt"], revised_card=revised, **common)
+                      attempt=step["attempt"], revised_card=revised,
+                      revision_kind="spec", **common)
 
 
 def _require_arbiter_routing(view: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -742,7 +768,7 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
         # это новая попытка, а спор о спеке сам попытку не списывает (попытка,
         # чей результат проверялся, не превращается в rework аудитора).
         details["card"] = resolved["card"]
-        details["revision_kind"] = classify_revision(card, resolved["card"])
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
                           attempt=step["attempt"] + 1, details=details,
                           revised_card=resolved["card"],
@@ -967,7 +993,7 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
-        details["revision_kind"] = classify_revision(card, resolved["card"])
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
                           attempt=step["attempt"] + 1, details=details,
                           card_index=_subject(view), revised_card=resolved["card"],

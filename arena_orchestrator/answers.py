@@ -120,7 +120,7 @@ def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
         fields = _ENVELOPE | {"goal", "cards", "tool_feedback", "phase", "criteria", "plan"}
     elif answer_type == "executor_result":
         fields = _CARD_ENVELOPE | {"summary", "files_changed", "tool_feedback", "checks_run",
-                                   "checks_seconds", "evidence"}
+                                   "checks_seconds", "skill_candidates", "evidence"}
         if code_change is not False:
             fields |= {"sha", "branch", "pushed"}
         if code_change is not True:
@@ -137,7 +137,8 @@ def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
         fields = _CARD_ENVELOPE | {"answer", "tool_feedback", "resolution", "card"}
     elif answer_type == "final_acceptance":
         fields = (_ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues",
-                               "tool_feedback", "minor_dispositions", "evidence"})
+                               "tool_feedback", "minor_dispositions", "return_for_rework",
+                               "fix_cards", "evidence"})
         if parallel:
             fields |= {"integrated_sha", "integration_basis"}
     elif answer_type == "rehearsal_result":
@@ -492,6 +493,11 @@ def read_proposal(payload: dict[str, Any], *, bootstrap: bool = False,
     if v2 and roles is not None:
         for card in cards:
             check_card_role(card, roles)
+    # Lint фикстур (D-024): файлы из commands и критериев обязаны быть внутри
+    # allowed_paths карточки до любой записи в базу.
+    if v2:
+        for index, card in enumerate(cards):
+            require_card_fixtures_allowed(card, f"cards[{index}]")
     # Bootstrap: первая миссия нового проекта может быть только планировочной.
     # Reviewer возвращает план проекта (инварианты, варианты, фазы с гейтами,
     # первую миссию), а карточки самой миссии не меняют код: code_change=true
@@ -838,6 +844,60 @@ def require_disjoint_allowed_paths(cards: list[dict[str, Any]]) -> None:
                             f"({left} / {right}): несравнимые в графе зависимостей карточки готовятся "
                             "одновременно и не должны трогать одни файлы. Разделите пути или "
                             "добавьте зависимость между карточками.")
+
+
+# Lint фикстур плана (D-024): пути файлов в oracle-командах и фикстуры,
+# на которые опираются критерии. Модульные имена вида tests.test_x (без '/'
+# и расширения) не считаются файлами — это аргументы `-m`, а не файлы repo.
+_REPO_PATH_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_./:\\-])(?:\./)?([A-Za-z0-9_][A-Za-z0-9_.-]*"
+    r"(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_-]+\.(?:py|json|yaml|yml|toml|ps1|sh|sql|md|txt|csv|ini|cfg))"
+    r"(?![A-Za-z0-9_.-])"
+)
+
+
+def _card_referenced_files(card: dict[str, Any]) -> list[str]:
+    """Файлы из commands и фикстуры из текста критериев (D-024, критерий 6)."""
+    sources = [*(card.get("commands") or ()), *(card.get("criteria") or ())]
+    found: list[str] = []
+    for source in sources:
+        for match in _REPO_PATH_TOKEN.finditer(str(source)):
+            raw = match.group(1)
+            if _is_filesystem_path(raw) or ".." in raw.replace("\\", "/").split("/"):
+                continue
+            path = _normalize_repo_path(raw)
+            if path and path not in found:
+                found.append(path)
+    return found
+
+
+def require_card_fixtures_allowed(card: dict[str, Any], where: str = "cards") -> None:
+    """Lint фикстур: файлы из commands и критериев обязаны лежать в allowed_paths.
+
+    D-024: Reviewer планирует карточку и её oracle заранее; если команда или
+    критерий опирается на файл вне allowed_paths, исполнитель не сможет сдать
+    результат без расширения scope. ``context_files`` карточка только читает —
+    отказа из-за них нет; ``allowed_paths: ["**"]`` проходит всегда. Отказ
+    называет карточку, файл и выход, включая развязку через ``depends_on`` для
+    двух одновременных карточек.
+    """
+    allowed = card.get("allowed_paths")
+    if allowed is None:
+        return  # legacy v1: поля allowed_paths нет, проверять нечего
+    allowed = [str(item) for item in allowed]
+    if any(_normalize_repo_path(item) == "**" for item in allowed):
+        return
+    context = {_normalize_repo_path(str(item)) for item in (card.get("context_files") or [])}
+    missing = [path for path in _card_referenced_files(card)
+               if path not in context and not _path_allowed(path, allowed)]
+    if missing:
+        raise ValidationError(
+            f"{where} (карточка {card.get('id')}): файл из commands или фикстура критерия "
+            f"не входит в allowed_paths: {', '.join(missing)}. Выход: добавьте файл в "
+            "allowed_paths карточки, а если он нужен двум одновременным карточкам — "
+            "оставьте его одной из них или свяжите их depends_on; context_files карточка "
+            "только читает и отказа из-за них не вызывает"
+        )
 
 
 def _path_patterns_overlap(first: str, second: str) -> bool:
@@ -1375,8 +1435,46 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
                 parsed["role_id"] = None
         elif old_card.get("role_id") is not None:
             parsed["role_id"] = old_card["role_id"]
+        require_card_fixtures_allowed(parsed, "card")
     parsed["version"] = int(old_card.get("version", 1)) + 1
     return parsed
+
+
+_SHA_MENTION = re.compile(r"(?<![0-9a-zA-Z])[0-9a-fA-F]{7,40}(?![0-9a-zA-Z])")
+_RESUBMIT_CUES = ("подать", "отправить", "сдать", "снова", "повторно", "заново", "тот же",
+                  "этот sha", "тем же sha", "resubmit", "submit", "again", "same sha")
+_NEW_COMMIT_CUES = ("новый коммит", "новым коммитом", "нового коммита", "new commit",
+                    "поверх", "on top")
+
+
+def require_no_rejected_sha_resubmission(text: str, rejected_shas: Iterable[str], where: str) -> None:
+    """Reviewer не обещает то, чего движок не исполнит (D-019, B2).
+
+    ``_require_new_commit`` категорически не принимает уже отклонённый SHA;
+    ответ Reviewer с предписанием сдать его снова ведёт исполнителя в
+    гарантированный отказ. Разрешено только указание на новый коммит поверх.
+    Упоминание отклонённого SHA с прямым советом сделать новый коммит не
+    отклоняется.
+    """
+    rejected = [str(sha).lower() for sha in rejected_shas if str(sha).strip()]
+    if not rejected:
+        return
+    lower = text.lower()
+    if not any(cue in lower for cue in _RESUBMIT_CUES):
+        return
+    for match in _SHA_MENTION.finditer(text):
+        mention = match.group(0)
+        token = mention.lower()
+        if not any(sha.startswith(token) or token.startswith(sha) for sha in rejected):
+            continue
+        window = lower[max(0, match.start() - 120):match.end() + 120]
+        if (any(cue in window for cue in _RESUBMIT_CUES)
+                and not any(cue in window for cue in _NEW_COMMIT_CUES)):
+            raise ValidationError(
+                f"{where}: ответ предписывает повторно подать уже отклонённый SHA {mention}; "
+                "движок его не примет. Вместо повторной подачи сделайте новый коммит поверх "
+                "(новый SHA; если правки не нужны — пустой коммит с тем же деревом)"
+            )
 
 
 def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
@@ -1384,7 +1482,8 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
                      pending_feedback: dict[str, Any] | None = None,
                      mission_criteria: list[dict[str, str]] | None = None,
                      sibling_cards: list[dict[str, Any]] | None = None,
-                     project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                     project_roles: list[dict[str, Any]] | None = None,
+                     rejected_shas: Iterable[str] = ()) -> dict[str, Any]:
     """Общий resolution Reviewer: feedback_resolution и clarification_answer.
 
     Отсутствующий resolution — прежний ответ «answer» (старые clarification
@@ -1401,6 +1500,7 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
         "resolution": resolution,
         "answer": require_text(payload["answer"], "answer"),
     }
+    require_no_rejected_sha_resubmission(resolved["answer"], rejected_shas, "answer")
     if resolution == "revise_card":
         # Сначала разбираем карточку (_read_revised_card наследует опущенные
         # role_id/depends_on и нормализует allowed_paths), и только распарсенную
@@ -1475,7 +1575,8 @@ def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], atte
                              pending_feedback: dict[str, Any] | None = None,
                              mission_criteria: list[dict[str, str]] | None = None,
                              sibling_cards: list[dict[str, Any]] | None = None,
-                             project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                             project_roles: list[dict[str, Any]] | None = None,
+                             rejected_shas: Iterable[str] = ()) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"answer"}, {"tool_feedback", "resolution", "card"},
                  "feedback_resolution")
     _check_card(payload, card, attempt)
@@ -1483,7 +1584,8 @@ def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], atte
                             spec_revisions_used=spec_revisions_used,
                             scope_revisions_used=scope_revisions_used,
                             pending_feedback=pending_feedback, mission_criteria=mission_criteria,
-                            sibling_cards=sibling_cards, project_roles=project_roles)
+                            sibling_cards=sibling_cards, project_roles=project_roles,
+                            rejected_shas=rejected_shas)
 
 
 def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
@@ -1491,7 +1593,8 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
                               scope_revisions_used: int = 0,
                               mission_criteria: list[dict[str, str]] | None = None,
                               sibling_cards: list[dict[str, Any]] | None = None,
-                              project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                              project_roles: list[dict[str, Any]] | None = None,
+                              rejected_shas: Iterable[str] = ()) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"answer"},
                  {"tool_feedback", "resolution", "card"}, "clarification_answer")
     _check_card(payload, card, attempt)
@@ -1499,7 +1602,7 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
                             spec_revisions_used=spec_revisions_used,
                             scope_revisions_used=scope_revisions_used,
                             mission_criteria=mission_criteria, sibling_cards=sibling_cards,
-                            project_roles=project_roles)
+                            project_roles=project_roles, rejected_shas=rejected_shas)
 
 
 def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int = 0,

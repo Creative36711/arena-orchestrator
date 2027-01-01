@@ -1032,8 +1032,9 @@ def _apply_answer(store: Store, args: argparse.Namespace) -> Any:
         _require_rehearsal_before_first_result(store, payload)
         if isinstance(payload, dict) and payload.get("type") == "rehearsal_result":
             # Репетиция B0 — не шаг-ответ: записывается в журнал напрямую.
-            return _record_rehearsal_result(store, payload)
-        result = store.apply_result(payload, answer_filename=source.name if source else None)
+            result = _record_rehearsal_result(store, payload)
+        else:
+            result = store.apply_result(payload, answer_filename=source.name if source else None)
     except (_StartGateRefused, process.StartRefused):
         raise
     except (ConcurrencyError, UnconfirmedWriteError):
@@ -1052,6 +1053,11 @@ def _apply_answer(store: Store, args: argparse.Namespace) -> Any:
         raise ValidationError(f"{error}\n{_invalid_answer_note(info)}") from exc
     if result.get("applied"):
         _record_invalid_answer_corrected(store, payload)
+    inbox = store.path.absolute().parent / "inbox"
+    from_inbox = source is not None and source.resolve().parent == inbox.resolve()
+    _publish_applied_receipt(store, source, result, move_source=from_inbox)
+    # Отказ уже обработан в _quarantine_invalid_answer: карантин + .error.txt/.error.json
+    # + коррекция, поэтому ответ не остаётся молча в inbox и при ручном apply (D-019).
     return result
 
 
@@ -1471,10 +1477,7 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
             # Ошибка формата записи — карантин с причиной (D-015), файл уходит из inbox.
             return _reject_invalid_answer(store, path, rejected, raw, payload,
                                           str(add_error_context(raw, exc)))
-        destination = _unique_path(applied, path.name)
-        _save(json.dumps(recorded, ensure_ascii=False, indent=2),
-              str(applied / f"{destination.stem}.result.json"), prefix="result")
-        _move_without_overwrite(path, destination)
+        _publish_applied_receipt(store, path, recorded, applied=applied, move_source=True)
         return f"{path.name}: репетиция B0 записана для миссии {recorded['mission_id']}."
     try:
         # Те же гейты старта B0, что у apply: отказ — не карантин, файл остаётся
@@ -1493,15 +1496,43 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
         return _reject_invalid_answer(store, path, rejected, raw, payload, str(error))
     if result.get("applied"):
         _record_invalid_answer_corrected(store, payload)
-    destination = _unique_path(applied, path.name)
-    _save(json.dumps(result, ensure_ascii=False, indent=2), str(applied / f"{destination.stem}.result.json"),
-          prefix="result")
-    _move_without_overwrite(path, destination)
+    _publish_applied_receipt(store, path, result, applied=applied, move_source=True)
     if result.get("duplicate"):
         return f"{path.name}: повтор уже применённого ответа (duplicate), повторно не применён."
     saved = _report_after_finish(store, result.get("project_id"))
     note = f" Отчёт рядом с базой обновлён: {saved}." if saved else ""
     return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}.{note}"
+
+
+def _publish_applied_receipt(store: Store, source: Path | None, result: Any,
+                             *, applied: Path | None = None,
+                             move_source: bool = False) -> Path:
+    """Квитанция успешной приёмки: applied/<имя>.result.json рядом с ответом.
+
+    Единый путь для ручного ``apply`` и ``watch`` (D-019): принятому ответу
+    всегда соответствует файл результата, существующие имена не затираются.
+    Файл из ``inbox`` переносится в ``applied/`` (вручную или watch), чтобы
+    ответ не оставался молча в inbox; файл вне inbox у подателя не трогается.
+    """
+    base = store.path.absolute().parent
+    applied = applied or base / "applied"
+    applied.mkdir(parents=True, exist_ok=True)
+    name = source.name if source is not None else "answer.json"
+    if move_source and source is not None and source.is_file():
+        destination = _unique_path(applied, source.name)
+        stem = destination.stem
+    else:
+        destination = None
+        stem = Path(name).stem
+    candidate = applied / f"{stem}.result.json"
+    counter = 2
+    while candidate.exists():
+        candidate = applied / f"{stem}-{counter}.result.json"
+        counter += 1
+    _save(json.dumps(result, ensure_ascii=False, indent=2), str(candidate), prefix="result")
+    if destination is not None:
+        _move_without_overwrite(source, destination)
+    return candidate
 
 
 def _reject_invalid_answer(store: Store, path: Path, rejected: Path, raw: str, payload: Any,

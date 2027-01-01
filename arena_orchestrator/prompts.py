@@ -116,6 +116,14 @@ _PHYSICAL_BLOCKER_NOTE = (
     "does not spend the card's attempt."
 )
 
+# D-019: Reviewer не обещает то, чего движок не исполнит — отклонённые SHA
+# никогда не принимаются снова, только новый коммит поверх.
+_REJECTED_SHA_NOTE = (
+    "Never instruct the executor to resubmit a SHA that was already rejected in this mission:\\n"
+    "the engine refuses it outright. Ask for a new commit on top instead (a new SHA; an empty\\n"
+    "commit with the same tree is fine if no changes are needed)."
+)
+
 _PHASE_PROPOSAL = (
     "Optional phase block: leave \"phase\": null (or omit it) when you do not want to register a new phase;\n"
     "this keeps an existing phase_id and leaves a legacy mission without one unchanged.\n"
@@ -674,6 +682,7 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         "\"answer\" as the reason; the owner resumes it with the resume command, and the engine opens\n"
         "a Reviewer resume step with the resume variants.",
         _PHYSICAL_BLOCKER_NOTE,
+        _REJECTED_SHA_NOTE,
     ]
 
 
@@ -731,6 +740,7 @@ def _feedback(view: dict[str, Any]) -> list[str]:
         "  engine opens a resume step. A process deadlock is resolved by answer or revise_card (see\n"
         "  the note below).",
         _PHYSICAL_BLOCKER_NOTE,
+        _REJECTED_SHA_NOTE,
     ]
 
 
@@ -773,6 +783,7 @@ def _resume(view: dict[str, Any]) -> list[str]:
         f"- Revision budget ({_revision_counters(record)}).",
         "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
         _PHYSICAL_BLOCKER_NOTE,
+        _REJECTED_SHA_NOTE,
     ]
     return [
         _header(view, "Reviewer — resume after a physical blocker", _READ_ONLY),

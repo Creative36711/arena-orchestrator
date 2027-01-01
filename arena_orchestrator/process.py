@@ -505,7 +505,9 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
-        pending_feedback=pending, **_coverage_context(view))
+        pending_feedback=pending,
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
+        **_coverage_context(view))
     _require_physical_blocker_allowed(view, resolved, pending)
     return _feedback_resolution_transition(view, resolved)
 
@@ -525,6 +527,7 @@ def _decide_resume(view: dict[str, Any], payload: dict[str, Any], *, parallel: b
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
         **_coverage_context(view))
     _require_physical_blocker_allowed(view, resolved)
     details = {"card_id": card["id"], "attempt": step["attempt"], "resume": True,
@@ -848,6 +851,7 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
         **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
@@ -1070,7 +1074,9 @@ def _decide_feedback_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
-        pending_feedback=pending, **_coverage_context(view))
+        pending_feedback=pending,
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
+        **_coverage_context(view))
     _require_physical_blocker_allowed(view, resolved, pending)
     return _feedback_resolution_transition(view, resolved, parallel=True)
 
@@ -1082,6 +1088,7 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
         **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
@@ -1428,7 +1435,8 @@ def _require_new_commit(view: dict[str, Any], sha: str) -> None:
         if sha == rejected["sha"]:
             raise ValidationError(
                 f"sha: {sha} уже отклонён аудитором (карточка {rejected['card_id']}, попытка "
-                f"{rejected['attempt']}) и в этой миссии больше не принимается. Нужен новый коммит; несогласие "
+                f"{rejected['attempt']}) и в этой миссии больше не принимается. Сделайте новый коммит "
+                "поверх (новый SHA; если правки не нужны — пустой коммит с тем же деревом); несогласие "
                 "с замечанием можно подтвердить, например, новым тестом"
             )
     # Параллельно: SHA, уже сданный другой карточкой и ещё ожидающий аудита, тоже

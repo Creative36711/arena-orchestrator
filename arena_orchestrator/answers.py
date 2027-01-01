@@ -55,6 +55,9 @@ ARBITER_VERDICTS = ("UPHOLD_EXECUTOR", "UPHOLD_AUDITOR", "BAD_SPEC")
 _ARBITER_VERDICT_FOR = {"UPHOLD_EXECUTOR": "pass", "UPHOLD_AUDITOR": "rework",
                         "BAD_SPEC": "clarification"}
 FINDING_FIELDS = {"id", "file", "symptom", "failing_check", "required_fix"}
+# Утверждение о гигиене целевого проекта в приёмочном шаге (Этап 4, card-3).
+EVIDENCE_STATUSES = ("pass", "fail", "skipped")
+EVIDENCE_FIELDS = {"check", "status", "basis"}
 # Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
 # попыток (revision считается по принятым ответам в replay, а не по попыткам).
 MAX_CARD_REVISIONS = 1
@@ -112,7 +115,7 @@ def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
         fields = _ENVELOPE | {"goal", "cards", "tool_feedback", "phase", "criteria", "plan"}
     elif answer_type == "executor_result":
         fields = _CARD_ENVELOPE | {"summary", "files_changed", "tool_feedback", "checks_run",
-                                   "checks_seconds"}
+                                   "checks_seconds", "evidence"}
         if code_change is not False:
             fields |= {"sha", "branch", "pushed"}
         if code_change is not True:
@@ -129,7 +132,7 @@ def answer_allowed_fields(answer_type: str, *, code_change: bool | None = None,
         fields = _CARD_ENVELOPE | {"answer", "tool_feedback", "resolution", "card"}
     elif answer_type == "final_acceptance":
         fields = (_ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues",
-                               "tool_feedback", "minor_dispositions"})
+                               "tool_feedback", "minor_dispositions", "evidence"})
         if parallel:
             fields |= {"integrated_sha", "integration_basis"}
     elif answer_type == "rehearsal_result":
@@ -896,7 +899,7 @@ def _require_criteria_frozen(summary: str) -> None:
 def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt: int) -> dict[str, Any]:
     require_keys(payload, _CARD_ENVELOPE | {"summary", "files_changed"},
                  {"sha", "branch", "pushed", "result_text", "tool_feedback",
-                  "checks_run", "checks_seconds", "skill_candidates"}, "executor_result")
+                  "checks_run", "checks_seconds", "skill_candidates", "evidence"}, "executor_result")
     _check_card(payload, card, attempt)
     summary = require_text(payload["summary"], "summary")
     if attempt >= 2:
@@ -916,6 +919,7 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
         }
         _require_files_changed_allowed(files, card)
         result.update(_read_checks(payload))
+        result.update(_read_evidence(payload.get("evidence")))
         result["skill_candidates"] = _read_skill_candidates(payload.get("skill_candidates"))
         return result
     _require_absent(payload, ("sha", "branch", "pushed"),
@@ -925,7 +929,7 @@ def read_executor_result(payload: dict[str, Any], card: dict[str, Any], attempt:
     require_text(payload.get("result_text"), "result_text")
     return {"sha": None, "branch": None, "pushed": None,
             "skill_candidates": _read_skill_candidates(payload.get("skill_candidates")),
-            **_read_checks(payload)}
+            **_read_checks(payload), **_read_evidence(payload.get("evidence"))}
 
 
 def _read_checks(payload: dict[str, Any]) -> dict[str, Any]:
@@ -947,6 +951,34 @@ def _read_checks(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValidationError("checks_seconds: значение не может быть отрицательным")
         checks["checks_seconds"] = value
     return checks
+
+
+def _read_evidence(raw: Any) -> dict[str, Any]:
+    """Необязательное поле evidence приёмочного шага (Этап 4, card-3).
+
+    Утверждение исполнителя о гигиене целевого проекта: список объектов
+    ``{check, status, basis}`` — какая проверка запущена, её статус
+    (pass/fail/skipped) и чем подтверждён результат. Как и ``checks_run``,
+    поле не гейтит приёмку, но сохраняется в ответе и деталях события:
+    оценку утверждения делает аудитор. Отсутствие или null — утверждений нет.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, list):
+        raise ValidationError("evidence: ожидается список объектов {check, status, basis}")
+    items = []
+    seen = set()
+    for index, item in enumerate(raw):
+        where = f"evidence[{index}]"
+        require_keys(item, EVIDENCE_FIELDS, set(), where)
+        check = require_text(item["check"], f"{where}.check").strip()
+        if check in seen:
+            raise ValidationError(f"{where}.check: дубликат проверки {check!r}")
+        seen.add(check)
+        status = require_choice(item["status"], f"{where}.status", EVIDENCE_STATUSES)
+        basis = require_text(item["basis"], f"{where}.basis")
+        items.append({"check": check, "status": status, "basis": basis})
+    return {"evidence": items}
 
 
 def _read_skill_candidates(raw: Any) -> list[dict[str, Any]]:
@@ -1565,7 +1597,7 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
     extra_required = {"integrated_sha", "integration_basis"} if parallel else set()
     require_keys(payload, _ENVELOPE | {"decision", "card_reviews", "remarks", "critical_security_issues"}
                  | extra_required, {"tool_feedback", "minor_dispositions", "return_for_rework",
-                                    "fix_cards"}, "final_acceptance")
+                                    "fix_cards", "evidence"}, "final_acceptance")
     decision = require_choice(payload["decision"], "decision", ("accept", "reject"))
     reviews = {}
     for index, item in enumerate(require_objects(payload["card_reviews"], "card_reviews",
@@ -1620,7 +1652,7 @@ def read_final_acceptance(payload: dict[str, Any], *, card_ids: list[str], open_
             "миссии новые карточки движок не создаёт")
     return {"decision": decision, "critical": critical, "minor_dispositions": dispositions,
             "remarks": remarks, "return_for_rework": return_for_rework, "fix_cards": fix_cards,
-            **integration}
+            **integration, **_read_evidence(payload.get("evidence"))}
 
 
 MINOR_DISPOSITIONS = ("fix_by_card", "defer", "dismiss")

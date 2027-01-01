@@ -726,6 +726,8 @@ def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
                                           mission_criteria=view["mission"].get("criteria"),
                                           roles=view.get("roles"))
     details = {"decision": final["decision"], "sha": view["mission"]["result_sha"]}
+    if "evidence" in final:
+        details["evidence"] = final["evidence"]
     _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
@@ -905,6 +907,8 @@ def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Tra
     details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
                "integrated_sha": final.get("integrated_sha"),
                "integration_basis": final.get("integration_basis")}
+    if "evidence" in final:
+        details["evidence"] = final["evidence"]
     _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)

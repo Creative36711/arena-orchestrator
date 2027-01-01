@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-from . import process
+from . import process, report
 from .answers import (ANSWER_TYPES, BOTH, CODE, TEXT, answer_allowed_fields, answer_file_name,
                       read_rehearsal_result)
 from .database import default_db_path, initialize, migrate
@@ -122,6 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--confirm", action="store_true",
                          help="явно подтвердить закрытие фазы владельцем")
     command.add_argument("--reason", help="необязательное основание закрытия для history")
+
+    command = commands.add_parser(
+        "report", help="написать markdown-отчёт владельцу рядом с базой")
+    _allow_project(command)
+    command.add_argument("--out", metavar="PATH",
+                         help="куда положить отчёт; без него — рядом с базой "
+                              "(<имя базы>.report.md), файл обновляется при повторе")
 
     command = commands.add_parser("project-select", help="выбрать проект по умолчанию для команд чтения")
     command.add_argument("project_id")
@@ -412,7 +419,12 @@ def _run(args: argparse.Namespace) -> Any:
         return store.record_phase_gate_status(
             args.project, args.phase_id, parse_json(_read_file(args.file)))
     if args.command == "phase-close":
-        return store.close_phase(args.project, args.phase_id, confirm=args.confirm, reason=args.reason)
+        closed = store.close_phase(args.project, args.phase_id, confirm=args.confirm, reason=args.reason)
+        # Закрытая фаза уже не изменится: отчёт рядом с базой обновляется сразу.
+        saved = _report_after_finish(store, closed.get("project_id"))
+        return {**closed, "report": saved} if saved else closed
+    if args.command == "report":
+        return _report(store, args, path)
     if args.command == "project-select":
         return store.select_project(args.project_id)
     if args.command == "new-mission":
@@ -423,7 +435,7 @@ def _run(args: argparse.Namespace) -> Any:
         return store.next_mission(args.project, args.id, parallel=args.parallel,
                                   phase_id=args.phase_id)
     if args.command == "apply":
-        return _apply_answer(store, args)
+        return _with_report(store, _apply_answer(store, args))
     if args.command == "validate":
         raw = _read_answer(args)
         try:
@@ -1316,6 +1328,44 @@ def _record_invalid_answer_corrected(store: Store, payload: Any) -> None:
         return
 
 
+def _report(store: Store, args: argparse.Namespace, path: Path) -> dict[str, Any]:
+    """Отчёт владельцу рядом с базой — по запросу (card-4).
+
+    Отчёт только читает: он не открывает шагов и не меняет базу, поэтому
+    повтор команды безопасен и обновляет тот же файл.
+    """
+    project_id = store.get_selected_project_id() if args.project is None else args.project
+    if project_id is None:
+        raise ValidationError("Проект не выбран. Укажите --project <id> или выполните project-select <id>.")
+    return report.write(store, project_id, path, out=args.out)
+
+
+def _with_report(store: Store, result: Any) -> Any:
+    """Добавить к результату применённого ответа путь отчёта, если миссия закончилась."""
+    if not isinstance(result, dict) or not result.get("applied"):
+        return result
+    saved = _report_after_finish(store, result.get("project_id"))
+    return {**result, "report": saved} if saved else result
+
+
+def _report_after_finish(store: Store, project_id: str | None) -> str | None:
+    """Записать отчёт рядом с базой, когда миссия завершена или остановлена.
+
+    Отчёт — удобство владельца, а не часть перехода: сбой записи не отменяет
+    применённый ответ и не делает исход неизвестным, поэтому здесь он не
+    превращается в отказ. Идущую миссию отчёт не трогает: её владелец смотрит
+    командой status, а отчёт пишется по завершении (D-1).
+    """
+    if not project_id:
+        return None
+    try:
+        if not report.due(store.status(project_id).get("mission")):
+            return None
+        return report.write(store, project_id, store.path)["saved"]
+    except (OrchestratorError, OSError):
+        return None
+
+
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
     """Дежурная приёмка: опрос inbox рядом с базой до Ctrl+C, SIGTERM или паузы миссии.
 
@@ -1441,7 +1491,9 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
     _move_without_overwrite(path, destination)
     if result.get("duplicate"):
         return f"{path.name}: повтор уже применённого ответа (duplicate), повторно не применён."
-    return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}."
+    saved = _report_after_finish(store, result.get("project_id"))
+    note = f" Отчёт рядом с базой обновлён: {saved}." if saved else ""
+    return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}.{note}"
 
 
 def _reject_invalid_answer(store: Store, path: Path, rejected: Path, raw: str, payload: Any,

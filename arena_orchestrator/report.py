@@ -1,0 +1,688 @@
+"""Отчёт владельцу: markdown-файл рядом с базой (Этап 4, card-4).
+
+Команда ``report`` собирает в один markdown то, что владелец иначе собирал бы
+руками: таймлайн миссии, карточки с попытками и SHA, вопросы аудитора и
+находки, гейты фазы и следующий шаг. Отчёт только читает базу через
+``status``/``history``/``phase_status``: он не открывает шагов, не меняет
+состояние и ничего не выполняет из ответов агентов.
+
+Стоимость в долларах не считается (D-1): тарифов, цен и денежных сумм в
+отчёте нет — это работа процесса, а не смета.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import process
+from .errors import ValidationError
+from .files import sha256_hex
+from .store import MAX_HISTORY_LIMIT
+
+# Имя отчёта — рядом с базой и всегда одно и то же для этой базы: повторный
+# отчёт обновляет свой файл, а не плодит копии.
+REPORT_SUFFIX = ".report.md"
+COST_NOTE = "Стоимость в долларах не считается (решение владельца D-1)."
+# Разделы отчёта по порядку. Список — часть контракта: по нему видно, что
+# отчёт полный, а не только что файл создан.
+SECTIONS = (
+    "Миссия",
+    "Таймлайн",
+    "Карточки, попытки и SHA",
+    "Вопросы и ответы",
+    "Находки и замечания",
+    "Гейты",
+    "Следующий шаг",
+)
+# Больше строк в таймлайне подряд всё равно не читают; остаток сворачивается в
+# строку с числом, чтобы отчёт не превращался в дамп журнала.
+MAX_TIMELINE_ROWS = 500
+_SHORT_SHA = 12
+
+EVENT_TITLES = {
+    "mission_started": "миссия начата",
+    "mission_proposal_applied": "план принят",
+    "executor_result_applied": "результат исполнителя",
+    "executor_feedback_applied": "feedback исполнителя",
+    "feedback_resolution_applied": "резолюция по feedback",
+    "auditor_pass": "аудит: pass",
+    "auditor_rework": "аудит: rework",
+    "auditor_clarification": "аудит: вопрос Reviewer",
+    "arbiter_bad_spec": "арбитраж: негодная спецификация",
+    "clarification_answer_applied": "ответ Reviewer на вопрос",
+    "final_acceptance_applied": "итоговая приёмка",
+    "final_return_applied": "возврат миссии на доработку",
+    "stopped_by_owner": "остановлено владельцем",
+    "paused": "пауза",
+    "resumed": "продолжение",
+    "unblocked": "разблокировка",
+    "phase_created": "фаза создана",
+    "phase_closed": "фаза закрыта",
+    "phase_gate_status_recorded": "результаты гейтов записаны",
+    "issue_type_set": "тип проблемы задан владельцем",
+    "issue_explained": "проблема объяснена агентам",
+    "session_label_set": "метка сессии назначена",
+    "session_label_cleared": "метка сессии снята",
+}
+_RESOLUTIONS = {"answer": "ответ", "revise_card": "новая версия карточки"}
+_FEEDBACK_KINDS = {
+    "question": "вопрос",
+    "blocker": "блокер",
+    "scope_request": "запрос области",
+    "spec_conflict": "конфликт спецификации",
+    "proposal": "предложение",
+    "dispute": "спор",
+}
+_CARD_STATUS = {"accepted": "принята", "in_progress": "в работе", "ready": "готова",
+                "blocked": "ждёт зависимость"}
+
+
+def report_name(db_path: str | Path) -> str:
+    """Имя отчёта для этой базы: ``orch.db`` → ``orch.report.md``."""
+    stem = Path(db_path).stem or "orchestrator"
+    return f"{stem}{REPORT_SUFFIX}"
+
+
+def report_path(db_path: str | Path) -> Path:
+    """Путь отчёта рядом с базой."""
+    database = Path(db_path)
+    return database.with_name(report_name(database))
+
+
+def due(mission: dict[str, Any] | None) -> bool:
+    """Пора ли писать отчёт: миссия завершена или остановлена.
+
+    Идущую миссию владелец смотрит командой status, а завершённая и
+    остановленная уже не изменится: по ним отчёт и пишется (D-1 — отчёт после
+    миссии и фазы вместо ручного сбора истории).
+    """
+    return bool(mission) and mission.get("status") in ("completed", "stopped")
+
+
+def collect(store: Any, project_id: str, *, events_limit: int = MAX_HISTORY_LIMIT) -> dict[str, Any]:
+    """Собрать снимок для отчёта: только чтение базы.
+
+    Таймлайн — журнал событий миссии, самые старые сверху; карточки и итоговый
+    SHA — из ``status``, гейты — из ``phase_status``. Чего движок не хранит,
+    того в отчёте нет: додумывать за него отчёт не должен.
+    """
+    status = store.status(project_id)
+    mission = status.get("mission")
+    # phase_status отдаёт саму фазу полями, а при её отсутствии — {"phase": None}.
+    phase_record = store.phase_status(project_id)
+    phase = phase_record["phase"] if "phase" in phase_record else phase_record
+    events = store.history(project_id, events_limit)
+    mission_id = mission.get("mission_id") if mission else None
+    timeline = [event for event in reversed(events) if event.get("mission_id") == mission_id]
+    return {
+        "project": status["project"],
+        "mission": mission,
+        "phase": phase,
+        "timeline": timeline,
+        "timeline_truncated": len(events) >= events_limit,
+        "security_issues": status.get("security_issues") or [],
+        "next_action": status.get("next_action") or "",
+    }
+
+
+def render(snapshot: dict[str, Any], *, created_at: datetime | None = None) -> str:
+    """Собрать markdown-отчёт из снимка ``collect``."""
+    project = snapshot.get("project") or {}
+    mission = snapshot.get("mission")
+    timeline = snapshot.get("timeline") or []
+    issues = snapshot.get("security_issues") or []
+    facts, reviews = _card_facts(timeline)
+    lines: list[str] = [f"# Отчёт владельцу: {_text(project.get('name'))}", ""]
+    lines += _header(snapshot, created_at or datetime.now(timezone.utc))
+    lines += _section_mission(mission)
+    lines += _section_timeline(timeline, bool(snapshot.get("timeline_truncated")))
+    lines += _section_cards(mission, facts)
+    lines += _section_questions(facts)
+    lines += _section_findings(facts, issues)
+    lines += _section_gates(mission, snapshot.get("phase"), _plan_criteria(timeline), reviews)
+    lines += _section_next(snapshot.get("next_action") or "")
+    lines += ["", f"_{COST_NOTE}_", ""]
+    return _normalize(lines)
+
+
+def write(store: Any, project_id: str, db_path: str | Path, *, out: str | Path | None = None,
+          created_at: datetime | None = None) -> dict[str, Any]:
+    """Записать отчёт рядом с базой (или в ``out``) и вернуть, что получилось."""
+    snapshot = collect(store, project_id)
+    text = render(snapshot, created_at=created_at)
+    target = Path(out) if out is not None else report_path(db_path)
+    data = _encoded(text)
+    _replace(target, data)
+    mission = snapshot.get("mission") or {}
+    return {
+        "saved": str(target),
+        "bytes": len(data),
+        "sha256": sha256_hex(data),
+        "project_id": project_id,
+        "mission_id": mission.get("mission_id"),
+        "mission_status": mission.get("status"),
+        "sections": list(SECTIONS),
+        "next_action": snapshot["next_action"],
+    }
+
+
+def _encoded(text: str) -> bytes:
+    """Байты отчёта: в Windows с BOM, чтобы блокнот и PowerShell видели кириллицу."""
+    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
+    return f"{text.rstrip()}\n".replace("\n", os.linesep).encode(encoding)
+
+
+def _replace(target: Path, data: bytes) -> None:
+    """Заменить файл отчёта целиком: черновик рядом, потом одно действие системы.
+
+    Отчёт — собственный файл программы с постоянным именем, поэтому обновлять
+    его можно. Прерванная запись оставит черновик, а не половину отчёта.
+    """
+    if not target.parent.is_dir():
+        raise ValidationError(f"Папка отчёта не существует: {target.parent}.")
+    draft = target.with_name(f"{target.name}-{uuid.uuid4().hex}.draft")
+    try:
+        with open(draft, "xb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(draft, target)
+    except OSError as exc:
+        try:
+            draft.unlink()
+        except OSError:
+            pass
+        raise ValidationError(f"Не удалось записать отчёт {target}: {exc.strerror or exc}.") from exc
+
+
+def _header(snapshot: dict[str, Any], created_at: datetime) -> list[str]:
+    project = snapshot.get("project") or {}
+    mission, phase = snapshot.get("mission"), snapshot.get("phase")
+    rows: list[tuple[Any, ...]] = [
+        ("Проект", f"`{_code(project.get('id'))}` — {_text(project.get('name'))}"),
+        ("Репозиторий", f"`{_code(project.get('repo_url'))}`"),
+    ]
+    if mission:
+        rows += [
+            ("Миссия", f"`{_code(mission.get('mission_id'))}`"),
+            ("Состояние миссии", _state_text(mission)),
+            ("Режим", "параллельный" if mission.get("execution_mode") == process.PARALLEL_MODE
+             else "последовательный"),
+            ("База миссии (SHA)", f"`{_code(mission.get('base_sha'))}`"),
+            (_sha_label(mission),
+             f"`{_code(mission.get('result_sha') or mission.get('integrated_sha'))}`"),
+        ]
+    else:
+        rows.append(("Миссия", "миссий ещё не было"))
+    if phase:
+        rows.append(("Фаза", f"`{_code(phase.get('id'))}` — {_text(phase.get('name'))}; статус "
+                              f"{_text(phase.get('status'))}, гейты версии "
+                              f"{_text(phase.get('gates_version'))}"))
+    else:
+        rows.append(("Фаза", "фазы нет"))
+    rows += [
+        ("Отчёт создан (UTC)", _stamp(created_at.isoformat())),
+        ("Стоимость", "не считается (D-1), денежных сумм в отчёте нет"),
+    ]
+    return _table(rows, ("Поле", "Значение"))
+
+
+def _section_mission(mission: dict[str, Any] | None) -> list[str]:
+    lines = ["", f"## {SECTIONS[0]}", ""]
+    if not mission:
+        return lines + ["Миссий ещё не было: первую владелец начинает командой new-mission.", ""]
+    rows: list[tuple[Any, ...]] = [
+        ("Цель владельца", _text(mission.get("owner_goal"))),
+        ("Цель плана", _text(mission.get("goal"))),
+        ("Статус", _text(mission.get("status"))),
+        ("Этап", f"`{_code(mission.get('stage'))}`"),
+    ]
+    if mission.get("base_sha") is None:
+        rows.append(("Ход карточек", "миссия версии 0.1.0: он сохранился только в history"))
+    else:
+        rows.append(("База миссии (SHA)", f"`{_code(mission.get('base_sha'))}`"))
+        rows.append((_sha_label(mission),
+                     f"`{_code(mission.get('result_sha') or mission.get('integrated_sha'))}`"))
+    current = mission.get("current_card")
+    if current:
+        rows.append(("Текущая карточка", f"`{_code(current.get('id'))}`; попытка "
+                                         f"{_text(current.get('attempt'))}; разъяснения "
+                                         f"{_text(current.get('clarifications'))}"))
+    if mission.get("integration_required"):
+        rows.append(("Интеграция", _text(mission.get("integration"))))
+    if mission.get("paused"):
+        rows.append(("Пауза", "миссия приостановлена"))
+    if mission.get("stop_kind"):
+        rows.append(("Остановка", f"{_text(mission.get('stop_kind'))}: "
+                                  f"{_text(mission.get('stop_reason'))}"))
+    if mission.get("open_minors") is not None:
+        rows.append(("Открытые миноры", _text(mission.get("open_minors"))))
+    return lines + _table(rows, ("Поле", "Значение"))
+
+
+def _section_timeline(timeline: list[dict[str, Any]], truncated: bool) -> list[str]:
+    lines = ["", f"## {SECTIONS[1]}", ""]
+    if not timeline:
+        return lines + ["Событий этой миссии пока нет.", ""]
+    shown = timeline[-MAX_TIMELINE_ROWS:]
+    if truncated or len(shown) < len(timeline):
+        lines += [f"Показаны последние {len(shown)} событий из {len(timeline)}: более ранние "
+                  "остались в журнале (history).", ""]
+    rows = [(_stamp(event.get("created_at")),
+             _event_title(event.get("event_type")),
+             _transition(event),
+             f"`{_code(_card_of(event))}`",
+             _short((event.get("details") or {}).get("sha")),
+             _event_details(event))
+            for event in shown]
+    return lines + _table(rows, ("Когда (UTC)", "Событие", "Переход", "Карточка", "SHA",
+                                "Подробности"))
+
+
+def _section_cards(mission: dict[str, Any] | None, facts: dict[str, dict[str, Any]]) -> list[str]:
+    lines = ["", f"## {SECTIONS[2]}", ""]
+    cards = (mission or {}).get("cards") or []
+    if not cards:
+        return lines + ["Карточек пока нет: план миссии ещё не принят.", ""]
+    rows = []
+    for number, card in enumerate(cards, start=1):
+        fact = facts.get(card.get("id")) or _empty_fact()
+        rows.append((str(number),
+                     f"`{_code(card.get('id'))}`",
+                     _text(card.get("title")),
+                     _short(card.get("base_sha")),
+                     f"`{_code(card.get('accepted_sha') or fact['accepted_sha'])}`",
+                     _attempts(fact),
+                     _clarifications(card, fact),
+                     _text(_card_status(card, fact))))
+    lines += _table(rows, ("#", "Карточка", "Заголовок", "База (SHA)", "Принято (SHA)",
+                          "Попытки", "Разъяснения", "Статус"))
+    if (mission or {}).get("integration_required"):
+        lines += ["", f"Интеграция принятых карточек: {_text((mission or {}).get('integration'))}."]
+    return lines
+
+
+def _section_questions(facts: dict[str, dict[str, Any]]) -> list[str]:
+    lines = ["", f"## {SECTIONS[3]}", ""]
+    asked = 0
+    for card_id in sorted(facts):
+        fact = facts[card_id]
+        for number, item in enumerate(fact["questions"], start=1):
+            asked += 1
+            lines.append(f"- `{_code(card_id)}`, вопрос {number} (попытка "
+                         f"{_text(item.get('attempt'))}): «{_text(item.get('question'))}»")
+            answer = f"  - Ответ Reviewer: «{_text(item.get('answer'))}»"
+            if item.get("resolution"):
+                answer += f"; резолюция: {_resolutions(item['resolution'])}"
+            lines.append(answer)
+        for number, item in enumerate(fact["feedbacks"], start=1):
+            asked += 1
+            lines.append(f"- `{_code(card_id)}`, feedback {number} (попытка "
+                         f"{_text(item.get('attempt'))}): {_feedback_kind(item.get('kind'))}, "
+                         f"{'блокирующий' if item.get('blocking') else 'неблокирующий'}: "
+                         f"«{_text(item.get('message'))}»")
+            if item.get("requested_paths"):
+                lines.append("  - Запрошены пути: " + ", ".join(
+                    f"`{_code(path)}`" for path in item["requested_paths"]))
+            if item.get("resolution") or item.get("answer"):
+                lines.append(f"  - Резолюция Reviewer: {_resolutions(item.get('resolution'))}; "
+                             f"«{_text(item.get('answer'))}»")
+    if not asked:
+        return lines + ["Вопросов и блокирующих feedback у этой миссии не было.", ""]
+    return lines + [""]
+
+
+def _section_findings(facts: dict[str, dict[str, Any]], issues: list[dict[str, Any]]) -> list[str]:
+    lines = ["", f"## {SECTIONS[4]}", ""]
+    findings = [(card_id, item) for card_id in sorted(facts) for item in facts[card_id]["findings"]]
+    remarks = [(card_id, item) for card_id in sorted(facts) for item in facts[card_id]["remarks"]]
+    if findings:
+        lines += ["### Находки аудитора (blocking_findings)", ""]
+        for card_id, item in findings:
+            lines.append(f"- `{_code(item.get('id'))}` — `{_code(card_id)}`, попытка "
+                         f"{_text(item.get('attempt'))}: {_text(item.get('symptom'))}")
+            if item.get("file"):
+                lines.append(f"  - Файл: `{_code(item['file'])}`")
+            if item.get("failing_check"):
+                lines.append(f"  - Упавшая проверка: {_text(item['failing_check'])}")
+            if item.get("required_fix"):
+                lines.append(f"  - Требуется: {_text(item['required_fix'])}")
+        lines.append("")
+    if remarks:
+        lines += ["### Замечания аудитора", ""]
+        for card_id, item in remarks:
+            lines.append(f"- `{_code(card_id)}`, попытка {_text(item.get('attempt'))} "
+                         f"({_event_title(item.get('verdict'))}): {_text(item.get('text'))}")
+        lines.append("")
+    lines += ["### Критичные проблемы проекта", ""]
+    if not issues:
+        lines.append("Критичных проблем безопасности в проекте не было.")
+    else:
+        lines += [f"- `{_code(issue.get('id'))}` ({_text(issue.get('status'))}, "
+                  f"{_text(issue.get('concerns'))}): {_text(issue.get('description'))}"
+                  for issue in issues]
+        opened = [issue for issue in issues if issue.get("status") == "open"]
+        if opened:
+            lines += ["", f"Открытых проблем: {len(opened)} — их ещё не закрыла ни одна проверка."]
+    return lines + [""]
+
+
+def _section_gates(mission: dict[str, Any] | None, phase: dict[str, Any] | None,
+                   criteria: list[dict[str, Any]], reviews: dict[str, dict[str, Any]]) -> list[str]:
+    lines = ["", f"## {SECTIONS[5]}", ""]
+    lines += ["### Критерии миссии", ""]
+    if criteria:
+        lines += _table([(f"`{_code(item.get('id'))}`", _text(item.get("text")))
+                         for item in criteria], ("Критерий", "Формулировка"))
+    else:
+        lines += ["Критериев миссии нет: план либо не принят, либо принят без них (proposal v1).", ""]
+    lines += ["### Итоговая приёмка карточек", ""]
+    if reviews:
+        lines += [f"Карточек подтверждено: {_confirmed(reviews)} из {len(reviews)}.", ""]
+        lines += _table([(f"`{_code(card_id)}`", _text(item.get("result")), _text(item.get("basis")))
+                         for card_id, item in reviews.items()],
+                        ("Карточка", "Результат", "Основание"))
+    else:
+        lines += ["Итоговой приёмки ещё не было.", ""]
+    lines += ["### Гейты фазы", ""]
+    if phase and phase.get("gates"):
+        results = {item["id"]: item for item in phase.get("gate_results") or []}
+        rows = []
+        for gate in _gate_list(phase.get("gates")):
+            result = results.get(gate["id"]) or {}
+            rows.append((f"`{_code(gate['id'])}`", _text(gate["text"]),
+                         _text(result.get("status") or "результата нет"),
+                         _text(result.get("basis"))))
+        lines += _table(rows, ("Гейт", "Что проверяет", "Статус", "Основание"))
+        lines += ["", f"Фаза `{_code(phase.get('id'))}`: статус {_text(phase.get('status'))}, "
+                      f"гейты версии {_text(phase.get('gates_version'))}, миссий в фазе "
+                      f"{_text(phase.get('mission_count'))}.", ""]
+    elif phase:
+        lines += [f"У фазы `{_code(phase.get('id'))}` гейтов нет.", ""]
+    else:
+        lines += ["Фаза не заведена: гейтов фазы нет.", ""]
+    lines += ["### Репетиция B0", ""]
+    if mission is None:
+        lines += ["Миссии нет — репетиция B0 ни к чему не относится.", ""]
+    elif mission.get("bootstrap"):
+        lines += ["Миссия идёт по bootstrap-плану (B0): гейт репетиции действует до первого "
+                  "промпта Executor, его состояние показывает команда prompt.", ""]
+    else:
+        lines += ["Миссия не bootstrap: гейт репетиции B0 по ней не запрашивается.", ""]
+    return lines
+
+
+def _section_next(action: str) -> list[str]:
+    return ["", f"## {SECTIONS[6]}", "",
+            action.strip() or "Следующий шаг не определён: смотрите команду status.", ""]
+
+
+def _table(rows: list[tuple[Any, ...]], header: tuple[str, ...]) -> list[str]:
+    """Markdown-таблица: переносы строк и разделители ячеек не ломают разметку."""
+    lines = ["| " + " | ".join(header) + " |",
+             "|" + "|".join(" --- " for _ in header) + "|"]
+    lines += ["| " + " | ".join(_cell(value) for value in row) + " |" for row in rows]
+    return lines + [""]
+
+
+def _normalize(lines: list[str]) -> str:
+    """Убрать пустые строки-дубли: отчёт читают глазами, а не diff-ом."""
+    text = "\n".join(lines)
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    return text.strip("\n") + "\n"
+
+
+def _empty_fact() -> dict[str, Any]:
+    return {"attempts": {}, "results": [], "remarks": [], "findings": [], "questions": [],
+            "feedbacks": [], "accepted_sha": None}
+
+
+def _card_facts(timeline: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]],
+                                                          dict[str, dict[str, Any]]]:
+    """Что известно о карточках по журналу событий: попытки, вопросы, находки, SHA.
+
+    Разбор идёт по сохранённым ответам, а не по пересказу: у каждого замечания,
+    вопроса и находки остаётся своя попытка и свой SHA.
+    """
+    facts: dict[str, dict[str, Any]] = {}
+    reviews: dict[str, dict[str, Any]] = {}
+    for event in timeline:
+        details = event.get("details") or {}
+        answer = event.get("answer") or {}
+        if not isinstance(answer, dict):
+            answer = {}
+        kind = event.get("event_type")
+        attempt = details.get("attempt")
+        if kind == "final_acceptance_applied":
+            for review in answer.get("card_reviews") or []:
+                if isinstance(review, dict) and review.get("card_id"):
+                    reviews[review["card_id"]] = review
+            continue
+        card_id = details.get("card_id") or answer.get("card_id")
+        if not card_id:
+            continue
+        fact = facts.setdefault(card_id, _empty_fact())
+        if attempt is not None:
+            fact["attempts"][attempt] = kind
+        if kind == "executor_result_applied":
+            fact["results"].append({"attempt": attempt, "sha": details.get("sha"),
+                                    "branch": details.get("branch")})
+        elif kind == "executor_feedback_applied":
+            fact["feedbacks"].append({"attempt": attempt, "kind": answer.get("kind"),
+                                      "message": answer.get("message"),
+                                      "blocking": answer.get("blocking"),
+                                      "requested_paths": answer.get("requested_paths") or [],
+                                      "resolution": None, "answer": None})
+        elif kind == "feedback_resolution_applied":
+            pending = next((item for item in reversed(fact["feedbacks"])
+                            if item["resolution"] is None), None)
+            if pending is not None:
+                pending["resolution"] = answer.get("resolution")
+                pending["answer"] = answer.get("answer")
+        elif kind == "auditor_pass":
+            fact["accepted_sha"] = details.get("sha")
+            _add_remarks(fact, answer, attempt, kind)
+        elif kind == "auditor_rework":
+            _add_remarks(fact, answer, attempt, kind)
+            for finding in answer.get("blocking_findings") or []:
+                if isinstance(finding, dict):
+                    fact["findings"].append({**finding, "attempt": attempt})
+        elif kind == "auditor_clarification":
+            _add_remarks(fact, answer, attempt, kind)
+            if answer.get("clarification_question"):
+                fact["questions"].append({"attempt": attempt,
+                                          "question": answer["clarification_question"],
+                                          "answer": None, "resolution": None})
+        elif kind == "clarification_answer_applied":
+            pending = next((item for item in reversed(fact["questions"])
+                            if item["answer"] is None), None)
+            if pending is not None:
+                pending["answer"] = answer.get("answer")
+                pending["resolution"] = answer.get("resolution")
+    return facts, reviews
+
+
+def _add_remarks(fact: dict[str, Any], answer: dict[str, Any], attempt: Any, verdict: str) -> None:
+    for text in answer.get("remarks") or []:
+        if isinstance(text, str) and text.strip():
+            fact["remarks"].append({"attempt": attempt, "verdict": verdict, "text": text})
+
+
+def _plan_criteria(timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Критерии миссии из последнего применённого плана (proposal v2)."""
+    for event in reversed(timeline):
+        if event.get("event_type") != "mission_proposal_applied":
+            continue
+        criteria = (event.get("details") or {}).get("criteria")
+        items = [item for item in criteria or [] if isinstance(item, dict)]
+        if items:
+            return items
+    return []
+
+
+def _gate_list(gates: Any) -> list[dict[str, str]]:
+    """Гейты фазы как список ``{id, text}``: список объектов или карта id → описание."""
+    if isinstance(gates, dict) and isinstance(gates.get("id"), str):
+        gates = [gates]
+    if isinstance(gates, list):
+        return [{"id": str(gate.get("id")), "text": _gate_text(gate)}
+                for gate in gates if isinstance(gate, dict) and gate.get("id")]
+    if isinstance(gates, dict):
+        return [{"id": str(gate_id), "text": _gate_text(text)} for gate_id, text in gates.items()]
+    return []
+
+
+def _gate_text(gate: Any) -> str:
+    if isinstance(gate, dict):
+        return str(gate.get("text") or gate.get("description") or gate.get("title") or "")
+    return "" if gate is None else str(gate)
+
+
+def _attempts(fact: dict[str, Any]) -> str:
+    used = max(fact["attempts"]) if fact["attempts"] else len(fact["results"])
+    return "0" if not used else f"{_text(used)} из {process.MAX_ATTEMPTS}"
+
+
+def _clarifications(card: dict[str, Any], fact: dict[str, Any]) -> str:
+    used = card.get("clarifications_used")
+    if used is None:
+        used = len(fact["questions"])
+    return "0" if not used else f"{_text(used)} из {process.MAX_CLARIFICATIONS}"
+
+
+def _card_status(card: dict[str, Any], fact: dict[str, Any]) -> str:
+    known = card.get("status")
+    if isinstance(known, str):
+        return _CARD_STATUS.get(known, known)
+    if card.get("accepted") or fact.get("accepted_sha"):
+        return "принята"
+    if fact["results"] or fact["attempts"]:
+        return "в работе"
+    return "не начата"
+
+
+def _confirmed(reviews: dict[str, dict[str, Any]]) -> int:
+    return sum(1 for item in reviews.values() if item.get("result") == "confirmed")
+
+
+def _card_of(event: dict[str, Any]) -> Any:
+    answer = event.get("answer") or {}
+    return (event.get("details") or {}).get("card_id") or (
+        answer.get("card_id") if isinstance(answer, dict) else None)
+
+
+def _sha_label(mission: dict[str, Any]) -> str:
+    """У законченной миссии SHA итоговый, у идущей — тот, на котором она стоит сейчас."""
+    return "Итоговый SHA" if mission.get("status") in ("completed", "stopped") else "Текущий SHA"
+
+
+def _state_text(mission: dict[str, Any]) -> str:
+    status = _text(mission.get("status"))
+    stage = mission.get("stage")
+    return f"{status}, этап `{_code(stage)}`" if stage else status
+
+
+def _event_title(event_type: Any) -> str:
+    name = str(event_type or "")
+    return EVENT_TITLES.get(name, f"`{_code(name)}`")
+
+
+def _transition(event: dict[str, Any]) -> str:
+    source, target = event.get("stage_from"), event.get("stage_to")
+    if not source and not target:
+        return ""
+    if not source or not target:
+        return f"`{_code(source or target)}`"
+    return f"`{_code(source)}` → `{_code(target)}`"
+
+
+def _event_details(event: dict[str, Any]) -> str:
+    """Короткая суть события: попытка, вердикт, проблемы, следующий шаг."""
+    details = event.get("details") or {}
+    answer = event.get("answer") or {}
+    if not isinstance(answer, dict):
+        answer = {}
+    parts: list[str] = []
+    if details.get("attempt") is not None:
+        parts.append(f"попытка {_text(details['attempt'])}")
+    if answer.get("verdict"):
+        parts.append(f"вердикт {_text(answer['verdict'])}")
+    if answer.get("decision"):
+        parts.append(f"решение {_text(answer['decision'])}")
+    if answer.get("resolution"):
+        parts.append(f"резолюция {_resolutions(answer['resolution'])}")
+    if answer.get("blocking"):
+        parts.append("блокирующий")
+    if details.get("stop_kind"):
+        parts.append(f"остановка {_text(details['stop_kind'])}")
+    if details.get("phase_id"):
+        parts.append(f"фаза `{_code(details['phase_id'])}`")
+    if answer.get("criteria_results"):
+        parts.append(f"критериев {len(answer['criteria_results'])}")
+    if answer.get("remarks"):
+        parts.append(f"замечаний {len(answer['remarks'])}")
+    if details.get("blocking_findings"):
+        parts.append(f"находок {len(details['blocking_findings'])}")
+    opened = [issue.get("id") for issue in details.get("opened_security_issues") or []
+              if isinstance(issue, dict)]
+    if opened:
+        parts.append("открыто проблем: " + ", ".join(f"`{_code(item)}`" for item in opened))
+    if details.get("closed_security_issues"):
+        parts.append(f"закрыто проблем {len(details['closed_security_issues'])}")
+    if details.get("minor_remarks"):
+        parts.append(f"миноров {len(details['minor_remarks'])}")
+    if details.get("next_step_id"):
+        parts.append(f"дальше шаг `{_code(details['next_step_id'])}`")
+    return "; ".join(parts)
+
+
+def _resolutions(value: Any) -> str:
+    return _RESOLUTIONS.get(str(value), _text(value)) if value else "нет"
+
+
+def _feedback_kind(value: Any) -> str:
+    return _FEEDBACK_KINDS.get(str(value), _text(value))
+
+
+def _stamp(value: Any) -> str:
+    """Метка времени в UTC без микросекунд: одинаково читается в Linux и Windows."""
+    if value is None:
+        return ""
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return str(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _cell(value: Any) -> str:
+    """Ячейка таблицы: перенос строки и разделитель не должны ломать разметку."""
+    if value is None:
+        return "—"
+    text = str(value).replace("|", "\\|")
+    return " ".join(text.split()) or "—"
+
+
+def _short(sha: Any) -> str:
+    text = str(sha or "")
+    return f"`{text[:_SHORT_SHA]}`…" if len(text) > _SHORT_SHA else (f"`{text}`" if text else "—")
+
+
+def _code(value: Any) -> str:
+    """Значение для обратных кавычек; пустое — прочерк."""
+    if value is None or str(value).strip() == "":
+        return "—"
+    return str(value).replace("`", "'").strip()
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return "—"
+    return " ".join(str(value).split()) or "—"

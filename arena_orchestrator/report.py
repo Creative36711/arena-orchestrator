@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from . import process
+from .answers import MAX_REHEARSAL_RUNS
 from .errors import ValidationError
-from .files import sha256_hex
+from .files import publish, sha256_hex
 from .store import MAX_HISTORY_LIMIT
 
 # Имя отчёта — рядом с базой и всегда одно и то же для этой базы: повторный
@@ -67,6 +68,19 @@ EVENT_TITLES = {
     "issue_explained": "проблема объяснена агентам",
     "session_label_set": "метка сессии назначена",
     "session_label_cleared": "метка сессии снята",
+    "rehearsal_result": "репетиция B0 записана",
+    "prompt_issued": "промпт выдан",
+    "invalid_answer_detected": "ответ отклонён по формату",
+    "correction_issued": "выдана коррекция ответа",
+    "invalid_answer_corrected": "ответ исправлен по коррекции",
+    "skill_candidate_added": "кандидат в навыки добавлен",
+}
+# Статусы записи репетиции B0 (answers.REHEARSAL_STATUSES) — по-русски, но с
+# кодом в скобках: по нему аудитор сверяет отчёт с журналом.
+_REHEARSAL_STATUS = {
+    "ready-now": "готова (ready-now)",
+    "future-card-ready": "проверена заранее (future-card-ready)",
+    "blocked": "заблокирована (blocked)",
 }
 _RESOLUTIONS = {"answer": "ответ", "revise_card": "новая версия карточки"}
 _FEEDBACK_KINDS = {
@@ -143,7 +157,8 @@ def render(snapshot: dict[str, Any], *, created_at: datetime | None = None) -> s
     lines += _section_cards(mission, facts)
     lines += _section_questions(facts)
     lines += _section_findings(facts, issues)
-    lines += _section_gates(mission, snapshot.get("phase"), _plan_criteria(timeline), reviews)
+    lines += _section_gates(mission, snapshot.get("phase"), _plan_criteria(timeline), reviews,
+                            _rehearsal_facts(timeline, mission))
     lines += _section_next(snapshot.get("next_action") or "")
     lines += ["", f"_{COST_NOTE}_", ""]
     return _normalize(lines)
@@ -151,12 +166,23 @@ def render(snapshot: dict[str, Any], *, created_at: datetime | None = None) -> s
 
 def write(store: Any, project_id: str, db_path: str | Path, *, out: str | Path | None = None,
           created_at: datetime | None = None) -> dict[str, Any]:
-    """Записать отчёт рядом с базой (или в ``out``) и вернуть, что получилось."""
+    """Записать отчёт рядом с базой (или в новый файл ``out``).
+
+    Разница между путями — не косметика. Файл рядом с базой принадлежит
+    программе и у него постоянное имя: повтор отчёта обновляет его. ``--out``
+    выбирает владелец, под этим именем может лежать что угодно — вплоть до
+    самой базы, — поэтому там имя только занимается, а занятое имя это отказ,
+    как у ``prompt --out``: тихая замена чужого файла недопустима.
+    """
     snapshot = collect(store, project_id)
     text = render(snapshot, created_at=created_at)
-    target = Path(out) if out is not None else report_path(db_path)
     data = _encoded(text)
-    _replace(target, data)
+    if out is None:
+        target = report_path(db_path)
+        _replace(target, data)
+    else:
+        target = Path(out)
+        _create(target, data)
     mission = snapshot.get("mission") or {}
     return {
         "saved": str(target),
@@ -197,6 +223,39 @@ def _replace(target: Path, data: bytes) -> None:
         except OSError:
             pass
         raise ValidationError(f"Не удалось записать отчёт {target}: {exc.strerror or exc}.") from exc
+
+
+def _create(target: Path, data: bytes) -> None:
+    """Занять свободное имя под отчёт (``--out``), не заменяя существующий файл.
+
+    Имя занимается одним действием системы (``files.publish``), поэтому
+    чужой файл не может быть затёрт даже наполовину: занятое имя — это отказ с
+    понятным текстом, а черновик рядом удаляется.
+    """
+    if not target.parent.is_dir():
+        raise ValidationError(f"Папка отчёта не существует: {target.parent}.")
+    draft = target.with_name(f"{target.name}-{uuid.uuid4().hex}.draft")
+    try:
+        with open(draft, "xb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        if not publish(draft, target):
+            raise ValidationError(
+                f"Файл {target} не создан: на этом диске нет жёстких ссылок, а без них "
+                "сохранение могло бы затереть чужой файл. Укажите папку на другом диске "
+                "или повторите команду без --out.")
+    except FileExistsError as exc:
+        raise ValidationError(
+            f"Файл {target} уже существует и не будет перезаписан: --out сохраняет только "
+            "в новый файл. Укажите другое имя или удалите этот файл вручную.") from exc
+    except OSError as exc:
+        raise ValidationError(f"Не удалось записать отчёт {target}: {exc.strerror or exc}.") from exc
+    finally:
+        try:
+            os.remove(draft)  # в Linux после publish у файла два имени
+        except OSError:
+            pass
 
 
 def _header(snapshot: dict[str, Any], created_at: datetime) -> list[str]:
@@ -372,7 +431,8 @@ def _section_findings(facts: dict[str, dict[str, Any]], issues: list[dict[str, A
 
 
 def _section_gates(mission: dict[str, Any] | None, phase: dict[str, Any] | None,
-                   criteria: list[dict[str, Any]], reviews: dict[str, dict[str, Any]]) -> list[str]:
+                   criteria: list[dict[str, Any]], reviews: dict[str, dict[str, Any]],
+                   rehearsal: dict[str, Any]) -> list[str]:
     lines = ["", f"## {SECTIONS[5]}", ""]
     lines += ["### Критерии миссии", ""]
     if criteria:
@@ -407,13 +467,107 @@ def _section_gates(mission: dict[str, Any] | None, phase: dict[str, Any] | None,
         lines += ["Фаза не заведена: гейтов фазы нет.", ""]
     lines += ["### Репетиция B0", ""]
     if mission is None:
-        lines += ["Миссии нет — репетиция B0 ни к чему не относится.", ""]
-    elif mission.get("bootstrap"):
-        lines += ["Миссия идёт по bootstrap-плану (B0): гейт репетиции действует до первого "
-                  "промпта Executor, его состояние показывает команда prompt.", ""]
-    else:
-        lines += ["Миссия не bootstrap: гейт репетиции B0 по ней не запрашивается.", ""]
+        lines += ["Миссии нет — репетиции B0 не к чему относиться.", ""]
+        return lines
+    lines += _table([("Требуется", _rehearsal_required_text(rehearsal)),
+                     ("Записана", _rehearsal_record_text(rehearsal)),
+                     ("Действует", _rehearsal_force_text(rehearsal))],
+                    ("Поле", "Значение"))
+    if not rehearsal["recorded"]:
+        lines += ["Записи репетиции нет: в журнале этой миссии нет события rehearsal_result, "
+                  "поэтому статусов карточек из details.results тоже нет.", ""]
+        return lines
+    if not rehearsal["results"]:
+        lines += ["Карточек в записи репетиции нет: событие rehearsal_result не несёт results.", ""]
+        return lines
+    runs = sum(1 for item in rehearsal["results"] if item.get("ran"))
+    lines += [f"Записи по карточкам (details.results), прогонов oracle: {runs} из "
+              f"{MAX_REHEARSAL_RUNS}.", ""]
+    lines += _table([(f"`{_code(item.get('card_id'))}`",
+                      _REHEARSAL_STATUS.get(str(item.get("status")), _text(item.get("status"))),
+                      "был" if item.get("ran") else "не было",
+                      _text(item.get("detail")))
+                     for item in rehearsal["results"]],
+                    ("Карточка", "Статус", "Прогон oracle", "Подробности"))
     return lines
+
+
+def _rehearsal_facts(timeline: list[dict[str, Any]],
+                     mission: dict[str, Any] | None) -> dict[str, Any]:
+    """Что журнал знает о репетиции B0: нужна ли, когда записана, действует ли.
+
+    Правило берётся у гейта старта, а не у отчёта: репетиция нужна обычной
+    миссии proposal v2 с критериями миссии, а bootstrap-миссии и плану без
+    критериев — нет; запись действует, только если она новее последнего
+    принятого плана (перевыдача обнуляет прежнюю) и в ней нет blocked.
+    """
+    bootstrap: bool | None = None
+    plan_index = plan_at = None
+    rehearsal_index = None
+    record: dict[str, Any] = {}
+    for index, event in enumerate(timeline):
+        kind = event.get("event_type")
+        details = event.get("details") or {}
+        if kind == "mission_started" and bootstrap is None:
+            bootstrap = bool(details.get("bootstrap"))
+        elif kind == "mission_proposal_applied":
+            plan_index, plan_at = index, event.get("created_at")
+        elif kind == "rehearsal_result":
+            rehearsal_index = index
+            record = {"created_at": event.get("created_at"), **details}
+    if bootstrap is None:
+        bootstrap = bool((mission or {}).get("bootstrap"))
+    criteria = _plan_criteria(timeline)
+    results = [item for item in record.get("results") or [] if isinstance(item, dict)]
+    blocked = [str(item.get("card_id")) for item in results if item.get("status") == "blocked"]
+    stale = (rehearsal_index is not None and plan_index is not None
+             and rehearsal_index <= plan_index)
+    return {
+        "bootstrap": bootstrap,
+        "required": bool(criteria) and not bootstrap,
+        "has_criteria": bool(criteria),
+        "recorded": rehearsal_index is not None,
+        "recorded_at": record.get("created_at"),
+        "recorded_sha": record.get("base_sha"),
+        "plan_at": plan_at,
+        "results": results,
+        "blocked": blocked,
+        "stale": stale,
+        "in_force": rehearsal_index is not None and not stale and not blocked,
+    }
+
+
+def _rehearsal_required_text(rehearsal: dict[str, Any]) -> str:
+    if rehearsal["required"]:
+        return ("да: обычная миссия proposal v2 с критериями миссии — до первого промпта "
+                "Executor нужна чистая запись репетиции")
+    if rehearsal["bootstrap"]:
+        return "нет: миссия планировочная (bootstrap) — репетиция B0 не требуется"
+    if not rehearsal["has_criteria"]:
+        return "нет: у последнего принятого плана нет критериев миссии (proposal v1)"
+    return "нет"
+
+
+def _rehearsal_record_text(rehearsal: dict[str, Any]) -> str:
+    if not rehearsal["recorded"]:
+        return "записи нет: в журнале нет события rehearsal_result"
+    parts = [_stamp(rehearsal["recorded_at"])]
+    if rehearsal["recorded_sha"]:
+        parts.append(f"база `{_code(rehearsal['recorded_sha'])}`")
+    return ", ".join(parts)
+
+
+def _rehearsal_force_text(rehearsal: dict[str, Any]) -> str:
+    if not rehearsal["recorded"]:
+        return "нечего проверять: записи нет"
+    if rehearsal["stale"]:
+        when = f" ({_stamp(rehearsal['plan_at'])})" if rehearsal["plan_at"] else ""
+        return (f"нет: запись старше последнего принятого плана{when} — "
+                "перевыдача плана обнулила её")
+    if rehearsal["blocked"]:
+        return ("нет: заблокированы карточки "
+                + ", ".join(f"`{_code(item)}`" for item in rehearsal["blocked"]))
+    return "да: запись новее последнего принятого плана, заблокированных карточек нет"
 
 
 def _section_next(action: str) -> list[str]:

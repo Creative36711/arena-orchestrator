@@ -127,8 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
         "report", help="написать markdown-отчёт владельцу рядом с базой")
     _allow_project(command)
     command.add_argument("--out", metavar="PATH",
-                         help="куда положить отчёт; без него — рядом с базой "
-                              "(<имя базы>.report.md), файл обновляется при повторе")
+                         help="сохранить отчёт в новый файл; существующий файл не "
+                              "перезаписывается — отказ с кодом 2. Без --out отчёт лежит "
+                              "рядом с базой (<имя базы>.report.md) и обновляется при повторе")
 
     command = commands.add_parser("project-select", help="выбрать проект по умолчанию для команд чтения")
     command.add_argument("project_id")
@@ -453,7 +454,9 @@ def _run(args: argparse.Namespace) -> Any:
     if args.command == "resume":
         return store.resume(args.project)
     if args.command == "stop":
-        return store.stop_mission(args.project, args.reason)
+        # Остановка заканчивает миссию так же, как отклонённая приёмка: отчёт
+        # рядом с базой пишется сразу, чтобы владельцу не собирать её историю.
+        return _with_report(store, store.stop_mission(args.project, args.reason), force=True)
     if args.command == "issue-type":
         return store.set_issue_type(args.project, args.issue, args.concerns, args.reason, confirm=args.confirm)
     if args.command == "issue-explain":
@@ -1340,9 +1343,14 @@ def _report(store: Store, args: argparse.Namespace, path: Path) -> dict[str, Any
     return report.write(store, project_id, path, out=args.out)
 
 
-def _with_report(store: Store, result: Any) -> Any:
-    """Добавить к результату применённого ответа путь отчёта, если миссия закончилась."""
-    if not isinstance(result, dict) or not result.get("applied"):
+def _with_report(store: Store, result: Any, *, force: bool = False) -> Any:
+    """Добавить к результату путь отчёта, если миссия закончилась.
+
+    ``force`` — для переходов, чей ответ не помечен ``applied`` (stop:
+    миссия остановлена, отчёт пишется как после приёмки), но которые тоже
+    заканчивают миссию.
+    """
+    if not isinstance(result, dict) or not (force or result.get("applied")):
         return result
     saved = _report_after_finish(store, result.get("project_id"))
     return {**result, "report": saved} if saved else result

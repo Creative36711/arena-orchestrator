@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import unittest
 from datetime import datetime, timezone
@@ -14,11 +15,33 @@ from pathlib import Path
 
 from arena_orchestrator import cli, report
 from arena_orchestrator.store import Store
-from support import BASE, REPO, StoreTestCase, card, dump, fill, run_cli
+from support import BASE, REPO, StoreTestCase, card, dump, fill, run_cli, template_of
 
 FINDING = {"id": "finding-1", "file": "widget.py", "symptom": "Дефект в виджете",
            "failing_check": "аудиторская проверка результата",
            "required_fix": "Исправить дефект"}
+CRITERIA = [{"id": "c1", "text": "Отчёт собирается только чтением базы"}]
+# Коды событий, которые таймлайн обязан показывать по-русски, а не кодом.
+NEW_EVENT_CODES = ("rehearsal_result", "prompt_issued", "invalid_answer_detected",
+                   "correction_issued", "invalid_answer_corrected", "skill_candidate_added")
+
+
+def v2_card(card_id="card-1"):
+    """Карточка proposal v2: критерий миссии покрыт, oracle объявлен."""
+    return {**card(card_id), "covers": ["c1"],
+            "negative_case": "Негативный случай: критерий не выполняется",
+            "allowed_paths": ["arena_orchestrator/report.py"],
+            "context_files": ["docs/process/PLAN.md"],
+            "commands": ["python3 -m unittest tests.test_report"],
+            "role_id": "executor"}
+
+
+def bootstrap_plan():
+    """План планировочной миссии: фазы с гейтами и первая рабочая миссия."""
+    return {"invariants": ["Программа не меняет файлы в планировочной миссии"],
+            "variants": ["Один проект — одна активная миссия"],
+            "phases": [{"name": "Фаза 1", "gates": ["Целевые тесты зелёные"]}],
+            "first_mission": {"goal": "Первая рабочая миссия проекта", "cards": [card("first-1")]}}
 
 
 class ReportTestCase(StoreTestCase):
@@ -175,6 +198,17 @@ class TestReportDetails(ReportTestCase):
         self.assertIn("`card-2`", text)
         self.assertIn("Интеграция принятых карточек: pending", text)
 
+    def test_timeline_names_journal_events_in_russian(self):
+        for code in NEW_EVENT_CODES:
+            self.assertIn(code, report.EVENT_TITLES)
+            self.assertNotIn("`", report.EVENT_TITLES[code])   # не код в обратных кавычках
+        self.start()
+        self.store.issue_prompt("proj-a")          # настоящее событие журнала
+        self.write_report()
+        text = self.text()
+        self.assertIn("промпт выдан", text)
+        self.assertNotIn("`prompt_issued`", text)
+
     def test_timeline_lists_events_newest_last(self):
         self.complete()
         self.write_report()
@@ -218,6 +252,21 @@ class TestReportOnFinish(ReportTestCase):
         self.assertIn("Отчёт рядом с базой обновлён", messages[0])
         self.assertTrue(self.report_file().is_file())
 
+    def test_stop_command_writes_the_report(self):
+        self.start()
+        self.assertFalse(self.report_file().exists())
+        done = run_cli(self.db, "stop", "--project", "proj-a",
+                       "--reason", "Владелец остановил миссию")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(Path(result["report"]), self.report_file())
+        self.assertTrue(self.report_file().is_file())
+        text = self.text()
+        self.assertIn("остановлено владельцем", text)
+        self.assertIn("Владелец остановил миссию", text)
+        self.assertIn("stopped", text)
+
     def test_stopped_mission_also_gets_a_report(self):
         self.start()
         self.apply()                                  # результат ждёт аудитора
@@ -228,6 +277,143 @@ class TestReportOnFinish(ReportTestCase):
         text = self.text()
         self.assertIn("stopped", text)
         self.assertIn("владелец остановил миссию", text)
+
+
+class ReportOutCase(ReportTestCase):
+    """``--out`` — это новый файл: чужой файл и сама база не заменяются."""
+
+    def test_out_refuses_a_foreign_file_and_keeps_it(self):
+        self.complete()
+        foreign = self.dir / "notes.txt"
+        foreign.write_text("чужое содержимое\n", encoding="utf-8")
+        done = run_cli(self.db, "report", "--project", "proj-a", "--out", foreign)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("уже существует", done.stderr)
+        self.assertIn("не будет перезаписан", done.stderr)
+        self.assertEqual(foreign.read_text(encoding="utf-8"), "чужое содержимое\n")
+        self.assertEqual([path.name for path in self.dir.glob("*.draft")], [])
+        self.assertFalse(self.report_file().exists())
+
+    def test_out_refuses_the_database_itself(self):
+        self.complete()
+        before = self.db.read_bytes()
+        done = run_cli(self.db, "report", "--project", "proj-a", "--out", self.db)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("уже существует", done.stderr)
+        self.assertEqual(self.db.read_bytes(), before)          # база та же, байт в байт
+        mission = Store(self.db).status("proj-a")["mission"]     # и она по-прежнему читается
+        self.assertEqual(mission["mission_id"], "mission-a")
+        self.assertEqual(mission["status"], "completed")
+
+    def test_out_does_not_replace_the_file_it_created_earlier(self):
+        self.complete()
+        target = self.dir / "копия.md"
+        self.write_report("--out", target)
+        first = target.read_bytes()
+        done = run_cli(self.db, "report", "--project", "proj-a", "--out", target)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("уже существует", done.stderr)
+        self.assertEqual(target.read_bytes(), first)
+
+    def test_out_help_promises_no_overwrite(self):
+        parser = cli.build_parser()
+        action = next(item for item in parser._actions if isinstance(item, argparse._SubParsersAction))
+        # argparse переносит строки по ширине: сравниваем текст без переносов.
+        help_text = " ".join(action.choices["report"].format_help().split())
+        self.assertIn("существующий файл не перезаписывается", help_text)
+        self.assertIn("обновляется при повторе", help_text)
+
+    def test_repeated_report_next_to_the_database_still_updates_in_place(self):
+        self.complete()
+        saved = self.write_report()
+        path = Path(saved["saved"])
+        stamp = path.stat().st_mtime_ns
+        self.write_report()                                     # тот же файл, не отказ
+        self.assertEqual(path.stat().st_mtime_ns >= stamp, True)
+        self.assertEqual([item.name for item in self.dir.glob("*.report.md")], ["orch.report.md"])
+
+
+class ReportRehearsalCase(ReportTestCase):
+    """Гейт «Репетиция B0» повторяет правило движка и показывает журнал."""
+
+    def criteria_mission(self):
+        """Обычная миссия v2: план с критериями миссии — репетиция обязательна."""
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+        self.store.apply_result(self.answer("proj-a", cards=[v2_card()], criteria=CRITERIA))
+
+    def rehearse(self, results, *, project="proj-a", mission="mission-a"):
+        payload = {"type": "rehearsal_result", "project_id": project, "mission_id": mission,
+                   "base_sha": BASE, "results": results}
+        done = run_cli(self.db, "apply", "--json", json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def repropose(self):
+        """Перевыдача плана до старта: тот же план заново, новая версия в журнале."""
+        template = template_of(self.store.next_prompt("proj-a"))
+        payload = {key: template[key] for key in ("project_id", "mission_id", "step_id")}
+        payload.update(type="mission_proposal", goal="Та же цель", criteria=CRITERIA,
+                       cards=[v2_card()])
+        done = run_cli(self.db, "apply", "--json", json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def block(self):
+        """Подраздел «Репетиция B0» из написанного отчёта."""
+        self.write_report()
+        text = self.text()
+        start = text.index("### Репетиция B0")
+        return text[start:text.index("\n## ", start)]
+
+    def test_recorded_rehearsal_is_shown_with_card_statuses(self):
+        self.criteria_mission()
+        self.rehearse([{"card_id": "card-1", "status": "future-card-ready",
+                        "detail": "инструмент проверен, oracle не запускался"}])
+        block = self.block()
+        self.assertIn("| Требуется | да", block)
+        self.assertIn("| Записана |", block)
+        self.assertIn(f"`{BASE}`", block)               # база, на которой шла репетиция
+        self.assertIn("| Действует | да", block)
+        self.assertIn("`card-1`", block)
+        self.assertIn("future-card-ready", block)       # код статуса из details.results
+        self.assertIn("инструмент проверен", block)
+        self.assertIn("прогонов oracle: 0 из 5", block)
+
+    def test_absent_rehearsal_is_named_as_missing(self):
+        self.criteria_mission()
+        block = self.block()
+        self.assertIn("| Требуется | да", block)        # нужна обычной миссии v2
+        self.assertIn("записи нет", block)
+        self.assertIn("rehearsal_result", block)
+        self.assertIn("статусов карточек", block)
+        self.assertNotIn("| Действует | да", block)
+
+    def test_blocked_rehearsal_is_not_in_force(self):
+        self.criteria_mission()
+        self.rehearse([{"card_id": "card-1", "status": "blocked", "ran": True,
+                        "detail": "oracle упал на базе миссии"}])
+        block = self.block()
+        self.assertIn("нет: заблокированы карточки `card-1`", block)
+        self.assertIn("заблокирована (blocked)", block)
+        self.assertIn("| Прогон oracle |", block)
+        self.assertIn("прогонов oracle: 1 из 5", block)
+
+    def test_rehearsal_older_than_the_new_plan_is_stale(self):
+        self.criteria_mission()
+        self.rehearse([{"card_id": "card-1", "status": "future-card-ready"}])
+        self.repropose()                                # перевыдача обнуляет прежнюю запись
+        block = self.block()
+        self.assertIn("| Действует | нет: запись старше последнего принятого плана", block)
+        self.assertIn("перевыдача плана обнулила её", block)
+
+    def test_bootstrap_mission_needs_no_rehearsal(self):
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Черновые документы", BASE, "mission-a", bootstrap=True)
+        self.store.apply_result(self.answer("proj-a", cards=[card(code_change=False)],
+                                            plan=bootstrap_plan()))
+        block = self.block()
+        self.assertIn("| Требуется | нет: миссия планировочная (bootstrap)", block)
+        self.assertNotIn("| Действует | да", block)
 
 
 class TestReportRendering(unittest.TestCase):
@@ -251,6 +437,19 @@ class TestReportRendering(unittest.TestCase):
                              created_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
         row = next(line for line in text.splitlines() if line.startswith("|") and "Строка" in line)
         self.assertEqual(row.count("|") - row.count("\\|"), 3)  # три разделителя таблицы
+
+    def test_new_event_codes_render_as_russian_titles(self):
+        timeline = [{"id": index, "created_at": "2027-01-01T10:00:00+00:00", "event_type": code,
+                     "stage_from": "executor", "stage_to": "executor", "details": {}, "answer": None}
+                    for index, code in enumerate(NEW_EVENT_CODES, start=1)]
+        text = report.render({"project": {"id": "p", "name": "Проект", "repo_url": "u"},
+                              "mission": {"mission_id": "m", "status": "active", "stage": "executor"},
+                              "phase": None, "timeline": timeline, "timeline_truncated": False,
+                              "security_issues": [], "next_action": ""},
+                             created_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
+        for code in NEW_EVENT_CODES:
+            self.assertIn(report.EVENT_TITLES[code], text)
+            self.assertNotIn(f"`{code}`", text)
 
     def test_report_name_is_derived_from_the_database(self):
         self.assertEqual(report.report_name(Path("orch.db")), "orch.report.md")

@@ -149,16 +149,16 @@ def _mission_phase(store: Any, project_id: str,
     """Фаза миссии — по ``mission.phase_id``, а не текущая фаза проекта.
 
     phase_status отдаёт текущую фазу проекта; если за её время создали фазу
-    позднее, отчёт по старой миссии показал бы чужие гейты. Миссия без
-    ``phase_id`` (legacy) не привязана к фазам: для неё — фаза проекта, как
-    прежде.
+    позднее, отчёт по старой миссии показал бы чужие гейты. Миссия с привязкой
+    показывает свою фазу, миссия без привязки — прямо пишет, что фазы у неё
+    нет. Текущую фазу проекта показываем только когда миссии нет.
     """
     if mission is None:
-        return None
-    phase_id = mission.get("phase_id")
-    if not phase_id:
         record = store.phase_status(project_id)
         return record["phase"] if "phase" in record else record
+    phase_id = mission.get("phase_id")
+    if not phase_id:
+        return None
     return _phase_by_id(store, project_id, phase_id)
 
 
@@ -346,24 +346,30 @@ def _check_own_report(target: Path, project_id: str) -> None:
     """Существующий файл — отчёт этой команды для этого проекта? Иначе отказ.
 
     Файл рядом с базой держит отчёт одного проекта: повтор отчёта обновляет
-    его только если там уже лежит отчёт этого же проекта. Всё, что не отчёт
-    этой команды для этого проекта (чужой файл, отчёт другого проекта,
+    его только если там уже лежит отчёт этого же проекта. Сверка по заголовку
+    из render: первая строка «# Отчёт владельцу:» и строка «Проект» с id —
+    с учётом BOM и CRLF. Всё остальное (чужой файл, отчёт другого проекта,
     повреждённый текст) — не наш: его не трогать, как файл под ``--out``.
     """
-    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
     try:
-        text = target.read_bytes().decode(encoding)
+        text = target.read_bytes().decode("utf-8-sig")
     except OSError as exc:
         raise ValidationError(f"Не удалось прочитать файл {target}: {exc.strerror or exc}.") from exc
     except UnicodeDecodeError as exc:
         raise ValidationError(
             f"Файл {target} не является отчётом команды report (не UTF-8): он не будет перезаписан.") from exc
-    if f"| Проект | `{project_id}`" in text:
+    if _report_header(text).startswith("# Отчёт владельцу:") and (
+            f"| Проект | `{project_id}`" in _report_header(text)):
         return
     raise ValidationError(
         f"Файл {target} уже существует, но не является отчётом команды report для проекта "
         f"{project_id}: он не будет перезаписан. Удалите файл вручную или укажите другой "
         "путь через --out.")
+
+
+def _report_header(text: str) -> str:
+    """Заголовок отчёта с учётом BOM и CRLF: BOM декодирован, переносы унифицированы."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _create(target: Path, data: bytes) -> None:
@@ -429,6 +435,8 @@ def _header(snapshot: dict[str, Any], created_at: datetime) -> list[str]:
         rows.append(("Фаза", f"`{_code(phase.get('id'))}` — {_text(phase.get('name'))}; статус "
                               f"{_text(phase.get('status'))}, гейты версии "
                               f"{_text(phase.get('gates_version'))}"))
+    elif mission:
+        rows.append(("Фаза", "у миссии нет привязанной фазы"))
     else:
         rows.append(("Фаза", "фазы нет"))
     rows += [
@@ -495,11 +503,11 @@ def _section_cards(mission: dict[str, Any] | None, facts: dict[str, dict[str, An
     cards = (mission or {}).get("cards") or []
     if not cards:
         if mission and mission.get("base_sha") is None:
-            # Миссия версии 0.1.0: карточки в базе ведра не лежат — ход
-            # сохранился только в истории. Сказать, что «план ещё не принят»,
-            # при completed/stopped было бы неправдой.
-            return lines + ["Карточек в базе нет: миссия версии 0.1.0 — ход карточек "
-                            "сохранился только в истории (history).", ""]
+            # Миссия версии 0.1.0: карточки и попытки в базе не хранились —
+            # они сохранились только в истории и таймлайне отчёта. Сказать,
+            # что «план ещё не принят», при completed/stopped было бы неправдой.
+            return lines + ["Карточек и попыток в базе нет: миссия версии 0.1.0 — они "
+                            "сохранились только в истории и таймлайне отчёта (history).", ""]
         return lines + ["Карточек пока нет: план миссии ещё не принят.", ""]
     rows = []
     for number, card in enumerate(cards, start=1):
@@ -617,6 +625,8 @@ def _section_gates(mission: dict[str, Any] | None, phase: dict[str, Any] | None,
                       f"{_text(phase.get('mission_count'))}.", ""]
     elif phase:
         lines += [f"У фазы `{_code(phase.get('id'))}` гейтов нет.", ""]
+    elif mission:
+        lines += ["У миссии нет привязанной фазы: гейтов фазы нет.", ""]
     else:
         lines += ["Фаза не заведена: гейтов фазы нет.", ""]
     lines += ["### Репетиция B0", ""]

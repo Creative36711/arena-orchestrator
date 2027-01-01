@@ -51,14 +51,22 @@ class TestBlockedRefusals(FeedbackCase):
         self.block_via_feedback()
         mission = self.store.status("proj-a")["mission"]
         step_id = mission["step_id"]
-        self.assertEqual(mission["stage"], "awaiting_executor")
+        # Движок сам открыл шаг возобновления — шаг Reviewer, а не замороженный
+        # шаг исполнителя (card-6, критерии 1 и 5).
+        self.assertEqual(mission["stage"], "awaiting_feedback")
+        self.assertEqual(mission["role"], "reviewer")
         resumed = self.store.resume("proj-a")
         self.assertEqual((resumed["status"], resumed["step_id"]), ("active", step_id))
         self.assertNotIn("stop_kind", resumed)
         prompt = self.store.next_prompt("proj-a")
         self.assertEqual(template_of(prompt)["step_id"], step_id)
         self.assertEqual(template_of(prompt)["attempt"], 1)
-        self.assertTrue(self.store.apply_result(executor_payload(step_id))["applied"])
+        # Вариант resume answer: исполнитель продолжает ту же попытку.
+        self.apply_resolution()
+        self.assertEqual(self.stage(), "awaiting_executor")
+        continued = template_of(self.store.next_prompt("proj-a"))
+        self.assertEqual(continued["attempt"], 1)
+        self.assertTrue(self.store.apply_result(executor_payload(continued["step_id"]))["applied"])
         self.assertEqual(self.stage(), "awaiting_auditor")
 
     def test_second_mission_and_pause_refused_while_blocked(self):
@@ -213,6 +221,12 @@ class TestParallelBlockedAndReproposal(StoreTestCase):
 
         self.assertEqual(self.store.resume("proj-a")["status"], "active")
         self.assertTrue(self.store.next_prompt("proj-a", card_id="b"))
+        resume = template_of(self.store.next_prompt("proj-a", card_id="a"))
+        self.assertEqual((resume["type"], resume["attempt"]), ("feedback_resolution", 1))
+        self.assertIn("Resume after a physical blocker", self.store.next_prompt("proj-a", card_id="a"))
+        # Resume тем же шагом: карточка a продолжает ту же попытку.
+        self.assertTrue(self.store.apply_result(
+            dict(resume, resolution="answer", answer="Кабель вернули"))["applied"])
         continued = template_of(self.store.next_prompt("proj-a", card_id="a"))
         self.assertEqual((continued["type"], continued["attempt"]), ("executor_result", 1))
 

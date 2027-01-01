@@ -87,7 +87,8 @@ _NEXT_ACTION = {
     EXECUTOR: "Передайте Executor промпт из команды prompt.",
     AUDITOR: "Откройте новую чистую сессию Auditor и передайте ей промпт из команды prompt.",
     CLARIFICATION: "Передайте Reviewer промпт с вопросом аудитора из команды prompt.",
-    FEEDBACK: "Передайте Reviewer промпт с блокирующим feedback исполнителя из команды prompt.",
+    FEEDBACK: ("Передайте Reviewer промпт из команды prompt: там либо блокирующий feedback "
+               "исполнителя, либо варианты возобновления после physical_blocker."),
     FINAL: "Передайте Reviewer промпт итоговой приёмки из команды prompt.",
     PARALLEL: ("Параллельная миссия: промпт каждой готовой карточки выдаёт команда prompt "
                "с --step <id> или --card <id>."),
@@ -354,6 +355,54 @@ def _pending_feedback(record: dict[str, Any]) -> dict[str, Any] | None:
                  if item.get("status") == "pending"), None)
 
 
+# Тупики процесса: их снимает Reviewer ответом или новой версией карточки
+# (spec-ревизия — 1, scope-ревизия — 2 на карточку), пока бюджет не исчерпан.
+# physical_blocker по ним — преждевременная эскалация: внешнего ресурса тут нет
+# (критерий 4 карточки 6), и такой отказ называет правильный выход.
+PROCESS_DEADLOCK_KINDS = ("question", "scope_request", "spec_conflict", "proposal", "dispute")
+
+
+def is_resume_step(view: dict[str, Any]) -> bool:
+    """Шаг возобновления после physical_blocker (маркер — стадия FEEDBACK без
+    ожидающего feedback исполнителя).
+
+    Обычный шаг Reviewer по feedback исполнителя всегда имеет pending-feedback
+    в истории карточки: replay держит его pending до ответа этого шага. Шаг
+    возобновления открывает движок сам после physical_blocker, и вопроса
+    исполнителя у него нет — только варианты resume.
+    """
+    if view["step"]["stage"] != FEEDBACK:
+        return False
+    record = view.get("current")
+    return record is not None and _pending_feedback(record) is None
+
+
+def _require_physical_blocker_allowed(view: dict[str, Any], resolved: dict[str, Any],
+                                      pending: dict[str, Any] | None = None) -> None:
+    """physical_blocker — только внешний ресурс или неразрешимое противоречие.
+
+    Тупик процесса (вопрос, scope, конфликт спеки, спор, предложение) снимается
+    ответом Reviewer или новой версией карточки: пока бюджет ревизий не
+    исчерпан, physical_blocker отклоняется — это не внешняя недоступность, а
+    работа Reviewer. Исчерпанный бюджет — законная эскалация владельцу.
+    """
+    if resolved["resolution"] != "physical_blocker" or pending is None:
+        return
+    kind = pending.get("kind")
+    if kind not in PROCESS_DEADLOCK_KINDS:
+        return
+    record = view["current"]
+    spec_left = MAX_SPEC_REVISIONS - int(record.get("spec_revisions", record.get("revisions", 0)))
+    scope_left = MAX_SCOPE_REVISIONS - int(record.get("scope_revisions", 0))
+    if spec_left > 0 or scope_left > 0:
+        raise ValidationError(
+            "resolution: physical_blocker — только недоступный внешний ресурс или противоречие, "
+            "которое Reviewer не может снять ни ответом, ни новой версией карточки. "
+            f"Тупик процесса ({kind}) снимается ответом или revise_card: бюджет ревизий ещё не "
+            f"исчерпан (spec {spec_left}, scope {scope_left}). Ответьте answer или revise_card, "
+            "а physical_blocker оставьте для недоступного внешнего ресурса")
+
+
 def _pending_dispute(record: dict[str, Any], attempt: int) -> dict[str, Any] | None:
     """Блокирующий спор исполнителя именно этой попытки, ещё никем не решённый."""
     return next((item for item in reversed(record.get("feedbacks") or [])
@@ -426,9 +475,13 @@ def _feedback_resolution_transition(view: dict[str, Any], resolved: dict[str, An
                "feedback_kind": pending["kind"] if pending else None}
     subject = {"card_index": _subject(view)} if parallel else {}
     if resolved["resolution"] == "physical_blocker":
-        # D-7: не терминальный stop, а blocked: после resume владельца тот же
-        # шаг Executor (та же попытка) продолжит работу.
-        return Transition(event="feedback_resolution_applied", stage=EXECUTOR,
+        # D-6/D-7: physical_blocker — не мёртвый стоп и не возврат в тот же
+        # замороженный шаг. Движок сам открывает шаг возобновления: Reviewer
+        # (стадия FEEDBACK) после resume выбирает вариант — answer (продолжать
+        # прерванный шаг как есть), revise_card (новая версия карточки) или
+        # physical_blocker (блокер не снят). Попытка не тратится.
+        details["resume"] = True
+        return Transition(event="feedback_resolution_applied", stage=FEEDBACK,
                           attempt=step["attempt"], details=details, blocked=True,
                           stop_kind="physical_blocker", stop_reason=resolved["answer"], **subject)
     if resolved["resolution"] == "revise_card":
@@ -445,13 +498,54 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     card = record["card"]
     pending = _pending_feedback(record)
     if pending is None:
-        raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
+        # Шаг возобновления после physical_blocker: вопроса исполнителя у него
+        # нет, есть только варианты resume (см. _decide_resume).
+        return _decide_resume(view, payload)
     resolved = answers.read_feedback_resolution(
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
         pending_feedback=pending, **_coverage_context(view))
+    _require_physical_blocker_allowed(view, resolved, pending)
     return _feedback_resolution_transition(view, resolved)
+
+
+def _decide_resume(view: dict[str, Any], payload: dict[str, Any], *, parallel: bool = False) -> Transition:
+    """Шаг возобновления после physical_blocker: варианты resume решает Reviewer.
+
+    answer — прерванный шаг продолжается как есть: исполнитель с тем же номером
+    попытки или аудитор по тому же результату (это помнит audited_step_id шага
+    возобновления). revise_card — новая версия карточки и исполнитель с той же
+    попыткой: процессный тупик попытку не тратит. physical_blocker — блокер не
+    снят, миссия остаётся blocked и шаг возобновления открывается снова.
+    """
+    step, record = view["step"], view["current"]
+    card = record["card"]
+    resolved = answers.read_feedback_resolution(
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
+        **_coverage_context(view))
+    _require_physical_blocker_allowed(view, resolved)
+    details = {"card_id": card["id"], "attempt": step["attempt"], "resume": True,
+               "resolution": resolved["resolution"], "answer": resolved["answer"]}
+    subject = {"card_index": _subject(view)} if parallel else {}
+    if resolved["resolution"] == "physical_blocker":
+        details["resume_pending"] = True
+        return Transition(event="resume_applied", stage=FEEDBACK, attempt=step["attempt"],
+                          details=details, blocked=True, stop_kind="physical_blocker",
+                          stop_reason=resolved["answer"], audited_step_id=step["audited_step_id"],
+                          **subject)
+    if resolved["resolution"] == "revise_card":
+        details["card"] = resolved["card"]
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
+        return Transition(event="resume_applied", stage=EXECUTOR, attempt=step["attempt"],
+                          details=details, revised_card=resolved["card"],
+                          revision_kind=details["revision_kind"], **subject)
+    resumed = AUDITOR if step["audited_step_id"] else EXECUTOR
+    details["resumed_stage"] = resumed
+    return Transition(event="resume_applied", stage=resumed, attempt=step["attempt"],
+                      details=details, audited_step_id=step["audited_step_id"], **subject)
 
 
 # Репетиция B0 (Этап 3): до первого промпта Executor план можно перевыдать не
@@ -759,18 +853,22 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
     if resolved["resolution"] == "physical_blocker":
-        # D-7: blocked; continuation — шаг Auditor по тому же результату.
-        return Transition(event="clarification_answer_applied", stage=AUDITOR, details=details,
+        # D-6/D-7: blocked, и движок сам открывает шаг возобновления (Reviewer)
+        # с вариантами resume. audited_step_id переносит прерванный шаг: после
+        # resume «answer» аудитор проверяет тот же результат, попытка не тратится.
+        details["resume"] = True
+        return Transition(event="clarification_answer_applied", stage=FEEDBACK, details=details,
                           blocked=True, audited_step_id=step["audited_step_id"],
+                          attempt=step["attempt"],
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
-        # Спека ревизится после результата: исполнитель redo по новой версии —
-        # это новая попытка, а спор о спеке сам попытку не списывает (попытка,
-        # чей результат проверялся, не превращается в rework аудитора).
+        # Спека ревизится после результата: это процессный тупик, а не новая
+        # попытка. Исполнитель продолжает с тем же номером попытки — так же,
+        # как после своего blocking feedback: ревизия сама попытку не тратит.
         details["card"] = resolved["card"]
         details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
-                          attempt=step["attempt"] + 1, details=details,
+                          attempt=step["attempt"], details=details,
                           revised_card=resolved["card"],
                           revision_kind=details["revision_kind"])
     # Проверяется тот же результат, но это новый шаг: прежний pass к нему не подойдёт.
@@ -966,12 +1064,14 @@ def _decide_feedback_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
     card = record["card"]
     pending = _pending_feedback(record)
     if pending is None:
-        raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
+        # Шаг возобновления после physical_blocker (см. _decide_resume).
+        return _decide_resume(view, payload, parallel=True)
     resolved = answers.read_feedback_resolution(
         payload, card, step["attempt"],
         spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
         scope_revisions_used=record.get("scope_revisions", 0),
         pending_feedback=pending, **_coverage_context(view))
+    _require_physical_blocker_allowed(view, resolved, pending)
     return _feedback_resolution_transition(view, resolved, parallel=True)
 
 
@@ -987,15 +1087,20 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
     if resolved["resolution"] == "physical_blocker":
-        return Transition(event="clarification_answer_applied", stage=AUDITOR, details=details,
+        # Blocked и шаг возобновления Reviewer (варианты resume) — как в
+        # последовательном режиме; audited_step_id переносит прерванную проверку.
+        details["resume"] = True
+        return Transition(event="clarification_answer_applied", stage=FEEDBACK, details=details,
                           card_index=_subject(view), blocked=True,
                           audited_step_id=step["audited_step_id"],
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
         details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
+        # Процессный тупик попытку не тратит: исполнитель продолжает с тем же
+        # номером попытки, что и после своего blocking feedback.
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
-                          attempt=step["attempt"] + 1, details=details,
+                          attempt=step["attempt"], details=details,
                           card_index=_subject(view), revised_card=resolved["card"],
                           revision_kind=details["revision_kind"])
     return Transition(

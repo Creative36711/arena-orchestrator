@@ -103,6 +103,19 @@ _FILES = (
     "  text or move the data through a channel."
 )
 
+# Сужение physical_blocker (критерий 4 карточки 6): эскалация владельцу — только
+# недоступный внешний ресурс или противоречие, которое Reviewer не может снять ни
+# ответом, ни новой версией карточки. Процессный тупик снимается внутри процесса.
+_PHYSICAL_BLOCKER_NOTE = (
+    "physical_blocker is the owner's escalation and only that: an external resource is\n"
+    "unavailable (no network, no access, a stopped service, a missing tool), or a contradiction\n"
+    "that you cannot remove either by an answer or by a new version of the card. A process\n"
+    "deadlock — an unclear question, scope, spec conflict or dispute — is never a physical\n"
+    "blocker while the revision budget is not exhausted: resolve it with \"answer\" or\n"
+    "\"revise_card\". The engine opens a resume step after a physical blocker, and the blocker\n"
+    "does not spend the card's attempt."
+)
+
 _PHASE_PROPOSAL = (
     "Optional phase block: leave \"phase\": null (or omit it) when you do not want to register a new phase;\n"
     "this keeps an existing phase_id and leaves a legacy mission without one unchanged.\n"
@@ -432,26 +445,40 @@ def _findings_note(view: dict[str, Any]) -> str:
         "you require. Ids are unique within the answer.\n"
         '- list the same defects in "remarks" too: the executor and the next auditor read them '
         "verbatim, the findings are the structured form of the same demands.\n"
-        "- from attempt 2 the criteria are frozen: the executor fixes the findings; it does not "
-        "mention the criteria in its summary at all, and validation refuses any such mention."
+        "- from attempt 2 the criteria are frozen: the executor fulfils every criterion of the "
+        "current version and fixes the findings; it does not mention the criteria in its summary "
+        "at all, and validation refuses any such mention."
     )
 
 
 def _claim_freeze_note(view: dict[str, Any]) -> str | None:
-    """Claim-freeze для исполнителя со второй попытки (любая версия карточки):
-    критерии заморожены, чинятся только замечания и находки аудитора. Раздел
-    есть ровно тогда, когда проверка summary его требует (попытка >= 2)."""
+    """Claim-freeze для исполнителя со второй попытки (любая версия карточки).
+
+    Заморожены сами критерии, а не объём работы: после revise_card критерии
+    текущей версии шире замечаний аудитора, поэтому попытка выполняет все
+    критерии версии, напечатанной выше, а не только замечания и находки.
+    Запрет менять критерии и упоминать их в summary остаётся, а checks_run
+    отчитывается строкой на каждый критерий и на каждую блокирующую находку.
+    Раздел есть ровно тогда, когда проверка summary его требует (попытка >= 2).
+    """
     attempt = view["step"]["attempt"]
     if attempt < 2:
         return None
     return (
         f"Claim-freeze (attempt {attempt}): the criteria of this card are frozen exactly as "
         "written above.\n"
-        "- fix only the auditor's remarks and blocking findings; do not change the criteria or "
-        "their interpretation retroactively;\n"
+        "- the criteria are frozen, the scope of the work is not: after a revise_card the criteria "
+        "of the current version are wider than the auditor's remarks, so this attempt fulfils "
+        "every criterion of the current version printed above, not only the remarks and blocking "
+        "findings of the last check. A criterion left undone makes the result incomplete even "
+        "when every remark is fixed;\n"
+        "- do not change the criteria or their interpretation retroactively;\n"
         '- do not mention the criteria in "summary" at all — not even to say a criterion is met '
         'or "now means" something else: validation refuses any criterion mention from attempt 2; '
         "report what you fixed for the remarks and findings instead;\n"
+        '- "checks_run" carries one line per criterion of the current version and one line per '
+        "blocking finding of the auditor: what was run and how it ended. Keep it a list of "
+        "strings — the criteria and the findings are reported there, not in \"summary\";\n"
         "- if a criterion cannot be met as written, or the auditor's finding is wrong, use "
         "executor_feedback (spec_conflict or dispute) instead of reinterpreting the card here."
     )
@@ -644,11 +671,21 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         "program increments it). If all previous fields are literally unchanged and allowed_paths\n"
         "is strictly wider (previous paths kept), it is a scope revision (max 2); any other change\n"
         "is a spec revision (max 1). \"physical_blocker\" moves the mission to blocked with your\n"
-        "\"answer\" as the reason; the owner resumes it with the resume command, and the same step continues.",
+        "\"answer\" as the reason; the owner resumes it with the resume command, and the engine opens\n"
+        "a Reviewer resume step with the resume variants.",
+        _PHYSICAL_BLOCKER_NOTE,
     ]
 
 
 def _feedback(view: dict[str, Any]) -> list[str]:
+    """Промпт Reviewer по шагу FEEDBACK.
+
+    Два вида шага: разбор блокирующего feedback исполнителя (pending есть) и шаг
+    возобновления после physical_blocker (pending нет, шаг открыл сам движок).
+    У шага возобновления вместо вопроса исполнителя напечатаны варианты resume.
+    """
+    if process.is_resume_step(view):
+        return _resume(view)
     record = view["current"]
     card = process.card_snapshot(record)
     pending = next((item for item in reversed(record.get("feedbacks") or [])
@@ -688,8 +725,59 @@ def _feedback(view: dict[str, Any]) -> list[str]:
         "  any other change is a spec revision (max 1).\n"
         "  A scope_request is granted only if the new allowed_paths include every requested path.\n"
         "  The executor continues the same attempt under the new version.\n"
-        "- \"physical_blocker\" — the work cannot proceed for a physical reason: put that reason\n"
-        "  in \"answer\" and the mission moves to blocked until the owner resumes it.",
+        "- \"physical_blocker\" — the owner's escalation, not a way out of a process deadlock: an\n"
+        "  external resource is unavailable, or the contradiction cannot be removed by an answer or\n"
+        "  by a new card version. Put that reason in \"answer\": the mission moves to blocked and the\n"
+        "  engine opens a resume step. A process deadlock is resolved by answer or revise_card (see\n"
+        "  the note below).",
+        _PHYSICAL_BLOCKER_NOTE,
+    ]
+
+
+def _resume(view: dict[str, Any]) -> list[str]:
+    """Шаг возобновления после physical_blocker: варианты resume.
+
+    Движок открыл этот шаг сам, заблокировав миссию: вопроса исполнителя у него
+    нет. После resume владельца Reviewer выбирает, как продолжать — тем же шагом
+    (answer), новой версией карточки (revise_card) или повторной блокировкой
+    (physical_blocker, если причина не снята). Попытка карточки не тратится.
+    """
+    record = view["current"]
+    card = process.card_snapshot(record)
+    blocked = next((item for item in reversed(record.get("clarifications") or [])
+                    if item.get("resolution") == "physical_blocker"), None)
+    held = next((item for item in reversed(record.get("feedbacks") or [])
+                 if item.get("resolution") == "physical_blocker"), None)
+    reason = (held or blocked or {}).get("answer")
+    continues = ("the auditor who checked this result" if view["step"]["audited_step_id"]
+                 else "the executor with the same attempt")
+    intro = ("Resume after a physical blocker. The mission was blocked by the resolution\n"
+             "\"physical_blocker\"; the engine opened this Reviewer step so the work has a way back\n"
+             "and does not end in a dead stop. The owner has already run resume.")
+    if reason:
+        intro += f"\n\nThe blocker that was declared: {reason}"
+    lines = [
+        intro,
+        "Choose the resume variant with \"resolution\":\n"
+        "- \"answer\" — put the outcome in \"answer\": the blocker is gone, the work continues\n"
+        f"  where it stopped — {continues}. The card and the attempt do not change.\n"
+        "- \"revise_card\" — add the full card object to \"card\" (same id, code_change and all\n"
+        "  fields shown below, no \"version\" field: the program increments it): the card changes\n"
+        "  and the executor continues the same attempt under the new version. The revision budget\n"
+        "  below applies — a revised card that a blocker made necessary still spends it.\n"
+        "- \"physical_blocker\" — the blocker is still there: repeat it in \"answer\" and the mission\n"
+        "  stays blocked; the engine opens a new resume step for the next resume.",
+        "\n".join([f"- Card {card['id']} (version {int(card.get('version', 1))}): {card['title']}",
+                   *([f"- Card allowed_paths: {', '.join(card['allowed_paths']) or '(none)'}"]
+                     if card.get("allowed_paths") is not None else [])]),
+        f"- Revision budget ({_revision_counters(record)}).",
+        "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
+        _PHYSICAL_BLOCKER_NOTE,
+    ]
+    return [
+        _header(view, "Reviewer — resume after a physical blocker", _READ_ONLY),
+        _DATA_NOTE,
+        *lines,
     ]
 
 

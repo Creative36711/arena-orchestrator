@@ -266,12 +266,20 @@ class TestFeedbackChannel(FeedbackCase):
         self.assertEqual(mission["stop_kind"], "physical_blocker")
         self.assertEqual(mission["stop_reason"], "Docker не запущен")
         self.assertTrue(mission["blocked"])
-        # Resume владельца: тот же шаг Executor, та же попытка, работа продолжается.
+        # Блокер не мёртвый стоп: движок открыл шаг возобновления (Reviewer).
         step_id = mission["step_id"]
         self.assertIsNotNone(step_id)
+        self.assertEqual(mission["stage"], "awaiting_feedback")
         resumed = self.store.resume("proj-a")
         self.assertEqual(resumed["status"], "active")
         self.assertEqual(resumed["step_id"], step_id)
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("Resume after a physical blocker", prompt)
+        self.assertIn("physical_blocker", prompt)
+        # Вариант resume answer: исполнитель продолжает ту же попытку.
+        self.apply_resolution(answer="Docker запущен")
+        self.assertEqual(self.stage(), "awaiting_executor")
+        self.assertEqual(template_of(self.store.next_prompt("proj-a"))["attempt"], 1)
         self.assertTrue(self.apply()["applied"])
         self.assertEqual(self.stage(), "awaiting_auditor")
 
@@ -298,7 +306,10 @@ class TestClarificationResolutions(StoreTestCase):
         self.assertTrue(self.apply(verdict="clarification", clarification_question=question)["applied"])
         self.assertEqual(self.stage(), "awaiting_clarification")
 
-    def test_clarification_revise_card_goes_to_new_attempt(self):
+    def test_clarification_revise_card_keeps_attempt(self):
+        # card-6, критерий 3: revise_card после clarification — процессный тупик,
+        # он не тратит попытку: исполнитель продолжает с тем же номером, как
+        # после своего blocking feedback.
         self.audit_clarification()
         revised = {**card(), "description": "Уточнённое описание card-1"}
         payload = fill(self.store.next_prompt("proj-a"), resolution="revise_card",
@@ -306,11 +317,11 @@ class TestClarificationResolutions(StoreTestCase):
         self.assertTrue(self.store.apply_result(payload)["applied"])
         self.assertEqual(self.stage(), "awaiting_executor")
         prompt = self.store.next_prompt("proj-a")
-        self.assertEqual(template_of(prompt)["attempt"], 2)
+        self.assertEqual(template_of(prompt)["attempt"], 1)
         self.assertIn("| Уточнённое описание card-1", prompt)
 
         self.assertTrue(self.apply()["applied"])
-        self.assertTrue(self.apply()["applied"])  # auditor pass со второй попытки
+        self.assertTrue(self.apply()["applied"])  # auditor pass
         self.assertEqual(self.stage(), "awaiting_final_acceptance")
 
     def test_clarification_second_revise_is_refused(self):
@@ -333,9 +344,14 @@ class TestClarificationResolutions(StoreTestCase):
         self.assertEqual(mission["status"], "blocked")
         self.assertEqual(mission["stop_kind"], "physical_blocker")
         self.assertEqual(mission["stop_reason"], "Нет доступа к серверу")
-        # Resume: аудитор продолжает проверять тот же результат.
+        # Блокер не мёртвый стоп: шаг возобновления Reviewer открыт движком.
+        self.assertEqual(mission["stage"], "awaiting_feedback")
         mission = self.store.resume("proj-a")
         self.assertEqual(mission["status"], "active")
+        resume = template_of(self.store.next_prompt("proj-a"))
+        self.assertTrue(self.store.apply_result(
+            dict(resume, answer="Сервер доступен"))["applied"])
+        # Resume: аудитор продолжает проверять тот же результат.
         self.assertEqual(self.stage(), "awaiting_auditor")
         self.assertTrue(self.apply()["applied"])
         self.assertEqual(self.stage(), "awaiting_final_acceptance")

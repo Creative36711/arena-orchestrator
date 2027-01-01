@@ -1503,12 +1503,17 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     if (transition.event == "mission_proposal_applied" and transition.proposal
             and transition.proposal.get("phase") is not None):
         phase = _apply_phase(conn, project_id, transition.proposal["phase"])
-    # card-5: сохраняем revision_kind в payload для replay
+    # card-5: сохраняем revision_kind в payload для replay.
+    # card-6 (критерий 7): отпечаток считаем по присланному ответу, без
+    # дописанного программой revision_kind — иначе повтор уже принятого ответа
+    # с revise_card сравнивался бы с другим отпечатком и получал отказ «ответ
+    # устарел» вместо дубля. revision_kind остаётся в payload_json: replay и
+    # бюджеты читают его оттуда и не зависят от отпечатка.
     payload_for_db = payload
     if transition.revision_kind:
         payload_for_db = {**payload, "revision_kind": transition.revision_kind}
     conn.execute("INSERT INTO answers (step_id, fingerprint, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                 (step["id"], fingerprint(payload_for_db), json.dumps(payload_for_db, ensure_ascii=False), now()))
+                 (step["id"], fingerprint(payload), json.dumps(payload_for_db, ensure_ascii=False), now()))
     conn.execute("UPDATE steps SET status = 'answered', closed_at = ? WHERE id = ?", (now(), step["id"]))
 
     opened = [_open_issue(conn, view, issue) for issue in transition.opened_issues]

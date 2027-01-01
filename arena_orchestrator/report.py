@@ -56,6 +56,7 @@ EVENT_TITLES = {
     "auditor_clarification": "аудит: вопрос Reviewer",
     "arbiter_bad_spec": "арбитраж: негодная спецификация",
     "clarification_answer_applied": "ответ Reviewer на вопрос",
+    "resume_applied": "возобновление после блокера",
     "final_acceptance_applied": "итоговая приёмка",
     "final_return_applied": "возврат миссии на доработку",
     "stopped_by_owner": "остановлено владельцем",

@@ -1395,7 +1395,7 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
     """
     # Lazy import to avoid circular dependency
     from arena_orchestrator.process import classify_revision
-    
+
     resolution = require_choice(payload.get("resolution", "answer"), "resolution", RESOLUTIONS)
     resolved: dict[str, Any] = {
         "resolution": resolution,

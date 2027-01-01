@@ -61,6 +61,11 @@ EVIDENCE_FIELDS = {"check", "status", "basis"}
 # Правок спеки карточки — максимум 1 на карточку; счётчик ведётся отдельно от
 # попыток (revision считается по принятым ответам в replay, а не по попыткам).
 MAX_CARD_REVISIONS = 1
+# Разделённые бюджеты ревизий: spec (изменение любых полей кроме allowed_paths)
+# и scope (расширение allowed_paths без потери старых). Spec тратит spec-счётчик,
+# scope не тратит spec-счётчик и не имеет отдельного лимита.
+MAX_SPEC_REVISIONS = 1
+MAX_SCOPE_REVISIONS = 2
 # Репетиция B0 (Этап 3, слой 2): между принятым планом и первым промптом
 # Executor оракул запускается на base_sha во временной копии; реально
 # выполненных прогонов (ready-now и blocked с ran=true) — не более пяти,
@@ -1375,6 +1380,7 @@ def _read_revised_card(value: Any, old_card: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
+                     spec_revisions_used: int = 0, scope_revisions_used: int = 0,
                      pending_feedback: dict[str, Any] | None = None,
                      mission_criteria: list[dict[str, str]] | None = None,
                      sibling_cards: list[dict[str, Any]] | None = None,
@@ -1387,21 +1393,38 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
     проверяется на всей миссии: критерии из covers обязаны существовать, а
     набор карточек после замены — покрывать все критерии миссии целиком.
     """
+    # Lazy import to avoid circular dependency
+    from arena_orchestrator.process import classify_revision
+    
     resolution = require_choice(payload.get("resolution", "answer"), "resolution", RESOLUTIONS)
     resolved: dict[str, Any] = {
         "resolution": resolution,
         "answer": require_text(payload["answer"], "answer"),
     }
     if resolution == "revise_card":
-        if revisions_used >= MAX_CARD_REVISIONS:
-            raise ValidationError(
-                f"resolution: карточка {card['id']} уже ревизилась "
-                f"({revisions_used} из {MAX_CARD_REVISIONS}); вторая ревизия спеки запрещена — "
-                "ответьте answer или остановите работу как physical_blocker")
-        if payload.get("card") is None:
+        # Классифицируем ревизию перед проверкой бюджета
+        revised_card = payload.get("card")
+        if revised_card is None:
             raise ValidationError(
                 "card: resolution revise_card обязан вернуть полную новую версию карточки")
-        revised = _read_revised_card(payload["card"], card)
+        revision_kind = classify_revision(card, revised_card)
+        
+        # Подсчитываем фактическое использование после этой ревизии
+        effective_spec = (spec_revisions_used or revisions_used) + (1 if revision_kind == "spec" else 0)
+        effective_scope = scope_revisions_used + (1 if revision_kind == "scope" else 0)
+        
+        # Проверяем соответствующий бюджет
+        if revision_kind == "spec" and effective_spec > MAX_SPEC_REVISIONS:
+            raise ValidationError(
+                f"resolution: карточка {card['id']} уже ревизилась "
+                f"({spec_revisions_used} из {MAX_SPEC_REVISIONS}); вторая ревизия спеки запрещена — "
+                "ответьте answer или остановите работу как physical_blocker")
+        if revision_kind == "scope" and effective_scope > MAX_SCOPE_REVISIONS:
+            raise ValidationError(
+                f"resolution: карточка {card['id']} уже расширяла scope "
+                f"({scope_revisions_used} из {MAX_SCOPE_REVISIONS}); лимит scope-ревизий исчерпан — "
+                "ответьте answer")
+        revised = _read_revised_card(revised_card, card)
         # Этап 4: ревизия v2-карточки проверяется на соответствие ролям проекта.
         # Ревизия не может сослаться на несуществующую роль или расширить allowed_paths
         # за пределы glob-шаблонов роли.
@@ -1440,7 +1463,8 @@ def _read_resolution(payload: dict[str, Any], card: dict[str, Any], *, revisions
 
 
 def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
-                             revisions_used: int = 0,
+                             revisions_used: int = 0, spec_revisions_used: int = 0,
+                             scope_revisions_used: int = 0,
                              pending_feedback: dict[str, Any] | None = None,
                              mission_criteria: list[dict[str, str]] | None = None,
                              sibling_cards: list[dict[str, Any]] | None = None,
@@ -1449,12 +1473,15 @@ def read_feedback_resolution(payload: dict[str, Any], card: dict[str, Any], atte
                  "feedback_resolution")
     _check_card(payload, card, attempt)
     return _read_resolution(payload, card, revisions_used=revisions_used,
+                            spec_revisions_used=spec_revisions_used,
+                            scope_revisions_used=scope_revisions_used,
                             pending_feedback=pending_feedback, mission_criteria=mission_criteria,
                             sibling_cards=sibling_cards, project_roles=project_roles)
 
 
 def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], attempt: int, *,
-                              revisions_used: int = 0,
+                              revisions_used: int = 0, spec_revisions_used: int = 0,
+                              scope_revisions_used: int = 0,
                               mission_criteria: list[dict[str, str]] | None = None,
                               sibling_cards: list[dict[str, Any]] | None = None,
                               project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -1462,26 +1489,27 @@ def read_clarification_answer(payload: dict[str, Any], card: dict[str, Any], att
                  {"tool_feedback", "resolution", "card"}, "clarification_answer")
     _check_card(payload, card, attempt)
     return _read_resolution(payload, card, revisions_used=revisions_used,
+                            spec_revisions_used=spec_revisions_used,
+                            scope_revisions_used=scope_revisions_used,
                             mission_criteria=mission_criteria, sibling_cards=sibling_cards,
                             project_roles=project_roles)
 
 
-def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int,
+def read_arbiter_revision(payload: dict[str, Any], card: dict[str, Any], *, revisions_used: int = 0,
+                          spec_revisions_used: int = 0,
                           mission_criteria: list[dict[str, str]] | None = None,
                           sibling_cards: list[dict[str, Any]] | None = None,
                           project_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Новая версия карточки по вердикту Arbiter BAD_SPEC.
 
-    Те же правила, что у resolution revise_card: бюджет ревизий на карточку
-    (MAX_CARD_REVISIONS) общий с feedback/clarification путями — process
-    передаёт сюда суммарное число прежних ревизий — а карточка v2 проверяется
-    на покрытии критериев всей миссии. Сам вердикт BAD_SPEC попытка не тратит:
-    исполнитель переделывает карточку по новой спеке с тем же номером.
+    BAD_SPEC всегда считается spec-ревизией. Бюджет spec-ревизий не больше
+    MAX_SPEC_REVISIONS.
     """
-    if revisions_used >= MAX_CARD_REVISIONS:
+    effective_spec = spec_revisions_used or revisions_used
+    if effective_spec >= MAX_SPEC_REVISIONS:
         raise ValidationError(
-            f"arbiter_verdict: карточка {card['id']} уже ревизилась ({revisions_used} из "
-            f"{MAX_CARD_REVISIONS}); BAD_SPEC с ревизией запрещён — вынесите "
+            f"arbiter_verdict: карточка {card['id']} уже ревизилась ({effective_spec} spec из "
+            f"{MAX_SPEC_REVISIONS}); BAD_SPEC с ревизией запрещён — вынесите "
             "UPHOLD_EXECUTOR или UPHOLD_AUDITOR")
     if payload.get("card") is None:
         raise ValidationError(

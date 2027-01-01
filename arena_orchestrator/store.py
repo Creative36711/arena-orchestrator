@@ -1503,8 +1503,12 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     if (transition.event == "mission_proposal_applied" and transition.proposal
             and transition.proposal.get("phase") is not None):
         phase = _apply_phase(conn, project_id, transition.proposal["phase"])
+    # card-5: сохраняем revision_kind в payload для replay
+    payload_for_db = payload
+    if transition.revision_kind:
+        payload_for_db = {**payload, "revision_kind": transition.revision_kind}
     conn.execute("INSERT INTO answers (step_id, fingerprint, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                 (step["id"], fingerprint(payload), json.dumps(payload, ensure_ascii=False), now()))
+                 (step["id"], fingerprint(payload_for_db), json.dumps(payload_for_db, ensure_ascii=False), now()))
     conn.execute("UPDATE steps SET status = 'answered', closed_at = ? WHERE id = ?", (now(), step["id"]))
 
     opened = [_open_issue(conn, view, issue) for issue in transition.opened_issues]
@@ -3363,7 +3367,9 @@ def _replay(conn: sqlite3.Connection,
     """
     cards = json.loads(mission["cards_json"]) if mission["cards_json"] else []
     records = [{"card": card, "number": number, "total": len(cards), "remarks": [], "rejected": [],
-                "clarifications": [], "feedbacks": [], "revisions": 0, "accepted": None,
+                "clarifications": [], "feedbacks": [],
+                "revisions": 0, "spec_revisions": 0, "scope_revisions": 0,
+                "accepted": None,
                 "depends_on": list(card.get("depends_on") or [])}
                for number, card in enumerate(cards, start=1)]
     results: dict[str, dict[str, Any]] = {}
@@ -3390,7 +3396,13 @@ def _replay(conn: sqlite3.Connection,
             record["clarifications"][-1]["answer"] = payload["answer"]
             record["clarifications"][-1]["resolution"] = payload.get("resolution", "answer")
             if payload.get("resolution") == "revise_card":
-                record["revisions"] += 1
+                # BAD_SPEC (clarification без answer до этого) считается spec-ревизией
+                rev_kind = payload.get("revision_kind", "spec")
+                if rev_kind == "scope":
+                    record["scope_revisions"] += 1
+                else:
+                    record["spec_revisions"] += 1
+                record["revisions"] = record["spec_revisions"] + record["scope_revisions"]
         elif step["stage"] == process.FEEDBACK:
             pending = next((item for item in reversed(record["feedbacks"])
                             if item["status"] == "pending"), None)
@@ -3398,7 +3410,12 @@ def _replay(conn: sqlite3.Connection,
                 pending.update(status="resolved", resolution=payload.get("resolution", "answer"),
                                answer=payload.get("answer"))
             if payload.get("resolution") == "revise_card":
-                record["revisions"] += 1
+                rev_kind = payload.get("revision_kind", "spec")
+                if rev_kind == "scope":
+                    record["scope_revisions"] += 1
+                else:
+                    record["spec_revisions"] += 1
+                record["revisions"] = record["spec_revisions"] + record["scope_revisions"]
         else:
             _replay_audit(record, results[step["audited_step_id"]], step, payload)
 

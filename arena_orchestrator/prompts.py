@@ -589,8 +589,35 @@ def _arbiter(view: dict[str, Any]) -> list[str | None]:
     ]
 
 
+def _revision_counters(record: dict[str, Any]) -> str:
+    """Показать оба счётчика ревизий для промптов Reviewer."""
+    spec = record.get("spec_revisions", record.get("revisions", 0))
+    scope = record.get("scope_revisions", 0)
+    return (f"spec revisions: {spec}/{process.MAX_SPEC_REVISIONS}, "
+            f"scope revisions: {scope}/{process.MAX_SCOPE_REVISIONS}")
+
+
+def _full_card_fields(card: dict[str, Any]) -> list[str]:
+    """Все поля карточки для промпта Reviewer — чтобы собрать revise_card без базы."""
+    fields = ["id", "code_change", "title", "description", "criteria",
+              "covers", "negative_case", "allowed_paths", "context_files",
+              "commands", "role_id"]
+    lines = []
+    for f in fields:
+        value = card.get(f)
+        if value is not None:
+            if isinstance(value, list):
+                lines.append(f"  {f}: {', '.join(str(v) for v in value) or '(empty)'}")
+            else:
+                lines.append(f"  {f}: {value}")
+        else:
+            lines.append(f"  {f}: (not set)")
+    return lines
+
+
 def _clarification(view: dict[str, Any]) -> list[str]:
     record = view["current"]
+    card = process.card_snapshot(record)
     question = record["clarifications"][-1]
     return [
         _header(view, "Reviewer — clarification for the auditor", _READ_ONLY),
@@ -602,26 +629,30 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         _clarifications(record, answered_only=True),
         _issues("Open critical security issues:", view["open_issues"]),
         _check_types(view["open_issues"]),
+        f"Card revision budget ({_revision_counters(record)}).\n"
+        "An \"answer\" does not expand allowed_paths; for path expansion use a scope revision.",
+        "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
+        process.REVIEWER_AUTONOMY_NOTE,
         "Answer the question substantively, relying on the goal and the criteria. You do not give\n"
         "the verdict: the auditor gets the question and your answer and continues checking the same\n"
         "result. If the answer implies that the result must be fixed, say so directly — the auditor\n"
         "will issue rework. Only the auditor can close a critical issue.\n"
         "Set \"resolution\" to the outcome: \"answer\" (default) keeps checking the same result;\n"
         "\"revise_card\" replaces the card with a new version — add the full card object to \"card\"\n"
-        "(same id and code_change, the same fields as in the proposal, no \"version\" field: the\n"
-        "program increments it) and the executor redoes the card as a new attempt; a card can be\n"
-        "revised once. \"physical_blocker\" moves the mission to blocked with your \"answer\" as the reason;\n"
-        "the owner resumes it with the resume command, and the same step continues.",
+        "(same id and code_change, the same fields as shown above, no \"version\" field: the\n"
+        "program increments it). If all previous fields are literally unchanged and allowed_paths\n"
+        "is strictly wider (previous paths kept), it is a scope revision (max 2); any other change\n"
+        "is a spec revision (max 1). \"physical_blocker\" moves the mission to blocked with your\n"
+        "\"answer\" as the reason; the owner resumes it with the resume command, and the same step continues.",
     ]
 
 
 def _feedback(view: dict[str, Any]) -> list[str]:
     record = view["current"]
-    card = record["card"]
+    card = process.card_snapshot(record)
     pending = next((item for item in reversed(record.get("feedbacks") or [])
                     if item.get("status") == "pending"), None)
-    lines = [f"- Card {card['id']} (version {int(card.get('version', 1))}, "
-             f"revisions used: {record.get('revisions', 0)} of 1): {card['title']}"]
+    lines = [f"- Card {card['id']} (version {int(card.get('version', 1))}): {card['title']}"]
     if card.get("allowed_paths") is not None:
         lines.append(f"- Card allowed_paths: {', '.join(card['allowed_paths']) or '(none)'}")
     feedback_lines: list[str] = []
@@ -639,20 +670,23 @@ def _feedback(view: dict[str, Any]) -> list[str]:
         *([f"| {' | '.join(feedback_lines)}"] if feedback_lines else []),
         *_task(view),
         "\n".join(lines),
-        _quoted("Card description:", card["description"]),
-        _criteria("Card criteria:", card["criteria"]),
+        f"- Revision budget ({_revision_counters(record)}).\n"
+        "  An \"answer\" does not expand allowed_paths; for path expansion use a scope revision.",
+        "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
+        process.REVIEWER_AUTONOMY_NOTE,
         _remarks("Auditor remarks on this card:", record["remarks"]),
         _clarifications(record, answered_only=True),
         "Resolve the executor's feedback with \"resolution\":\n"
         "- \"answer\" — respond in \"answer\"; the executor continues the same attempt with the\n"
-        "  card unchanged.\n"
+        "  card unchanged. An answer does NOT expand allowed_paths; for path expansion use scope revision.\n"
         "- \"revise_card\" — add the full revised card object to \"card\" (same id, code_change,\n"
-        "  title/description/criteria and, for a v2 card, covers/negative_case/allowed_paths/\n"
-        "  context_files/role_id — role_id is preserved from the current card version when omitted\n"
-        "  and validated against the project roles; no \"version\" field — the program increments it).\n"
-        "  A scope_request is\n"
-        "  granted only if the new allowed_paths include every requested path. One revision per\n"
-        "  card; the executor continues the same attempt under the new version.\n"
+        "  and all fields shown above; role_id preserved from current version when omitted;\n"
+        "  no \"version\" field — the program increments it).\n"
+        "  If all previous fields are literally unchanged and allowed_paths is strictly wider\n"
+        "  (previous paths kept), it is a scope revision (max 2 per card, does not consume spec);\n"
+        "  any other change is a spec revision (max 1).\n"
+        "  A scope_request is granted only if the new allowed_paths include every requested path.\n"
+        "  The executor continues the same attempt under the new version.\n"
         "- \"physical_blocker\" — the work cannot proceed for a physical reason: put that reason\n"
         "  in \"answer\" and the mission moves to blocked until the owner resumes it.",
     ]
@@ -666,6 +700,7 @@ def _final(view: dict[str, Any]) -> list[str]:
                     f"Mission base SHA: {mission['base_sha']}\n"
                     "The mission has no integrated result yet: it must be assembled manually below."),
             _DATA_NOTE,
+            process.REVIEWER_AUTONOMY_NOTE,
             *_goals(mission),
             *(_accepted_card(record) for record in view["cards"]),
             _final_issues(view),
@@ -692,6 +727,7 @@ def _final(view: dict[str, Any]) -> list[str]:
         _header(view, "Reviewer — final acceptance", _READ_ONLY,
                 f"Mission base SHA: {mission['base_sha']}\nFinal SHA: {mission['result_sha']}"),
         _DATA_NOTE,
+        process.REVIEWER_AUTONOMY_NOTE,
         *_goals(mission),
         *(_accepted_card(record) for record in view["cards"]),
         _final_issues(view),

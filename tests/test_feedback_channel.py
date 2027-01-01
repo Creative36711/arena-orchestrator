@@ -223,15 +223,24 @@ class TestFeedbackChannel(FeedbackCase):
         self.assertEqual(self.stage(), "awaiting_executor")
 
     def test_second_revise_card_is_refused(self):
+        # Первая ревизия — scope (расширение paths), проходит в рамках бюджета scope
         self.start_v2(("widget.py",))
         self.apply_blocking_feedback(message="Первый вопрос")
+        card_after_scope = v2_card(("widget.py", "docs/guide.md"))
         self.apply_resolution(resolution="revise_card", answer="Правлю спеку.",
-                              card=v2_card(("widget.py", "docs/guide.md")))
+                              card=card_after_scope)
 
+        # Вторая ревизия — spec (изменение description), тоже проходит
         self.apply_blocking_feedback(message="Второй вопрос")
+        card_after_spec = {**card_after_scope, "description": "Новое описание"}
+        self.apply_resolution(resolution="revise_card", answer="Меняю описание.",
+                              card=card_after_spec)
+
+        # Третья ревизия — spec (изменение title), отказ: spec-бюджет исчерпан
+        self.apply_blocking_feedback(message="Третий вопрос")
         payload = self.resolution_payload(
             resolution="revise_card", answer="Правлю ещё раз.",
-            card=v2_card(("widget.py", "docs/guide.md", "README.md")))
+            card={**card_after_spec, "title": "Новый заголовок"})
         self.assert_answer_refused(payload, "уже ревизилась", ValidationError)
         self.apply_resolution(answer="Второго раза не будет.")
         self.assertEqual(self.stage(), "awaiting_executor")

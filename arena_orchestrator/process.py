@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -18,6 +19,12 @@ from .errors import StateError, ValidationError
 # возвращает израсходованные разъяснения.
 MAX_ATTEMPTS = 3
 MAX_CLARIFICATIONS = 3
+# Бюджет ревизий разделён (card-5, п.2):
+# - spec-ревизия (любое изменение кроме чистого расширения paths): макс 1
+# - scope-ревизия (все поля прежние, allowed_paths строго шире): макс 2
+# Scope не тратит spec-счётчик. Старые записи revisions считаются spec.
+MAX_SPEC_REVISIONS = 1
+MAX_SCOPE_REVISIONS = 2
 
 PROPOSAL = "mission_proposal"
 EXECUTOR = "awaiting_executor"
@@ -119,6 +126,8 @@ class Transition:
     # Новая версия одной карточки (resolution revise_card): store заменяет её
     # в cards_json, не трогая остальные карточки и цель миссии.
     revised_card: dict[str, Any] | None = None
+    # card-5: вид ревизии — spec или scope;None если не ревизия
+    revision_kind: str | None = None
     # D-016: fix-карточки возврата миссии на доработку: store дописывает их
     # в конец cards_json и открывает работу с первой (последовательная) или
     # со всех готовых (параллельная). covers_remarks в cards_json не хранится.
@@ -181,6 +190,68 @@ def is_arbiter_step(view: dict[str, Any]) -> bool:
     """
     result = view.get("result")
     return bool(result) and result.get("attempt") != view["step"]["attempt"]
+
+
+def card_snapshot(record: dict[str, Any]) -> dict[str, Any]:
+    """Глубокая копия карточки из записи — снимок для промптов.
+
+    Возвращает копию, а не алиас: мутация снимка не влияет на record['card'].
+    Используется при сборке промптов Reviewer (feedback, clarification), чтобы
+    Reviewer видел все поля карточки и мог собрать revise_card без обращения
+    к базе.
+    """
+    return copy.deepcopy(record.get("card", {}))
+
+
+def classify_revision(old_card: dict[str, Any], new_card: dict[str, Any]) -> str:
+    """Классифицировать ревизию карточки: scope или spec.
+
+    Scope-ревизия: все поля (кроме allowed_paths и version) дословно прежние И
+    allowed_paths строго шире (все прежние пути сохранены, хотя бы один добавлен).
+    Не тратит spec-счётчик. Всё остальное — spec-ревизия.
+    """
+    old_paths = set(old_card.get("allowed_paths") or [])
+    new_paths = set(new_card.get("allowed_paths") or [])
+    # allowed_paths должны быть строго шире (все прежние сохранены + новые)
+    if not new_paths > old_paths:
+        return "spec"
+    # Все поля КРОМЕ allowed_paths и version должны быть идентичны
+    skip = {"version", "allowed_paths"}
+    old_fields = {k: v for k, v in old_card.items() if k not in skip}
+    new_fields = {k: v for k, v in new_card.items() if k not in skip}
+    if old_fields != new_fields:
+        return "spec"
+    return "scope"
+
+
+def reject_executor_chat_question(payload: dict[str, Any]) -> None:
+    """Отказ, если summary — это вопрос Reviewer.
+
+    Вопрос Executor в summary — невалидный ход при любой длине и любом числе
+    строк. Вопросы — только через blocking executor_feedback. Проверяем наличие
+    вопросительного знака: он может быть в конце строки, перед переносом, или
+    в конце предложения внутри строки.
+    """
+    summary = (payload.get("summary") or "").strip()
+    if not summary:
+        return
+    import re
+    # Ищем вопросительный знак: в конце строки, перед переносом, или как конец предложения
+    # Паттерн: ? не внутри слова, а как знак препинания (после пробела/начала или буквы)
+    if re.search(r'\?', summary):
+        raise ValidationError(
+            "summary: ответ исполнителя не может содержать вопросов. Для вопросов к Reviewer "
+            "используйте executor_feedback (поля kind, message, blocking: true). "
+            "Вопросы в summary — невалидный ход при любой длине и числе строк.")
+
+
+# Правило автономности Reviewer (требование владельца D-023):
+# Reviewer решает самостоятельно и владельца не спрашивает. Единственная
+# эскалация — physical_blocker по внешнему ресурсу.
+REVIEWER_AUTONOMY_NOTE = (
+    "Reviewer decides independently and does not ask the owner. The only\n"
+    "escalation path is physical_blocker for an external resource."
+)
 
 
 def decide(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
@@ -341,9 +412,11 @@ def _feedback_resolution_transition(view: dict[str, Any], resolved: dict[str, An
                           stop_kind="physical_blocker", stop_reason=resolved["answer"], **subject)
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
+        details["revision_kind"] = classify_revision(card, resolved["card"])
     return Transition(event="feedback_resolution_applied", stage=EXECUTOR,
                       attempt=step["attempt"], details=details,
-                      revised_card=resolved.get("card"), **subject)
+                      revised_card=resolved.get("card"),
+                      revision_kind=details.get("revision_kind"), **subject)
 
 
 def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
@@ -353,7 +426,9 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     if pending is None:
         raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
     resolved = answers.read_feedback_resolution(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
         pending_feedback=pending, **_coverage_context(view))
     return _feedback_resolution_transition(view, resolved)
 
@@ -480,6 +555,7 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
         return _decide_executor_feedback(view, payload)
     require_rehearsal_for_start(view, card["id"])
     result = answers.read_executor_result(payload, card, step["attempt"])
+    reject_executor_chat_question(payload)
     if card["code_change"]:
         _require_new_commit(view, result["sha"])
     return Transition(
@@ -492,16 +568,15 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     )
 
 
-def _arbiter_revisions_used(record: dict[str, Any]) -> int:
-    """Ревизии карточки для бюджета BAD_SPEC: прежние revise_card плюс прежние BAD_SPEC.
+def _arbiter_spec_revisions_used(record: dict[str, Any]) -> int:
+    """Spec-ревизии для бюджета BAD_SPEC: прежние spec + прежние BAD_SPEC.
 
-    Replay считает revisions только по шагам clarification/feedback, а BAD_SPEC
-    Arbiter приходит auditor-формой и в replay выглядит как clarification без
-    ответа; такие записи в карточке — ровно прежние BAD_SPEC этой карточки
-    (настоящее разъяснение к моменту Arbiter всегда уже отвечено).
+    Replay считает spec_revisions по шагам clarification/feedback (BAD_SPEC
+    считается spec-ревизией). Arbiter приходит auditor-формой и в replay
+    выглядит как clarification без ответа — это прежние BAD_SPEC.
     """
     unanswered = sum(1 for item in record.get("clarifications") or [] if item.get("answer") is None)
-    return int(record.get("revisions", 0)) + unanswered
+    return int(record.get("spec_revisions", record.get("revisions", 0))) + unanswered
 
 
 def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: bool) -> Transition:
@@ -574,7 +649,7 @@ def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: 
 
     # BAD_SPEC: спека карточки плоха — ревизия без траты попытки.
     revised = answers.read_arbiter_revision(
-        payload, card, revisions_used=_arbiter_revisions_used(record), **_coverage_context(view))
+        payload, card, revisions_used=_arbiter_spec_revisions_used(record), **_coverage_context(view))
     details["card"] = revised
     details["basis"] = payload["clarification_question"]
     return Transition(event="arbiter_bad_spec", stage=EXECUTOR,
@@ -650,7 +725,9 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
     step, record = view["step"], view["current"]
     card = record["card"]
     resolved = answers.read_clarification_answer(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
         **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
@@ -665,9 +742,11 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
         # это новая попытка, а спор о спеке сам попытку не списывает (попытка,
         # чей результат проверялся, не превращается в rework аудитора).
         details["card"] = resolved["card"]
+        details["revision_kind"] = classify_revision(card, resolved["card"])
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
                           attempt=step["attempt"] + 1, details=details,
-                          revised_card=resolved["card"])
+                          revised_card=resolved["card"],
+                          revision_kind=details["revision_kind"])
     # Проверяется тот же результат, но это новый шаг: прежний pass к нему не подойдёт.
     return Transition(
         event="clarification_answer_applied", stage=AUDITOR,
@@ -795,6 +874,7 @@ def _decide_executor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
         return _decide_executor_feedback(view, payload, parallel=True)
     require_rehearsal_for_start(view, card["id"])
     result = answers.read_executor_result(payload, card, step["attempt"])
+    reject_executor_chat_question(payload)
     if card["code_change"]:
         _require_new_commit(view, result["sha"])
     return Transition(
@@ -862,7 +942,9 @@ def _decide_feedback_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
     if pending is None:
         raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
     resolved = answers.read_feedback_resolution(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
         pending_feedback=pending, **_coverage_context(view))
     return _feedback_resolution_transition(view, resolved, parallel=True)
 
@@ -871,7 +953,9 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
     step, record = view["step"], view["current"]
     card = record["card"]
     resolved = answers.read_clarification_answer(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
         **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
@@ -883,9 +967,11 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
+        details["revision_kind"] = classify_revision(card, resolved["card"])
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
                           attempt=step["attempt"] + 1, details=details,
-                          card_index=_subject(view), revised_card=resolved["card"])
+                          card_index=_subject(view), revised_card=resolved["card"],
+                          revision_kind=details["revision_kind"])
     return Transition(
         event="clarification_answer_applied", stage=AUDITOR,
         details=details,

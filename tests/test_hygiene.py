@@ -79,9 +79,10 @@ class TestDetectors(TempRepo):
         self.put("scratch/notes.txt", "черновик\n")
         self.put("src/build.tmp", "временный\n")
         self.put("notes~", "редактор\n")
+        self.put(".DS_Store", "метаданные Finder\n")
         issues = hygiene_gate.collect_issues(self.dir, self.files)
         self.assertEqual({item["path"] for item in issues if item["kind"] == "scratch"},
-                         {"scratch/notes.txt", "src/build.tmp", "notes~"})
+                         {"scratch/notes.txt", "src/build.tmp", "notes~", ".DS_Store"})
 
     def test_oversize_file(self):
         self.put("big.bin", b"x" * (hygiene_gate.MAX_FILE_BYTES + 1))

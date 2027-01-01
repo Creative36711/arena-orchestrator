@@ -49,7 +49,7 @@ INITIAL_BASELINE_IDS = frozenset({
 SCRATCH_NAME = re.compile(
     r"(?i)(?:^scratch(?:\b|_)|^tmp(?:\b|_)|^temp(?:\b|_)|^debug(?:\b|_)|^junk(?:\b|_)"
     r"|^untitled(?:\b|_)|^copy[-_ ]of\b|\.(?:tmp|bak|orig|part|partial|swp|swo|log|pyc|pyo|class)$"
-    r"|~$|^~\$|^DS_Store$)"
+    r"|~$|^~\$|^\.DS_Store$)"
 )
 SCRATCH_DIRS = frozenset({"scratch", "tmp", "temp", "__pycache__", ".pytest_cache", ".mypy_cache"})
 
@@ -202,6 +202,10 @@ def check(root: Path, *, files: list[str] | None = None) -> tuple[list[dict[str,
 
 
 def main(argv: list[str] | None = None) -> int:
+    # В Windows потоки часто используют ANSI (cp1252); русские диагностические
+    # сообщения должны проходить в консоль и CI без UnicodeEncodeError.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Гейт гигиены репозитория с baseline-храповиком")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--update-baseline", action="store_true",

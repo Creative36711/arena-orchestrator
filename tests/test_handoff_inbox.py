@@ -194,7 +194,8 @@ class TestBridgeRecipe(TempDirTestCase):
         self.assertLess(drive, starter.index("3) мост pull"))
         for phrase in ("google_drive.initiate_resumable_upload", "parent_id null", "drive-put.ps1",
                        "-Keep", "download_file", "delete_file", "загрузка не завершилась",
-                       "--check-file для целого файла", "offset/len не длиннее 3000"):
+                       "--check-file для целого файла", "offset/len не длиннее 3000",
+                       "probe", "pull", "substring-окна", "hash-0"):
             self.assertIn(phrase, starter)
         # Пункты 0) и 1) по-прежнему до моста.
         self.assertLess(starter.index("0) файл прикреплён"), starter.index("2) через мост"))

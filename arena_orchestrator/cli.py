@@ -692,8 +692,9 @@ def _starter_phrase(data: dict[str, Any], target: Path, *, size: int, sha256: st
                 f"& (Join-Path $RelayRoot 'tools/drive-put.ps1') -Path {_literal(target.as_posix())} "
                 "-Url '<URL загрузки>' -Mime 'text/plain' -Keep; google_drive.download_file по drive=<id> "
                 "из вывода, сверка SIZE и SHA256, затем delete_file; «загрузка не завершилась» — сначала "
-                "найди файл по имени в Drive, он мог дойти целиком; без Drive — --check-file для целого "
-                "файла на ПК, затем окна offset/len не длиннее 3000 с проверкой суммы каждого окна;")
+                "найди файл по имени в Drive, он мог дойти целиком; без Drive — probe: --check-file для целого "
+                "файла на ПК, затем substring-окна offset/len не длиннее 3000 с проверкой суммы каждого окна, "
+                "hash-0 — SHA256 первого окна сверить до чтения остальных;")
         routes.append("3) мост pull (до 6 МБ), части по manifest.json — только если канал кладёт файл "
                       "на диск без участия модели.")
         starter += (

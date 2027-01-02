@@ -600,6 +600,8 @@ def _arbiter(view: dict[str, Any]) -> list[str | None]:
         _remarks("Auditor remarks on the disputed result — the demands the executor disputes:",
                  record["remarks"],
                  "The executor says these findings are wrong; its dispute is quoted below."),
+        _findings("Blocking findings of earlier attempts (each finding in full — check each one):",
+                  record.get("findings") or []),
         _feedbacks(record),
         _issues("Open critical security issues checked by this card:", here,
                 (f"Check each one on commit {sha}, not by the executor's words,"

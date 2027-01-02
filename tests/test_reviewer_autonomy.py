@@ -567,6 +567,20 @@ class ArbiterPromptTests(ReviewerAutonomyCase):
         self.assertIn("scope revisions are separate", collapsed)
         self.assertIn("do not spend the spec budget", collapsed)
 
+    def test_arbiter_prompt_prints_disputed_findings_in_full(self):
+        """finding-1 card-12: находка спора целиком — файл, symptom, failing_check,
+        required_fix — дословно в промпте шага Arbiter (D-034)."""
+        self.start_v2()
+        prompt = self.reach_arbiter()
+        for marker in (
+            "f1 (attempt 1):",
+            "file: arena_orchestrator/answers.py",
+            "symptom: greet возвращает пустую строку на пустом вводе",
+            "failing check: python -m pytest tests/test_greet_empty.py",
+            "required fix: Возвращать приветствие и на пустом вводе; покрыть тестом",
+        ):
+            self.assertIn(marker, prompt)
+
 
 class SchemaIntegrityTests(StoreTestCase):
     """Схема базы не меняется."""

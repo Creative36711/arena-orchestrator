@@ -23,7 +23,7 @@ BLOCK = (
     "- PC host: DESKTOP-FHOJ58S\n"
     r"- Repository folder on the PC: C:\work\widget" "\n"
     "- Access mode: through the bridge\n"
-    "- The optional bridge from the files section is how to reach this PC in this mode."
+    "- Reach this PC in this mode only through the bridge from the files section."
 )
 
 

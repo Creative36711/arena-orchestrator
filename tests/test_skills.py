@@ -15,7 +15,7 @@ from arena_orchestrator import database
 from arena_orchestrator.answers import _read_skill_candidates
 from arena_orchestrator.errors import ValidationError
 from arena_orchestrator.store import Store, _validate_skill_md
-from support import BASE, REPO, StoreTestCase, TempDirTestCase
+from support import BASE, REPO, StoreTestCase, TempDirTestCase, run_cli
 
 
 class TestSkillCandidatesParsing(unittest.TestCase):
@@ -86,12 +86,12 @@ description: A test skill
 
 verify: python -m pytest tests/test_something.py
 """
-        _validate_skill_md(skill_md, "python -m pytest tests/test_something.py")
+        _validate_skill_md(skill_md, "python -m pytest tests/test_something.py", "test-skill")
 
     def test_missing_front_matter(self):
         skill_md = "# Test Skill\n\nNo front-matter"
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("front-matter", str(ctx.exception))
 
     def test_unclosed_front_matter(self):
@@ -103,7 +103,7 @@ description: Desc
 # Content without closing ---
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("front-matter", str(ctx.exception))
 
     def test_missing_title(self):
@@ -115,7 +115,7 @@ description: Desc
 # Test Skill
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("title", str(ctx.exception))
 
     def test_missing_description(self):
@@ -127,7 +127,7 @@ title: Test
 # Test Skill
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("description", str(ctx.exception))
 
     def test_missing_slug_in_front_matter(self):
@@ -139,7 +139,7 @@ description: Desc
 # Test Skill
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("slug", str(ctx.exception))
 
     def test_missing_verify_command(self):
@@ -152,12 +152,12 @@ description: Desc
 # Test Skill
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("verify:", str(ctx.exception))
 
     def test_empty_skill_md(self):
         with self.assertRaises(ValidationError):
-            _validate_skill_md("", "verify-cmd")
+            _validate_skill_md("", "verify-cmd", "test-skill")
 
     def test_verify_command_mentioned_but_no_verify_entry(self):
         """SKILL.md без явной записи verify: отклоняется, даже если verify_command упоминается в тексте."""
@@ -172,7 +172,7 @@ description: Desc
 Этот документ упоминает verify-cmd в тексте, но не имеет явной записи verify:.
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("verify:", str(ctx.exception))
 
     def test_empty_verify_entry_rejected(self):
@@ -186,7 +186,7 @@ description: Desc
 verify:
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("verify:", str(ctx.exception))
 
     def test_verify_entry_mismatch_rejected(self):
@@ -200,7 +200,7 @@ description: Desc
 verify: other-cmd
 """
         with self.assertRaises(ValidationError) as ctx:
-            _validate_skill_md(skill_md, "verify-cmd")
+            _validate_skill_md(skill_md, "verify-cmd", "test-skill")
         self.assertIn("verify:", str(ctx.exception))
 
     def test_verify_entry_stripped_comparison(self):
@@ -209,7 +209,61 @@ verify: other-cmd
             "---\nslug: test-skill\ntitle: Test\ndescription: Desc\n---\n\n"
             "verify:   verify-cmd  \n"
         )
-        _validate_skill_md(skill_md, "  verify-cmd  ")
+        _validate_skill_md(skill_md, "  verify-cmd  ", "test-skill")
+
+
+class TestSkillMdSlugAndFields(unittest.TestCase):
+    """Требование 4: slug во front-matter = --slug; title и description непусты."""
+
+    @staticmethod
+    def doc(slug="test-skill", title="Test", description="Desc"):
+        return (f"---\nslug: {slug}\ntitle: {title}\ndescription: {description}\n---\n\n"
+                "verify: verify-cmd\n")
+
+    def test_slug_mismatch_rejected(self):
+        with self.assertRaises(ValidationError) as ctx:
+            _validate_skill_md(self.doc(slug="other-skill"), "verify-cmd", "test-skill")
+        self.assertIn("slug", str(ctx.exception))
+
+    def test_empty_title_rejected(self):
+        with self.assertRaises(ValidationError) as ctx:
+            _validate_skill_md(self.doc(title=""), "verify-cmd", "test-skill")
+        self.assertIn("title", str(ctx.exception))
+
+    def test_empty_description_rejected(self):
+        with self.assertRaises(ValidationError) as ctx:
+            _validate_skill_md(self.doc(description=" "), "verify-cmd", "test-skill")
+        self.assertIn("description", str(ctx.exception))
+
+    def test_matching_slug_and_fields_accepted(self):
+        _validate_skill_md(self.doc(), "verify-cmd", "test-skill")
+
+
+class TestSkillPromoteCli(StoreTestCase):
+    """skill-promote из командной строки: отказ с кодом 2 и без traceback."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.path = self.dir / "SKILL.md"
+
+    def promote(self, slug, text):
+        self.path.write_text(text, encoding="utf-8")
+        return run_cli(self.db, "skill-promote", "--project", "proj-a", "--slug", slug,
+                       "--file", self.path, "--verify", "verify-cmd")
+
+    def test_slug_mismatch_exits_2_without_traceback(self):
+        done = self.promote("test-skill", "---\nslug: other-skill\ntitle: T\ndescription: D\n---\n"
+                                          "verify: verify-cmd\n")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("slug", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_empty_description_exits_2(self):
+        done = self.promote("test-skill", "---\nslug: test-skill\ntitle: T\ndescription:\n---\n"
+                                          "verify: verify-cmd\n")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("description", done.stderr)
 
 
 class TestSkillsInbox(StoreTestCase):

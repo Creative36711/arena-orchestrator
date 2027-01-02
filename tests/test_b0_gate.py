@@ -252,6 +252,15 @@ class B0RulePlacementTests(B0GateCase):
         self.assertIn("card-1", prompt.stdout)
         self.assertEqual(self.events("rehearsal_result", "mission-proj-b"), 0)
 
+    def test_bootstrap_prompt_has_no_start_blocked_while_ordinary_has(self):
+        # Требование 5: промпт bootstrap-миссии с критериями не содержит
+        # «START BLOCKED» (текст запрещал бы выдачу, которую код разрешает);
+        # обычная миссия без репетиции этот блок содержит.
+        self.start_bootstrap("proj-a")
+        self.assertNotIn("START BLOCKED", self.store.next_prompt("proj-a"))
+        self.start_ordinary("proj-b")
+        self.assertIn("START BLOCKED", self.store.next_prompt("proj-b"))
+
     def test_cli_and_core_refuse_first_result_with_the_same_text(self):
         self.start_ordinary()
         answer = self.executor_answer()

@@ -421,9 +421,10 @@ def _run(args: argparse.Namespace) -> Any:
             args.project, args.phase_id, parse_json(_read_file(args.file)))
     if args.command == "phase-close":
         closed = store.close_phase(args.project, args.phase_id, confirm=args.confirm, reason=args.reason)
-        # Закрытая фаза уже не изменится: отчёт рядом с базой обновляется сразу.
-        saved = _report_after_finish(store, closed.get("project_id"))
-        return {**closed, "report": saved} if saved else closed
+        # Закрытая фаза уже не изменится: отчёт рядом с базой обновляется сразу,
+        # а если не записан — в ответе причина (report или report_note), не тишина.
+        outcome = _report_after_finish(store, closed.get("project_id"), phase_id=args.phase_id)
+        return {**closed, **outcome}
     if args.command == "report":
         return _report(store, args, path)
     if args.command == "project-select":
@@ -680,6 +681,11 @@ def _starter_phrase(data: dict[str, Any], target: Path, *, size: int, sha256: st
             f" Доступ к {pc} — через мост {BRIDGE_URL}. "
             "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
             "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
+            " Правила вызовов моста: задание ставь одним запросом (relay_dispatch), результат жди отдельным "
+            "запросом (relay_wait) не дольше 20 секунд — дольше 25 коннектор Supabase запрос не держит и "
+            "отвечает ошибкой, хотя задание выполняется; вывод задания лежит в relay_steps.output по task_id, "
+            "а не в ответе relay_wait; длинный вывод читай частями по 2400 символов (substr(output, 1, 2400), "
+            "затем с 2401 и так далее): коннектор вырезает середину длинного ответа."
             f" Эту фразу и промпт перечитай перед сборкой ответа: фраза сохранена в файле "
             f"«{_starter_path(target, data)}». Скачанный промпт храни вне папки репозитория.")
     if access != "direct":
@@ -1541,7 +1547,7 @@ def _report(store: Store, args: argparse.Namespace, path: Path) -> dict[str, Any
 
 
 def _with_report(store: Store, result: Any, *, force: bool = False) -> Any:
-    """Добавить к результату путь отчёта, если миссия закончилась.
+    """Добавить к результату путь отчёта (или причину, почему он не записан).
 
     ``force`` — для переходов, чей ответ не помечен ``applied`` (stop:
     миссия остановлена, отчёт пишется как после приёмки), но которые тоже
@@ -1549,26 +1555,39 @@ def _with_report(store: Store, result: Any, *, force: bool = False) -> Any:
     """
     if not isinstance(result, dict) or not (force or result.get("applied")):
         return result
-    saved = _report_after_finish(store, result.get("project_id"))
-    return {**result, "report": saved} if saved else result
+    return {**result, **_report_after_finish(store, result.get("project_id"))}
 
 
-def _report_after_finish(store: Store, project_id: str | None) -> str | None:
-    """Записать отчёт рядом с базой, когда миссия завершена или остановлена.
+def _report_after_finish(store: Store, project_id: str | None, *,
+                         mission_id: str | None = None, phase_id: str | None = None) -> dict[str, str]:
+    """Отчёт рядом с базой после завершения миссии или фазы — либо причина, почему нет.
 
-    Отчёт — удобство владельца, а не часть перехода: сбой записи не отменяет
-    применённый ответ и не делает исход неизвестным, поэтому здесь он не
-    превращается в отказ. Идущую миссию отчёт не трогает: её владелец смотрит
-    командой status, а отчёт пишется по завершении (D-1).
+    Результат: ``{"report": путь}`` при записи, ``{"report_note": текст}`` при
+    отказе записи или когда отчёт не записан по понятной причине (в фазе не было
+    миссий; ответ относится к миссии, которой уже сменила следующая). Идущая
+    миссия без этих причин молча не отчитывается: владелец смотрит её командой
+    status, а отчёт пишется по завершении (D-1). Сбой записи не отменяет
+    применённый ответ, поэтому здесь он не становится отказом перехода.
     """
     if not project_id:
-        return None
+        return {}
     try:
-        if not report.due(store.status(project_id).get("mission")):
-            return None
-        return report.write(store, project_id, store.path)["saved"]
-    except (OrchestratorError, OSError):
-        return None
+        if phase_id is not None:
+            with store._read() as conn:
+                count = conn.execute("SELECT COUNT(*) FROM missions WHERE project_id = ? AND phase_id = ?",
+                                     (project_id, phase_id)).fetchone()[0]
+            if count == 0:
+                return {"report_note": f"отчёт не записан: в фазе {phase_id} не было миссий."}
+        mission = store.status(project_id).get("mission")
+        if mission_id and mission and mission.get("mission_id") != mission_id:
+            return {"report_note": (f"отчёт по миссии {mission_id} не записан: уже идёт следующая миссия "
+                                    f"{mission.get('mission_id')}; отчёт по ней пишется после её завершения "
+                                    "или командой report.")}
+        if not report.due(mission):
+            return {}
+        return {"report": report.write(store, project_id, store.path)["saved"]}
+    except (OrchestratorError, OSError) as exc:
+        return {"report_note": f"отчёт не записан: {exc}"}
 
 
 def watch_loop(store: Store, db_path: Path, interval: float) -> str:
@@ -1690,8 +1709,11 @@ def _process_answer_file(store: Store, path: Path, applied: Path, rejected: Path
     _publish_applied_receipt(store, path, result, applied=applied, move_source=True)
     if result.get("duplicate"):
         return f"{path.name}: повтор уже применённого ответа (duplicate), повторно не применён."
-    saved = _report_after_finish(store, result.get("project_id"))
-    note = f" Отчёт рядом с базой обновлён: {saved}." if saved else ""
+    outcome = _report_after_finish(store, result.get("project_id"), mission_id=payload.get("mission_id"))
+    if "report" in outcome:
+        note = f" Отчёт рядом с базой обновлён: {outcome['report']}."
+    else:
+        note = f" {outcome['report_note']}" if "report_note" in outcome else ""
     return f"{path.name}: применён к шагу {result.get('step_id', payload.get('step_id'))}.{note}"
 
 

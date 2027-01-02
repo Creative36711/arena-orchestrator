@@ -524,21 +524,21 @@ class ReportRehearsalCase(ReportTestCase):
         self.assertIn("| Требуется | нет: миссия планировочная (bootstrap)", block)
         self.assertNotIn("| Действует | да", block)
 
-    def test_bootstrap_mission_with_criteria_requires_rehearsal(self):
-        # Критерии последнего плана решают, а не статус bootstrap: bootstrap
-        # миссия с критериями — та же обычная миссия v2.
+    def test_bootstrap_mission_with_criteria_needs_no_rehearsal(self):
+        # README: репетиция нужна обычной миссии v2, bootstrap от неё свободна —
+        # даже при критериях последнего плана. Отчёт повторяет правило движка.
         self.store.create_project("Проект", REPO, "proj-a")
         self.store.new_mission("proj-a", "Черновые документы", BASE, "mission-a", bootstrap=True)
         self.store.apply_result(self.answer("proj-a", cards=[{**v2_card(), "code_change": False}],
                                             plan=bootstrap_plan(), criteria=CRITERIA))
-        # Сверка с движком: его гейт тоже требует репетицию для этой миссии.
+        # Сверка с движком: его гейт репетицию для этой миссии не требует.
         with closing(sqlite3.connect(self.db)) as conn:
             conn.row_factory = sqlite3.Row
             engine_required = _rehearsal_state(conn, "mission-a")["required"]
-        self.assertTrue(engine_required)
+        self.assertFalse(engine_required)
         block = self.block()
-        self.assertIn("| Требуется | да", block)
-        self.assertIn("критерии миссии", block)
+        self.assertIn("| Требуется | нет: миссия планировочная (bootstrap)", block)
+        self.assertNotIn("| Требуется | да", block)
 
     def test_reissued_plan_without_criteria_needs_no_rehearsal(self):
         # Перевыдача плана без критериев: критерии берутся только от последнего
@@ -630,3 +630,45 @@ class TestReportRendering(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReportOutcomeNotes(StoreTestCase):
+    """Карточка 12 (требование 8): отчёт не записан — причина в ответе, а не тишина."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.create_project("Проект", REPO, "proj-a")
+        self.store.new_mission("proj-a", "Цель", BASE, "mission-a")
+
+    def test_long_out_name_exits_2_without_traceback(self):
+        name = "a" * 300 + ".md"
+        done = run_cli(self.db, "report", "--project", "proj-a", "--out", self.dir / name)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("слишком длинное", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_running_mission_is_silent(self):
+        # Идущая миссия отчёта не пишет и причины не называет: её смотрят командой status.
+        self.assertEqual(cli._report_after_finish(self.store, "proj-a"), {})
+
+    def test_foreign_file_next_to_database_gives_reason(self):
+        self.store.stop_mission("proj-a", "тест")
+        report.report_path(self.db).write_text("чужой файл\n", encoding="utf-8")
+        outcome = cli._report_after_finish(self.store, "proj-a")
+        self.assertNotIn("report", outcome)
+        self.assertIn("не записан", outcome["report_note"])
+        self.assertEqual(report.report_path(self.db).read_text(encoding="utf-8"), "чужой файл\n")
+
+    def test_finished_mission_writes_report(self):
+        self.store.stop_mission("proj-a", "тест")
+        outcome = cli._report_after_finish(self.store, "proj-a")
+        self.assertEqual(Path(outcome["report"]), report.report_path(self.db))
+
+    def test_answer_of_previous_mission_names_the_next_one(self):
+        outcome = cli._report_after_finish(self.store, "proj-a", mission_id="mission-old")
+        self.assertIn("уже идёт следующая миссия mission-a", outcome["report_note"])
+
+    def test_phase_without_missions_gives_reason(self):
+        self.assertIsNone(self.store.phase_status("proj-a", phase_id="phase-none")["phase"])
+        outcome = cli._report_after_finish(self.store, "proj-a", phase_id="phase-none")
+        self.assertIn("в фазе phase-none не было миссий", outcome["report_note"])

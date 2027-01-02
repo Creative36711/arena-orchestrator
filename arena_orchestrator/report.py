@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -160,59 +159,8 @@ def _mission_phase(store: Any, project_id: str,
     phase_id = mission.get("phase_id")
     if not phase_id:
         return None
-    return _phase_by_id(store, project_id, phase_id)
-
-
-def _phase_by_id(store: Any, project_id: str, phase_id: str) -> dict[str, Any] | None:
-    """Читать фазу по её id тем же способом, как ``Store.phase_status``.
-
-    Схема и формат записей одинаковые: рекорд фазы, счётчик миссий и результаты
-    гейтов (последняя запись событий, иначе встроенная evidence).
-    """
-    with store._read() as conn:
-        row = conn.execute("SELECT * FROM phases WHERE id = ? AND project_id = ?",
-                           (phase_id, project_id)).fetchone()
-        if row is None:
-            return None
-        mission_count = conn.execute(
-            "SELECT COUNT(*) FROM missions WHERE phase_id = ? AND project_id = ?",
-            (phase_id, project_id)).fetchone()[0]
-        gates = _loads_gates(row["gates"])
-        return {"id": row["id"], "status": row["status"], "gates_version": row["gates_version"],
-                "mission_count": mission_count, "project_id": row["project_id"],
-                "name": row["name"], "gates": gates,
-                "gate_results": _gate_results(conn, project_id, phase_id, row["gates_version"], gates)}
-
-
-def _loads_gates(value: str) -> Any:
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError) as exc:
-        raise StateError(f"gates: сохранённое значение не является JSON ({exc}); база требует проверки") from exc
-
-
-def _gate_results(conn: Any, project_id: str, phase_id: str, gates_version: Any,
-                  gates: Any) -> list[dict[str, str]]:
-    """Результаты гейтов фазы: последняя запись событий, иначе встроенная evidence.
-
-    Повтор записи добавляет новое событие: берётся последнее для этой версии
-    гейтов, как при закрытии фазы.
-    """
-    rows = conn.execute(
-        "SELECT details_json FROM events WHERE project_id = ? AND event_type = ? ORDER BY id",
-        (project_id, "phase_gate_status_recorded")).fetchall()
-    for event in reversed(rows):
-        try:
-            details = json.loads(event["details_json"])
-        except (TypeError, ValueError) as exc:
-            raise StateError("phase gate results: повреждён details_json события") from exc
-        if not isinstance(details, dict):
-            raise StateError("phase gate results: details_json события должен быть объектом")
-        if details.get("phase_id") != phase_id or details.get("gates_version") != gates_version:
-            continue
-        return _parse_results(details.get("results", details.get("gate_results")))
-    embedded = _embedded_results(gates)
-    return embedded if embedded is not None else []
+    record = store.phase_status(project_id, phase_id=phase_id)
+    return record.get("phase", record)
 
 
 def _parse_results(specification: Any) -> list[dict[str, str]]:
@@ -317,7 +265,7 @@ def _replace(target: Path, data: bytes, project_id: str) -> None:
     Отчёт — собственный файл программы с постоянным именем, поэтому обновлять
     его можно — но только если на месте уже лежит отчёт этой команды для того
     же проекта. Чужой файл, отчёт другого проекта или ссылка с этим именем
-    затираются молча меньше не при каких условиях: это отказ с кодом 2, как у
+    затираются молча ни при каких условиях: это отказ с кодом 2, как у
     ``--out``. Прерванная запись оставит черновик, а не половину отчёта.
     """
     if not target.parent.is_dir():
@@ -373,6 +321,9 @@ def _report_header(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+MAX_OUT_NAME_BYTES = 200
+
+
 def _create(target: Path, data: bytes) -> None:
     """Занять свободное имя под отчёт (``--out``), не заменяя существующий файл.
 
@@ -386,7 +337,16 @@ def _create(target: Path, data: bytes) -> None:
     if not target.name:
         raise ValidationError(
             f"Путь {target} не содержит имя файла: --out требует путь к файлу, а не к папке.")
-    if target.is_dir():
+    # Черновик добавляет к имени суффикс (37 байт): имя сверх 200 байт система не примет.
+    if len(target.name.encode("utf-8")) > MAX_OUT_NAME_BYTES:
+        raise ValidationError(
+            f"Имя файла отчёта слишком длинное ({len(target.name.encode('utf-8'))} байт, "
+            f"больше {MAX_OUT_NAME_BYTES}): укажите более короткое имя через --out.")
+    try:
+        is_folder = target.is_dir()
+    except OSError as exc:
+        raise ValidationError(f"Путь отчёта {target} не принимается системой: {exc.strerror or exc}.") from exc
+    if is_folder:
         raise ValidationError(
             f"Путь {target} — папка, а не файл: --out требует имя файла, куда записать отчёт.")
     draft = target.with_name(f"{target.name}-{uuid.uuid4().hex}.draft")
@@ -662,9 +622,9 @@ def _rehearsal_facts(timeline: list[dict[str, Any]],
     """Что журнал знает о репетиции B0: нужна ли, когда записана, действует ли.
 
     Правило берётся у гейта старта, а не у отчёта: репетиция требуется
-    ровно тогда, когда у последнего принятого плана есть критерии миссии —
-    bootstrap-миссия с критериями требует её так же, как обычная, а плану без
-    критериев — нет; запись действует, только если она новее последнего
+    ровно тогда, когда у последнего принятого плана есть критерии миссии и миссия
+    не bootstrap (README: репетиция нужна обычной миссии v2, bootstrap от неё
+    свободна); плану без критериев — нет; запись действует, только если она новее последнего
     принятого плана (перевыдача обнуляет прежнюю) и в ней нет blocked.
     """
     bootstrap: bool | None = None
@@ -690,7 +650,7 @@ def _rehearsal_facts(timeline: list[dict[str, Any]],
              and rehearsal_index <= plan_index)
     return {
         "bootstrap": bootstrap,
-        "required": bool(criteria),
+        "required": bool(criteria) and not bootstrap,
         "has_criteria": bool(criteria),
         "recorded": rehearsal_index is not None,
         "recorded_at": record.get("created_at"),
@@ -704,11 +664,11 @@ def _rehearsal_facts(timeline: list[dict[str, Any]],
 
 
 def _rehearsal_required_text(rehearsal: dict[str, Any]) -> str:
+    if rehearsal["bootstrap"]:
+        return "нет: миссия планировочная (bootstrap) — репетиция B0 не требуется"
     if rehearsal["required"]:
         return ("да: у последнего принятого плана есть критерии миссии — до первого промпта "
                 "Executor нужна чистая запись репетиции")
-    if rehearsal["bootstrap"]:
-        return "нет: миссия планировочная (bootstrap) — репетиция B0 не требуется"
     if not rehearsal["has_criteria"]:
         return "нет: у последнего принятого плана нет критериев миссии"
     return "нет"

@@ -293,10 +293,27 @@ class TestVerifiedReception(PromptDeliveryTestCase):
         self.assertIn("назови номер окна", starter)
         self.assertIn("фактическом несовпадении", starter)
 
-    def test_direct_card_has_no_recipe(self):
+    def test_bridge_starter_carries_call_rules_and_direct_does_not(self):
+        """card-12, пункт 9: правила вызовов моста — в стартовой фразе моста, в direct их нет."""
+        self.prepare()
+        starter = " ".join(self.starter(self.ok("handoff", "--project", "proj-a")).split())
+        for phrase in ("одним запросом (relay_dispatch)", "отдельным запросом (relay_wait)",
+                       "не дольше 20 секунд", "дольше 25", "relay_steps.output по task_id",
+                       "частями по 2400 символов"):
+            self.assertIn(phrase, starter)
+
+    def test_direct_starter_has_no_call_rules(self):
+        starter = " ".join(self.starter(self.direct_handoff()).split())
+        self.assertNotIn("relay_dispatch", starter)
+        self.assertNotIn("20 секунд", starter)
+
+    def direct_handoff(self) -> str:
         self.prepare(bridge=False)
         self.ok("project-set", "--project", "proj-a", "--access-mode", "direct")
-        starter = self.starter(self.ok("handoff", "--project", "proj-a"))
+        return self.ok("handoff", "--project", "proj-a")
+
+    def test_direct_card_has_no_recipe(self):
+        starter = self.starter(self.direct_handoff())
         self.assertNotIn("offset/len", starter)
         self.assertNotIn("STOP", starter)
 
@@ -346,7 +363,8 @@ class TestBridgeTechPrompt(PromptDeliveryTestCase):
 
     def test_bridge_recipe_names_every_powershell_command(self):
         prompt = " ".join(self.bridge_prompt().split())
-        self.assertIn("The optional bridge from the files section is how to reach this PC in this mode.", prompt)
+        self.assertIn("Reach this PC in this mode only through the bridge", prompt)
+        self.assertIn("Bridge rules: send a task in one request", prompt)
         # Ссылка на мост остаётся единственной.
         self.assertEqual(prompt.count("supabase-local-bridge"), 1)
         for command in ("Get-Item", "Get-FileHash", "-Algorithm SHA256",
@@ -374,7 +392,8 @@ class TestBridgeTechPrompt(PromptDeliveryTestCase):
         self.assertNotIn("starter-<step_id>", prompt)
         self.assertNotIn("Google", prompt)
         self.assertNotIn("Get-FileHash", prompt)
-        self.assertNotIn("The optional bridge from the files section", prompt)
+        self.assertNotIn("Reach this PC in this mode only through the bridge", prompt)
+        self.assertNotIn("Bridge rules: send a task", prompt)
 
     def test_executor_prompt_names_checks_fields_kind(self):
         prompt = " ".join(self.executor_prompt().split())

@@ -415,6 +415,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         "Where to start:\n" + "\n".join(start),
         rejected_text,
         _remarks("Auditor remarks to resolve:", record["remarks"]),
+        _findings("Auditor blocking findings to fix (each finding in full):", record.get("findings") or []),
         _claim_freeze_note(view),
         _quoted_items("Criteria not confirmed by the last check:", failed),
         _clarifications(record),
@@ -523,6 +524,8 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                  record["remarks"],
                  "Check every point against the current result yourself. The executor's explanations\n"
                  "are deliberately not included here."),
+        _findings("Blocking findings of earlier attempts (each finding in full — check each one):",
+                  record.get("findings") or []),
         _attempt_focus(view),
         _findings_note(view),
         _clarifications(record),
@@ -799,6 +802,21 @@ def _resume(view: dict[str, Any]) -> list[str]:
     ]
 
 
+_SKILL_CANDIDATES_NOTE = (
+    "Optional field \"skill_candidates\": a list of objects {\"slug\", \"why\", \"commands\"} —\n"
+    "a reusable skill you noticed in this card; \"slug\" is a non-empty identifier, \"why\" a non-empty\n"
+    "reason, \"commands\" a non-empty list of the verify commands. Slugs are unique within the answer.\n"
+    "Leave it as an empty list when there is no such skill; the program stores the candidates in the\n"
+    "skills inbox and they become due after two different missions.\n"
+)
+_EVIDENCE_NOTE = (
+    "Optional field \"evidence\" (hygiene of the target project): a list of objects {\"check\", \"status\",\n"
+    "\"basis\"} — the check you ran, its status \"pass\", \"fail\" or \"skipped\", and the basis of the result.\n"
+    "Checks are unique within the list; null or an absent field means no claims. The program stores the\n"
+    "claims; the Auditor and the final acceptance evaluate them.\n"
+)
+
+
 def _final(view: dict[str, Any]) -> list[str]:
     mission = view["mission"]
     if process.is_parallel(view):
@@ -899,6 +917,13 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
     return "\n".join(lines)
 
 
+BRIDGE_CALL_RULES = (
+    "- Bridge rules: send a task in one request (relay_dispatch), wait for its result in another with a\n"
+    "  20-second timeout (longer fails though the task runs); output: relay_steps.output by task_id,\n"
+    "  read in 2400-character parts (the connector cuts the middle)."
+)
+
+
 def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     """Необязательный контекст ПК владельца (UI-PILOT-04): ни одного заданного
     поля — ни одной лишней строки, промпт байт-в-байт как раньше."""
@@ -910,7 +935,9 @@ def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     lines = ["Local PC context (for convenience):", *(f"- {label}: {value}" for label, value in shown)]
     if str(project.get("access_mode") or "").strip().casefold() == "through the bridge":
         # Ссылка и правила моста уже есть в общем разделе файлов выше — здесь не дублируем.
-        lines.append("- The optional bridge from the files section is how to reach this PC in this mode.")
+        lines.append("- Reach this PC in this mode only through the bridge from the files section.")
+        # card-12 (раздел 3 цели, п. 2): правила, которые агенты нарушали (fb-step-35, fb-step-38).
+        lines.append(BRIDGE_CALL_RULES)
         # D-029: файлы с ПК в чат едут через Google Drive; pull и окна — запасной путь.
         # card-10: вместо отсылки к документации моста — готовые короткие команды PowerShell,
         # кодировка UTF-8+BOM и лимиты моста (формулировку строки заменит card-12).
@@ -1318,7 +1345,10 @@ def _answer_section(view: dict[str, Any]) -> str:
             "Optional fields \"checks_run\" and \"checks_seconds\": \"checks_run\" is a list of strings —\n"
             "one line per check, naming the command and its outcome, not objects; \"checks_seconds\"\n"
             "is an integer number of seconds the checks took.\n"
+            + _SKILL_CANDIDATES_NOTE + _EVIDENCE_NOTE
         )
+    elif view["step"]["stage"] == process.FINAL:
+        checks_note = _EVIDENCE_NOTE
     return (
         f"{intro}"
         "«<<ЗАПОЛНИ: …>>» placeholder — it is a fixed program token, not a word to translate —\n"
@@ -1382,6 +1412,15 @@ def _attempt_focus(view: dict[str, Any]) -> str | None:
 def _remarks(title: str, remarks: list[dict[str, Any]], note: str = "") -> str:
     items = [(f"{item['id']} (attempt {item['attempt']}):", item["text"]) for item in remarks]
     return _quoted_items(title, items, note)
+
+
+def _findings(title: str, findings: list[dict[str, Any]]) -> str:
+    """Находки аудитора целиком (D-034): файл, симптом, упавшая проверка, требуемая правка."""
+    items = [(f"{item['id']} (attempt {item['attempt']}):",
+              f"file: {item['file']}\nsymptom: {item['symptom']}\n"
+              f"failing check: {item['failing_check']}\nrequired fix: {item['required_fix']}")
+             for item in findings]
+    return _quoted_items(title, items)
 
 
 def _clarifications(record: dict[str, Any], *, answered_only: bool = False) -> str:

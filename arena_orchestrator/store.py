@@ -300,13 +300,13 @@ class Store:
         slug = require_id(slug, "slug")
         skill_md = require_text(skill_md, "skill_md")
         verify_command = require_text(verify_command, "verify_command")
-        _validate_skill_md(skill_md, verify_command)
+        _validate_skill_md(skill_md, verify_command, slug)
         with self._write() as conn:
             _project(conn, project_id)
             active_count = conn.execute(
                 "SELECT COUNT(*) FROM skills WHERE project_id = ?", (project_id,)).fetchone()[0]
             if active_count >= 15:
-                raise ValidationError(f"skills: достигнуто ограничение 15 активных скиллов")
+                raise ValidationError("skills: достигнуто ограничение 15 активных скиллов")
             existing = conn.execute(
                 "SELECT slug FROM skills WHERE project_id = ? AND slug = ?", (project_id, slug)).fetchone()
             if existing:
@@ -388,17 +388,26 @@ class Store:
             _project(conn, project_id)
             return _apply_phase(conn, project_id, phase)
 
-    def phase_status(self, project_id: str) -> dict[str, Any]:
-        """Показать текущую фазу и количество миссий, привязанных к ней."""
+    def phase_status(self, project_id: str, phase_id: str | None = None) -> dict[str, Any]:
+        """Показать фазу и количество миссий, привязанных к ней.
+
+        Без ``phase_id`` — текущая фаза проекта; с ``phase_id`` — эта фаза, если
+        она принадлежит проекту (иначе ``phase`` равен None). Отчёт читает фазу
+        миссии через тот же рекорд, что и эта команда.
+        """
         with self._read() as conn:
             _project(conn, project_id)
-            row = conn.execute(
-                "SELECT * FROM phases WHERE project_id = ? AND status = 'open' ORDER BY rowid DESC LIMIT 1",
-                (project_id,)).fetchone()
-            if row is None:
+            if phase_id is not None:
+                row = conn.execute("SELECT * FROM phases WHERE id = ? AND project_id = ?",
+                                   (phase_id, project_id)).fetchone()
+            else:
                 row = conn.execute(
-                    "SELECT * FROM phases WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
+                    "SELECT * FROM phases WHERE project_id = ? AND status = 'open' ORDER BY rowid DESC LIMIT 1",
                     (project_id,)).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT * FROM phases WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
+                        (project_id,)).fetchone()
             if row is None:
                 return {"project_id": project_id, "phase": None}
             return _phase_record(conn, row)
@@ -2417,11 +2426,20 @@ def _save_skill_candidates(conn: sqlite3.Connection, project_id: str, mission_id
                  json.dumps(candidate["commands"], ensure_ascii=False), now()))
 
 
-def _validate_skill_md(skill_md: str, verify_command: str) -> None:
+def _front_matter_value(front_matter_lines: list[str], field: str) -> str:
+    """Значение поля front-matter (``field: значение``) без пробелов и кавычек по краям."""
+    for line in front_matter_lines:
+        if line.startswith(f"{field}:"):
+            return line[len(field) + 1:].strip().strip("\"'").strip()
+    return ""
+
+
+def _validate_skill_md(skill_md: str, verify_command: str, slug: str) -> None:
     """Проверить формат SKILL.md: front-matter и verify-команда (Этап 4, card-2).
 
     SKILL.md должен содержать:
-    - front-matter с полями slug, title, description (между ---)
+    - front-matter с полями slug, title, description (между ---); slug внутри
+      совпадает с аргументом --slug, title и description непусты
     - явную запись verify: <command> (начинается с 'verify:' в начале строки)
     """
     if not skill_md.strip():
@@ -2448,6 +2466,13 @@ def _validate_skill_md(skill_md: str, verify_command: str) -> None:
     missing = required_fields - found_fields
     if missing:
         raise ValidationError(f"skill_md: front-matter отсутствует обязательные поля: {', '.join(sorted(missing))}")
+    values = {field: _front_matter_value(front_matter_lines, field) for field in sorted(required_fields)}
+    if values["slug"] != slug:
+        raise ValidationError(
+            f"skill_md: slug во front-matter ({values['slug'] or 'пусто'!r}) не равен --slug ({slug!r})")
+    for field in ("title", "description"):
+        if not values[field]:
+            raise ValidationError(f"skill_md: поле {field} во front-matter пусто")
     # Явная запись verify: обязательна, непуста и должна совпадать с verify_command (finding-1).
     expected = verify_command.strip()
     if not expected:
@@ -2933,11 +2958,13 @@ def _mission_criteria(conn: sqlite3.Connection, mission_id: str) -> list[dict[st
 def _rehearsal_state(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
     """Состояние репетиции B0 для гейта ядра и промптов.
 
-    ``required`` — миссия принята по proposal v2 (есть критерии миссии);
-    ``clear`` — последняя запись ``rehearsal_result`` новее последнего
-    применённого плана и без blocked; ``stale`` — запись есть, но старше
-    последнего плана (перевыдача обнуляет прежнюю).
+    ``required`` — обычная миссия proposal v2 с критериями миссии; bootstrap-
+    миссия репетицию не требует (README, «Репетиция перед стартом»), даже если
+    у её плана есть критерии; ``clear`` — последняя запись ``rehearsal_result``
+    новее последнего применённого плана и без blocked; ``stale`` — запись есть,
+    но старше последнего плана (перевыдача обнуляет прежнюю).
     """
+    bootstrap = _mission_bootstrap(conn, mission_id)
     plan_row = conn.execute(
         "SELECT id FROM events WHERE mission_id = ?"
         " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
@@ -2946,12 +2973,13 @@ def _rehearsal_state(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any
         "SELECT id, details_json FROM events WHERE mission_id = ?"
         " AND event_type = 'rehearsal_result' ORDER BY id DESC LIMIT 1",
         (mission_id,)).fetchone()
-    required = _mission_criteria(conn, mission_id) is not None
+    required = _mission_criteria(conn, mission_id) is not None and not bootstrap
     if rehearsal_row is None:
-        return {"required": required, "clear": False, "stale": False, "blocked": []}
+        return {"required": required, "bootstrap": bootstrap, "clear": False,
+                "stale": False, "blocked": []}
     blocked = process.blocked_cards(json.loads(rehearsal_row["details_json"]).get("results") or [])
     stale = plan_row is not None and rehearsal_row["id"] <= plan_row["id"]
-    return {"required": required, "clear": not stale and not blocked,
+    return {"required": required, "bootstrap": bootstrap, "clear": not stale and not blocked,
             "stale": stale, "blocked": blocked}
 
 
@@ -3372,7 +3400,7 @@ def _replay(conn: sqlite3.Connection,
     """
     cards = json.loads(mission["cards_json"]) if mission["cards_json"] else []
     records = [{"card": card, "number": number, "total": len(cards), "remarks": [], "rejected": [],
-                "clarifications": [], "feedbacks": [],
+                "findings": [], "clarifications": [], "feedbacks": [],
                 "revisions": 0, "spec_revisions": 0, "scope_revisions": 0,
                 "accepted": None,
                 "depends_on": list(card.get("depends_on") or [])}
@@ -3487,6 +3515,9 @@ def _replay_audit(record: dict[str, Any], result: dict[str, Any], step: sqlite3.
         return
     if payload["verdict"] == "rework":
         record["rejected"].append({**result, "criteria_results": payload["criteria_results"]})
+        # D-034: находки доходят до следующего агента целиком — все поля, с номером попытки.
+        record["findings"] += [{**finding, "attempt": step["attempt"]}
+                               for finding in payload.get("blocking_findings") or []]
     else:
         record["clarifications"].append({"question": payload["clarification_question"], "answer": None})
 

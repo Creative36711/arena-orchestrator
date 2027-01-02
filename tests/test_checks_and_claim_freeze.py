@@ -318,6 +318,26 @@ class TestBlockingFindings(StrictRegimeCase):
         self.executor_result()
         self.assertEqual(self.answer()["attempt"], 2)
 
+    def test_attempt2_prompts_carry_attempt1_findings_verbatim(self):
+        # D-034: находки попытки 1 доходят до промптов Executor и Auditor попытки 2
+        # целиком — симптом, упавшая проверка и требуемая правка дословно.
+        self.start_v2()
+        self.executor_result()
+        self.apply(verdict="rework", remarks=["Дефект вывода"], blocking_findings=[FINDING])
+        self.assertEqual(self.stage(), "awaiting_executor")
+        for role, prompt in (("executor", self.store.next_prompt("proj-a")),):
+            with self.subTest(role=role):
+                self.assert_finding_verbatim(prompt)
+        self.executor_result()
+        self.assertEqual(self.answer()["attempt"], 2)
+        self.assertEqual(self.stage(), "awaiting_auditor")
+        with self.subTest(role="auditor"):
+            self.assert_finding_verbatim(self.store.next_prompt("proj-a"))
+
+    def assert_finding_verbatim(self, prompt):
+        for value in (FINDING["symptom"], FINDING["failing_check"], FINDING["required_fix"]):
+            self.assertIn(value, prompt)
+
     def test_attempt1_rework_without_findings_refused(self):
         # Findings обязательны у любого rework: без единого finding невалиден
         # уже на попытке 1 (явный пустой список поверх harness-подмешивания).

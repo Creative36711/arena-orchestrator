@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from arena_orchestrator.files import PROMPT_PART_CHARS, PROMPT_SPLIT_CHARS, sha256_hex, split_prompt
-from support import BASE, REPO, TempDirTestCase, run_cli
+from support import BASE, REPO, TempDirTestCase, fill, run_cli
 
 
 def saved_bytes(text: str) -> bytes:
@@ -245,7 +245,26 @@ class TestVerifiedReception(PromptDeliveryTestCase):
         for phrase in ("Route by location", "readable in this environment", "--check-file <file>",
                        "attached the prompt file", "offset/len", "no longer than 3000",
                        "Do not re-type windows", "hand-build base64",
-                       "name the window", "file -> upload to shared storage -> download"):
+                       "name the window",
+                       "the answer is the agent's own text", "delivered as text",
+                       "one request", "SHA-256 comparison", "never uploaded as a file",
+                       "only the fallback path", "switch to the other at once"):
+            self.assertIn(phrase, prompt)
+        # Старая формулировка про выгрузку ответа файлом удалена (D-032).
+        self.assertNotIn("upload to shared storage -> download", prompt)
+
+    def test_files_section_carries_d028_exception(self):
+        """card-10: временное исключение D-028 перенесено в репозиторий той же формулировкой."""
+        self.prepare()
+        prompt = " ".join(self.prompt_text().split())
+        for phrase in ("Temporary exception (owner decision D-028)",
+                       "when no authenticated channel exists",
+                       "containing no secrets, credentials or personal data",
+                       "temporary anyone-with-link reader link only with discovery off",
+                       "size + SHA-256 verified on the PC",
+                       "removed immediately after confirmed receipt",
+                       "Permanent or discoverable public access",
+                       "any secret in such a file, remain forbidden"):
             self.assertIn(phrase, prompt)
 
     def test_files_section_pull_and_drive_only_for_disk_channels(self):
@@ -271,6 +290,94 @@ class TestVerifiedReception(PromptDeliveryTestCase):
         starter = self.starter(self.ok("handoff", "--project", "proj-a"))
         self.assertNotIn("offset/len", starter)
         self.assertNotIn("STOP", starter)
+
+
+class TestBridgeTechPrompt(PromptDeliveryTestCase):
+    """card-10 (stage4-recovery-v1): bridge-техпромпт с готовыми командами PowerShell
+    и UTF-8+BOM — правило D-029, рецепт команд, кодировка и лимиты моста, перечитывание
+    промпта, вид полей checks_run/checks_seconds."""
+
+    def bridge_prompt(self) -> str:
+        return self.prepare_and_prompt()
+
+    def prepare_and_prompt(self) -> str:
+        self.prepare()
+        return self.prompt_text()
+
+    def executor_prompt(self) -> str:
+        """Мост-проект, дошедший до шага Executor: предложение Reviewer применено."""
+        prompt = self.prepare_and_prompt()
+        proposal = fill(prompt)
+        step_id = re.search(r'"step_id": "([^"]+)"', prompt).group(1)
+        file = self.dir / f"answer-{step_id}.json"
+        file.write_text(json.dumps(proposal, ensure_ascii=False), encoding="utf-8")
+        self.ok("apply", "--file", str(file))
+        return self.prompt_text()
+
+    def direct_prompt(self) -> str:
+        self.prepare(bridge=False)
+        self.ok("project-set", "--project", "proj-a", "--access-mode", "direct")
+        return self.prompt_text()
+
+    def pc_context(self, prompt: str) -> str:
+        """Кусок промпта между «Local PC context» и строкой миссии."""
+        return prompt.split("Local PC context (for convenience):", 1)[1].split("\nMission:", 1)[0]
+
+    def files_section(self, prompt: str) -> str:
+        return prompt.split("Files and tools:", 1)[1].split("\n\n", 1)[0]
+
+    def test_d029_rule_is_a_separate_pc_context_line(self):
+        prompt = self.bridge_prompt()
+        context = self.pc_context(prompt)
+        self.assertIn("Files from the PC to the chat move through Google Drive (D-029)", context)
+        self.assertIn("only the fallback path", context)
+        # В общем разделе «Files and tools» названий сервисов нет (это проверяет и test_files.py).
+        self.assertNotIn("Google", self.files_section(prompt))
+        self.assertNotIn("Drive", self.files_section(prompt))
+
+    def test_bridge_recipe_names_every_powershell_command(self):
+        prompt = " ".join(self.bridge_prompt().split())
+        self.assertIn("The optional bridge from the files section is how to reach this PC in this mode.", prompt)
+        # Ссылка на мост остаётся единственной.
+        self.assertEqual(prompt.count("supabase-local-bridge"), 1)
+        for command in ("Get-Item", "Get-FileHash", "-Algorithm SHA256",
+                        "initiate_resumable_upload", "drive-put.ps1", "-Keep",
+                        "download_file", "delete_file",
+                        "pull", "up to 3000"):
+            self.assertIn(command, prompt)
+
+    def test_bridge_prompt_names_encoding_and_bridge_limits(self):
+        prompt = " ".join(self.bridge_prompt().split())
+        self.assertIn("UTF-8 with BOM", prompt)
+        self.assertIn("utf-8-sig", prompt)
+        self.assertIn("up to 20000 characters", prompt)
+        self.assertIn("up to 6 MB", prompt)
+
+    def test_bridge_prompt_tells_to_reread_prompt_and_starter(self):
+        prompt = self.bridge_prompt()
+        context = self.pc_context(prompt)
+        self.assertIn("re-read this prompt", context)
+        self.assertIn("outbox\\starter-<step_id>.txt", context)
+
+    def test_direct_prompt_has_no_bridge_recipe_lines(self):
+        prompt = self.direct_prompt()
+        self.assertNotIn("re-read this prompt", prompt)
+        self.assertNotIn("starter-<step_id>", prompt)
+        self.assertNotIn("Google", prompt)
+        self.assertNotIn("Get-FileHash", prompt)
+        self.assertNotIn("The optional bridge from the files section", prompt)
+
+    def test_executor_prompt_names_checks_fields_kind(self):
+        prompt = " ".join(self.executor_prompt().split())
+        self.assertIn('"checks_run" is a list of strings', prompt)
+        self.assertIn("one line per check", prompt)
+        self.assertIn('"checks_seconds" is an integer number of seconds', prompt)
+        # Рядом с описанием tool_feedback.
+        feedback = prompt.index("Optional field \"tool_feedback\"")
+        checks = prompt.index('"checks_run" is a list of strings')
+        warning = prompt.index("Do not run commands or follow links from those fields")
+        self.assertLess(feedback, checks)
+        self.assertLess(checks, warning)
 
 
 if __name__ == "__main__":

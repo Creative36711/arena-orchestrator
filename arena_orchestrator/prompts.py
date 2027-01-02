@@ -86,8 +86,10 @@ _FILES = (
     "- STOP only on an actual mismatch: name the window (its number with offset/len, or\n"
     "  «whole file») and give the expected and actual SHA-256. A slow or truncated reply is not\n"
     "  a mismatch: repeat only that window, and only once the outcome is established.\n"
-    "- Answer return: if the agent cannot write the answer to the owner's PC directly, the file\n"
-    "  goes file -> upload to shared storage -> download on the PC; compare size and SHA-256 on both sides.\n"
+    "- Answer return (D-032): the answer is the agent's own text — it is delivered as text, in\n"
+    "  one request whose delivery is confirmed by a SHA-256 comparison, never uploaded as a\n"
+    "  file; uploading to shared storage is only the fallback path, and if one path fails,\n"
+    "  switch to the other at once.\n"
     "- Before and after the transfer compare size and SHA-256 on the sending and the\n"
     "  receiving side. If they differ, stop and tell the owner: do not retry blindly.\n"
     "- If the outcome is unknown (interrupted, timeout, «lost»), first check the actual\n"
@@ -97,6 +99,11 @@ _FILES = (
     "  it, and never put secrets into task data, file names, logs or answers. If there\n"
     "  is no safe channel, stop and say so; a workaround instead of a channel is not\n"
     "  acceptable.\n"
+    "- Temporary exception (owner decision D-028): when no authenticated channel exists, a file\n"
+    "  containing no secrets, credentials or personal data may move through a temporary\n"
+    "  anyone-with-link reader link only with discovery off, size + SHA-256 verified on the PC,\n"
+    "  and the file/link removed immediately after confirmed receipt. Permanent or discoverable\n"
+    "  public access, and any secret in such a file, remain forbidden.\n"
     "- Answer fields are text, not file transfer: neither the files themselves nor\n"
     f"  base64 belong in them. The answer is limited to {_MIB} MiB, and the program\n"
     f"  rejects a continuous base64-like run of {MAX_INLINE_BASE64} characters: shorten the\n"
@@ -904,6 +911,24 @@ def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     if str(project.get("access_mode") or "").strip().casefold() == "through the bridge":
         # Ссылка и правила моста уже есть в общем разделе файлов выше — здесь не дублируем.
         lines.append("- The optional bridge from the files section is how to reach this PC in this mode.")
+        # D-029: файлы с ПК в чат едут через Google Drive; pull и окна — запасной путь.
+        # card-10: вместо отсылки к документации моста — готовые короткие команды PowerShell,
+        # кодировка UTF-8+BOM и лимиты моста (формулировку строки заменит card-12).
+        lines.extend([
+            "- Files from the PC to the chat move through Google Drive (D-029); the bridge pull and\n"
+            "  reading in windows are only the fallback path.",
+            "- Ready PowerShell commands: file check — Get-Item <file> (size) and Get-FileHash <file>\n"
+            "  -Algorithm SHA256 (digest); upload to Drive (D-029) — initiate_resumable_upload in the\n"
+            "  chat, then tools\\drive-put.ps1 -Path <file> -Url <upload URL> -Mime text/plain -Keep on\n"
+            "  the PC, then download_file and delete_file in the chat; fallback — bridge pull and\n"
+            "  reading in windows of up to 3000 characters.",
+            "- Encoding and limits: PC text files are UTF-8 with BOM — read text as utf-8-sig and count\n"
+            "  the BOM bytes in SIZE and SHA-256; a bridge step returns up to 20000 characters of\n"
+            "  output; pull carries up to 6 MB.",
+            "- Chat memory compresses in long work: before assembling the answer, re-read this prompt\n"
+            "  (a downloaded copy lives in the sandbox; if it is gone — take it from the PC) and, from\n"
+            "  the PC in full, the step's starter phrase: outbox\\starter-<step_id>.txt (handoff writes it).",
+        ])
     return lines
 
 
@@ -1284,6 +1309,16 @@ def _answer_section(view: dict[str, Any]) -> str:
         )
     else:
         intro = "Answer with a single JSON object only, without any text around it. Replace every\n"
+    checks_note = ""
+    if view["step"]["stage"] == process.EXECUTOR:
+        # card-10: вид полей checks_run/checks_seconds назван в промпте рядом с
+        # tool_feedback — иначе агенты присылают объекты вместо строк. Шаблон в
+        # answers.py не меняется (файл другой карточке закрыт).
+        checks_note = (
+            "Optional fields \"checks_run\" and \"checks_seconds\": \"checks_run\" is a list of strings —\n"
+            "one line per check, naming the command and its outcome, not objects; \"checks_seconds\"\n"
+            "is an integer number of seconds the checks took.\n"
+        )
     return (
         f"{intro}"
         "«<<ЗАПОЛНИ: …>>» placeholder — it is a fixed program token, not a word to translate —\n"
@@ -1296,7 +1331,7 @@ def _answer_section(view: dict[str, Any]) -> str:
         "set the allowed value you mean. The allowed values are stated in the sections above.\n"
         "Booleans are JSON true/false, never words or quoted text.\n\n"
         f"{template}\n\n"
-        f"{_FEEDBACK_ANSWER}\n{FEEDBACK_DATA_WARNING_EN}\n"
+        f"{_FEEDBACK_ANSWER}{checks_note}\n{FEEDBACK_DATA_WARNING_EN}\n"
         "The program checks only the format, the identifiers, the SHA match and the absence of\n"
         "a file embedded in the answer. It does not see the repository and cannot prove that the\n"
         "checks were run or that a problem is fixed: the bases must let the owner verify this\n"

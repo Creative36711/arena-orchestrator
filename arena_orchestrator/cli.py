@@ -822,6 +822,9 @@ def _mission_rehearsal_context(store: Store, project_id: str) -> dict[str, Any] 
         executor_results = conn.execute(
             "SELECT COUNT(*) FROM events WHERE mission_id = ?"
             " AND event_type = 'executor_result_applied'", (mission_id,)).fetchone()[0]
+        executor_feedbacks = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
+            " AND event_type = 'executor_feedback_applied'", (mission_id,)).fetchone()[0]
         try:
             cards = json.loads(mission["cards_json"] or "[]")
         except (TypeError, ValueError):
@@ -832,34 +835,58 @@ def _mission_rehearsal_context(store: Store, project_id: str) -> dict[str, Any] 
         "stage": mission["stage"],
         "cards": cards if isinstance(cards, list) else [],
         "required": bool(criteria) and not bootstrap,
+        "bootstrap": bootstrap,
         "latest_rehearsal": latest,
         "rehearsal_stale": rehearsal_stale,
         "paused": bool(mission["paused"]),
         "prompts_issued": prompts_issued,
         "executor_results": executor_results,
+        "executor_feedbacks": executor_feedbacks,
     }
 
 
-def _rehearsal_missing_text() -> str:
-    return (process.rehearsal_refusal_text({"required": True, "clear": False, "stale": False,
-                                            "blocked": []})
-            + " Запишите результат ответом rehearsal_result через apply "
-              "(конверт: type, project_id, mission_id, base_sha; записи — по карточкам плана).")
+def _rehearsal_state_from_context(context: dict[str, Any]) -> dict[str, Any]:
+    """Нормализованное состояние репетиции B0 из контекста миссии.
+
+    Журнал и база — источник фактов (последняя запись, её актуальность после
+    последнего принятого плана, blocked-карточки); вывод «старт разрешён или
+    запрещён» делает единственное правило в
+    ``process.require_rehearsal_state``, а не эта оболочка.
+    """
+    latest = context.get("latest_rehearsal")
+    results = latest.get("results") if isinstance(latest, dict) else None
+    blocked = process.blocked_cards(results if isinstance(results, list) else [])
+    stale = bool(context.get("rehearsal_stale"))
+    return {
+        "required": bool(context.get("required")),
+        "bootstrap": bool(context.get("bootstrap")),
+        "clear": latest is not None and not stale and not blocked,
+        "stale": stale,
+        "blocked": blocked,
+    }
 
 
-def _require_latest_rehearsal_clear(context: dict[str, Any]) -> None:
-    """Актуальная запись репетиции обязана существовать, быть после последнего
-    принятого плана и не содержать blocked (тот же текст, что у гейта ядра)."""
-    latest = context["latest_rehearsal"]
-    if latest is None:
-        raise _StartGateRefused(_rehearsal_missing_text())
-    if context.get("rehearsal_stale"):
-        raise _StartGateRefused(process.rehearsal_refusal_text(
-            {"stale": True, "blocked": process.blocked_cards(latest.get("results") or [])}))
+def _require_latest_rehearsal_clear(context: dict[str, Any], card_id: str | None = None) -> None:
+    """Гейт B0 командной оболочки: вызывает единое правило ядра.
+
+    Актуальная запись репетиции обязана существовать, быть после последнего
+    принятого плана и не содержать blocked — то же правило и тот же текст,
+    что у гейта ядра (``process.require_rehearsal_for_start``); здесь оно лишь
+    получает состояние из журнала и переводит отказ в ``_StartGateRefused``
+    (без карантина). Работа уже начата по журналу (выдан промпт, принят
+    результат или применён feedback), если есть любое из этих следов.
+    """
+    state = _rehearsal_state_from_context(context)
+    started = bool(context.get("prompts_issued") or context.get("executor_results")
+                   or context.get("executor_feedbacks"))
     try:
-        process.require_rehearsal_clear(latest.get("results") or [])
-    except ValidationError as exc:
-        raise _StartGateRefused(str(exc)) from exc
+        process.require_rehearsal_state(state, started=started, card_id=card_id)
+    except process.StartRefused as exc:
+        text = str(exc)
+        if context.get("latest_rehearsal") is None:
+            text += (" Запишите результат ответом rehearsal_result через apply "
+                     "(конверт: type, project_id, mission_id, base_sha; записи — по карточкам плана).")
+        raise _StartGateRefused(text) from exc
 
 
 def _require_rehearsal_before_start(store: Store, project_id: str) -> None:
@@ -873,10 +900,10 @@ def _require_rehearsal_before_start(store: Store, project_id: str) -> None:
     запрещают выдачу.
     """
     context = _mission_rehearsal_context(store, project_id)
-    if context is None or not context["required"] or not context["cards"]:
+    if context is None or not context["cards"]:
         return
-    if context["prompts_issued"]:
-        return
+    # Дальше решает единое правило ядра: репетиция не требуется bootstrap-
+    # миссии и уже стартовавшей миссии, иначе нужна актуальная чистая запись.
     _require_latest_rehearsal_clear(context)
 
 
@@ -930,32 +957,29 @@ def _require_rehearsal_before_first_result(store: Store, payload: Any) -> None:
     означает, что миссия уже стартовала, и гейт её больше не держит. Иначе
     миссия с промптом, выданным прежней версией базы, застревает: Store
     результат принимает, cli отклоняет, записать репетицию уже нельзя.
+
+    Само правило запрета живёт в одном месте — ``process.require_rehearsal_state``
+    (его же зовёт гейт ядра ``process.require_rehearsal_for_start``); эта
+    функция только находит миссию ответа и передаёт ей состояние из журнала.
     """
     if not isinstance(payload, dict) or payload.get("type") != "executor_result":
         return
     project_id = payload.get("project_id") if isinstance(payload.get("project_id"), str) else None
     mission_id = payload.get("mission_id") if isinstance(payload.get("mission_id"), str) else None
     step_id = payload.get("step_id") if isinstance(payload.get("step_id"), str) else None
-    with store._read() as conn:
-        if step_id:
+    if step_id:
+        with store._read() as conn:
             row = conn.execute(
                 "SELECT project_id, mission_id FROM steps WHERE id = ?", (step_id,)).fetchone()
-            if row is not None:
-                project_id, mission_id = row["project_id"], row["mission_id"]
-        if project_id is None or mission_id is None:
-            return
-        accepted = conn.execute(
-            "SELECT COUNT(*) FROM events WHERE mission_id = ?"
-            " AND event_type = 'executor_result_applied'", (mission_id,)).fetchone()[0]
-        if accepted:
-            return
+        if row is not None:
+            project_id, mission_id = row["project_id"], row["mission_id"]
+    if project_id is None or mission_id is None:
+        return
     context = _mission_rehearsal_context(store, project_id)
-    if context is None or context["mission_id"] != mission_id or not context["required"]:
+    if context is None or context["mission_id"] != mission_id:
         return
-    if context["prompts_issued"]:
-        # Промпт уже выдан — миссия стартовала (ядро решает так же); гейт не держит.
-        return
-    _require_latest_rehearsal_clear(context)
+    card_id = payload.get("card_id") if isinstance(payload.get("card_id"), str) else None
+    _require_latest_rehearsal_clear(context, card_id=card_id)
 
 
 def _record_rehearsal_result(store: Store, payload: Any) -> dict[str, Any]:

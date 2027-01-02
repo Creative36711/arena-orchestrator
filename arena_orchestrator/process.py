@@ -575,7 +575,11 @@ REHEARSAL_ORDER = (
 
 def blocked_cards(results: list[dict[str, Any]]) -> list[str]:
     """Карточки со статусом blocked в записи репетиции B0."""
-    return [item["card_id"] for item in results if item.get("status") == "blocked"]
+    blocked = []
+    for item in results or []:
+        if isinstance(item, dict) and item.get("status") == "blocked":
+            blocked.append(str(item.get("card_id") or "?"))
+    return blocked
 
 
 def execution_started(view: dict[str, Any]) -> bool:
@@ -620,6 +624,27 @@ def require_rehearsal_clear(results: list[dict[str, Any]], card_id: str | None =
         raise ValidationError(rehearsal_refusal_text({"blocked": blocked}, card_id))
 
 
+def require_rehearsal_state(rehearsal: dict[str, Any], *, started: bool = False,
+                            card_id: str | None = None) -> None:
+    """Единое правило гейта B0 по нормализованному состоянию репетиции.
+
+    Репетиция требуется только обычной миссии proposal v2 (README, раздел
+    «Репетиция перед стартом»): bootstrap-миссия от неё свободна, даже если у
+    последнего плана есть критерии, — записать репетицию bootstrap-миссии
+    нельзя, и требовать её означало бы тупик. Пока работа миссии не началась
+    (``started`` — выданный промпт, принятый результат или след исполнения),
+    старт разрешает только актуальная чистая запись: ``required`` истинно,
+    ``clear`` истинно (запись после последнего принятого плана и без blocked).
+    Это единственное место правила: ядро зовёт его из view миссии, командная
+    оболочка — из журнала событий, с тем же текстом отказа.
+    """
+    if rehearsal.get("bootstrap"):
+        return
+    if not rehearsal.get("required") or rehearsal.get("clear") or started:
+        return
+    raise StartRefused(rehearsal_refusal_text(rehearsal, card_id))
+
+
 def require_rehearsal_for_start(view: dict[str, Any], card_id: str) -> None:
     """Гейт старта B0 в ядре: до старта обычная миссия v2 требует чистой репетиции.
 
@@ -628,11 +653,14 @@ def require_rehearsal_for_start(view: dict[str, Any], card_id: str) -> None:
     принимается только при актуальной (после последнего принятого плана)
     записи без blocked. Если старт уже начался (промпт выдан прежней версией
     или есть настоящий результат), гейт не применяется — миссия не застревает.
+    Bootstrap-миссия освобождена здесь же, по флагу миссии во view: её
+    состояние в базе (``_rehearsal_state``) пока может требовать репетицию и
+    при критериях, но гейт по README её не требует.
     """
     rehearsal = view.get("rehearsal") or {}
-    if not rehearsal.get("required") or rehearsal.get("clear") or execution_started(view):
-        return
-    raise StartRefused(rehearsal_refusal_text(rehearsal, card_id))
+    mission = view.get("mission") or {}
+    state = {**rehearsal, "bootstrap": bool(mission.get("bootstrap"))}
+    require_rehearsal_state(state, started=execution_started(view), card_id=card_id)
 
 
 def _require_reproposal_allowed(view: dict[str, Any]) -> None:

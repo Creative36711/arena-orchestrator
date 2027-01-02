@@ -22,8 +22,9 @@ import json
 import sqlite3
 import unittest
 from contextlib import closing
+from unittest import mock
 
-from arena_orchestrator import process
+from arena_orchestrator import cli, process
 from arena_orchestrator.errors import ValidationError
 from arena_orchestrator.process import StartRefused
 from support import BASE, REPO, StoreTestCase, card, fill, run_cli, template_of
@@ -354,6 +355,36 @@ class B0FeedbackBranchTests(B0GateCase):
         # Отказ шаг не закрыл и бюджет не потратил: чистая scope-ревизия проходит.
         widened = {**current, "allowed_paths": [PATH_A, PATH_B, PATH_C]}
         self.assertTrue(self.revise(widened)["applied"])
+
+
+class ReceiptPublishRaceTests(StoreTestCase):
+    """CI после card-8: параллельные apply одного ответа на Windows.
+
+    Подбор имени квитанции в ``_publish_applied_receipt`` не атомарен с
+    публикацией: проигравший гонку процесс получал отказ уже после успешной
+    приёмки дубля. Повтор с новым именем обязан переживать занятое имя и
+    чужой файл не затирать.
+    """
+
+    def test_receipt_name_race_retries_with_next_candidate(self):
+        source = self.dir / "same.json"
+        source.write_text("{}\n", encoding="utf-8")
+        original_save = cli._save
+        occupied = self.db.absolute().parent / "applied" / "same.result.json"
+
+        def racing_save(text, name, *, prefix="prompt"):
+            if not occupied.exists():
+                occupied.write_text("чужая квитанция\n", encoding="utf-8")
+            return original_save(text, name, prefix=prefix)
+
+        with mock.patch.object(cli, "_save", side_effect=racing_save):
+            candidate = cli._publish_applied_receipt(
+                self.store, source, {"applied": True, "duplicate": True})
+
+        self.assertEqual(candidate.name, "same-2.result.json")
+        self.assertEqual(occupied.read_text(encoding="utf-8"), "чужая квитанция\n")
+        self.assertIn('"duplicate": true',
+                      candidate.read_text(encoding="utf-8-sig"))
 
 
 if __name__ == "__main__":

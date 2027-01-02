@@ -1548,12 +1548,29 @@ def _publish_applied_receipt(store: Store, source: Path | None, result: Any,
     else:
         destination = None
         stem = Path(name).stem
+    # Подбор свободного имени обязан пережить гонку параллельных apply:
+    # проверка exists() и публикация _save не атомарны, и проигравший гонку
+    # процесс (дубль того же ответа) иначе получал отказ rc=2 уже после
+    # успешной приёмки — это и падало на Windows в competing-процессах.
+    data = json.dumps(result, ensure_ascii=False, indent=2)
     candidate = applied / f"{stem}.result.json"
     counter = 2
-    while candidate.exists():
-        candidate = applied / f"{stem}-{counter}.result.json"
-        counter += 1
-    _save(json.dumps(result, ensure_ascii=False, indent=2), str(candidate), prefix="result")
+    for _attempt in range(100):
+        while candidate.exists():
+            candidate = applied / f"{stem}-{counter}.result.json"
+            counter += 1
+        try:
+            _save(data, str(candidate), prefix="result")
+            break
+        except ValidationError:
+            if not candidate.exists():
+                raise
+            candidate = applied / f"{stem}-{counter}.result.json"
+            counter += 1
+    else:
+        raise ValidationError(
+            f"Не удалось подобрать свободное имя квитанции для {name}: "
+            "параллельные процессы заняли все кандидаты.")
     if destination is not None:
         _move_without_overwrite(source, destination)
     return candidate

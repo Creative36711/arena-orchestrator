@@ -317,8 +317,10 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 если она задана, иначе предлагаемое `AO-<ROLE>-<номер>`), готовую стартовую фразу из двух
 строк и путь к файлу. Для `through the bridge` стартовая фраза также содержит ссылку на
 мост https://github.com/Creative36711/supabase-local-bridge, имя ПК (если оно задано) и
-подсказку прочитать инструкции моста и открыть файл из `outbox` на ПК через мост. Для
-`direct` карточка остаётся прежней. Владельцу больше ничего делать не нужно: агент сам
+подсказку прочитать инструкции моста и открыть файл из `outbox` на ПК через мост, команду доставки ответа и копию фразы в
+`outbox/starter-<step_id>.txt`. Для
+`direct` карточка остаётся прежней. При коррекции шага карточка другая: тот же чат и
+`outbox/correction-<step_id>-<n>.txt` с SIZE и SHA-256. Владельцу больше ничего делать не нужно: агент сам
 заберёт промпт из файла. Существующий файл не перезаписывается молча: совпадение по
 содержимому переиспользуется, отличие — явный отказ. Базу `handoff` меняет ровно
 одной записью о выдаче: первая выдача промпта Executor (командой `prompt` или
@@ -357,7 +359,8 @@ python -m arena_orchestrator handoff  # короткая карточка вла
 `project-show`, `new-mission`, `next-mission`, `prompt`, `apply`, `validate`, `handoff`, `watch`, `pause`, `resume`, `stop`,
 `status`, `inventory`, `history`, `issue-type`, `issue-explain`, `feedback-list`, `feedback-show`,
 `feedback-triage`, `feedback-export`, `label-set`, `label-show`, `phase-create`, `phase-status`,
-`phase-gate-status`, `phase-close`.
+`phase-gate-status`, `phase-close`, `role-add`, `role-list`, `skills-inbox`, `skill-promote`,
+`skills-list`, `report`.
 Подробности — `--help`, в том числе после имени команды.
 
 `phase-create --project <id> --file <JSON>` создаёт открытую фазу. Файл может быть списком гейтов

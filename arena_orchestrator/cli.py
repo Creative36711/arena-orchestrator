@@ -503,11 +503,21 @@ def _run(args: argparse.Namespace) -> Any:
     return result if args.out is None else _save(_as_text(result), args.out)
 
 
+BRIDGE_MODE = "through the bridge"
+BRIDGE_URL = "https://github.com/Creative36711/supabase-local-bridge"
+ENGINE_DIR = Path(__file__).resolve().parents[1]
+CHAT_RULE = ("У каждого шага — новый чистый чат у Executor, Auditor и Reviewer; старый чат годится, "
+             "только если в нём уже начат этот же шаг.")
+
+
 def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
     """Карточка владельцу и файл полного промпта в outbox рядом с базой.
 
     Файл не перезаписывается молча: совпадение по содержимому переиспользуется
-    (повторный показ карточки), любое другое содержимое — явный отказ.
+    (повторный показ карточки), любое другое содержимое — явный отказ. Стартовая
+    фраза bridge-режима сохраняется рядом файлом ``starter-<step_id>.txt`` и
+    обновляется при каждом handoff. Если по шагу выдана коррекция, карточка
+    указывает на её файл (D-019, A2).
     """
     project_id = store.get_selected_project_id() if args.project is None else args.project
     if project_id is None:
@@ -536,13 +546,20 @@ def _handoff(store: Store, args: argparse.Namespace, db_path: Path) -> str:
         if existing != saved:
             raise ValidationError(
                 f"Файл {target} уже существует и не совпадает с промптом этого шага: он не будет "
-                "перезаписан. Переименуйте или удалите его вручную и повторите handoff."
-            )
+                "перезаписан. Переименуйте или удалите его вручную и повторите handoff.")
         reused = True
     else:
         warning = _save(data["prompt"], str(target), prefix="prompt").get("warning", "")
     split = _split_prompt_file(data, outbox, target, saved, digest)
-    return _handoff_card(data, target, reused=reused, warning=warning, size=size, sha256=digest, split=split)
+    db = db_path.absolute()
+    correction = _last_correction(store, data["step_id"])
+    if correction is not None:
+        return _correction_card(data, outbox, correction, db=db)
+    starter = _starter_phrase(data, target, size=size, sha256=digest, db=db)
+    if _access(data) == BRIDGE_MODE:
+        _write_starter(_starter_path(target, data), starter)
+    return _handoff_card(data, target, reused=reused, warning=warning, size=size, sha256=digest,
+                         split=split, starter=starter, db=db)
 
 
 def _split_prompt_file(data: dict[str, Any], outbox: Path, target: Path, whole: bytes, whole_sha: str) -> dict[str, Any] | None:
@@ -578,18 +595,147 @@ def _split_prompt_file(data: dict[str, Any], outbox: Path, target: Path, whole: 
     return {"count": len(parts), "manifest": manifest_name}
 
 
-def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str,
-                  size: int, sha256: str, split: dict[str, Any] | None = None) -> str:
-    """Короткая карточка для владельца — не технический промпт."""
-    is_direct = str(data.get("access_mode") or "").strip().casefold() == "direct"
+def _last_correction(store: Store, step_id: str) -> dict[str, Any] | None:
+    """Последнее событие correction_issued открытого шага или ``None``."""
+    with store._read() as conn:
+        ids = _correction_ids(conn, step_id)
+        if not ids:
+            return None
+        row = conn.execute("SELECT details_json FROM events WHERE id = ?", (ids[-1],)).fetchone()
+    try:
+        details = json.loads(row["details_json"])
+    except (TypeError, ValueError):
+        return None
+    return details if isinstance(details, dict) else None
+
+
+def _write_starter(path: Path, text: str) -> None:
+    """Копия стартовой фразы для перечитывания агентом; файл обновляется при каждом handoff."""
+    try:
+        path.write_bytes(_saved_bytes(text))
+    except OSError as exc:
+        raise ValidationError(f"Не удалось записать стартовую фразу {path}: {exc.strerror or exc}.") from exc
+
+
+def _access(data: dict[str, Any]) -> str:
+    return str(data.get("access_mode") or "").strip().casefold()
+
+
+def _starter_path(target: Path, data: dict[str, Any]) -> Path:
+    return target.with_name(f"starter-{data['step_id']}.txt")
+
+
+def _literal(text: str) -> str:
+    """Литерал в одинарных кавычках: апостроф удваивается (PowerShell и SQL одинаково)."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _delivery_sentence(data: dict[str, Any], *, db: Path, answer: Path) -> str:
+    """Доставка ответа через мост: готовый запрос execute_query в одну строку и правила приёмки."""
+    step = data["step_id"]
+    host = data.get("host_name") or "<имя ПК из relay_computers>"
+    code = ("$env:PYTHONUTF8=1; $env:PYTHONPATH=" + _literal(ENGINE_DIR.as_posix()) + "; "
+            "python -m arena_orchestrator --db " + _literal(db.as_posix())
+            + " validate --file " + _literal(answer.as_posix()) + "; $LASTEXITCODE")
+    sql = ("with a(s, h) as (values ($ans$<весь текст файла>$ans$::text, '<SHA-256 файла>')), "
+           "b(t) as (select v from a, lateral (values (s), (s || chr(10))) as x(v) "
+           "where encode(sha256(convert_to(v, 'UTF8')), 'hex') = h limit 1) "
+           "select coalesce((select d.id::text from b, lateral relay_dispatch(p_steps := "
+           "jsonb_build_array(jsonb_build_object('action', 'file', 'path', " + _literal(answer.as_posix())
+           + ", 'content', b.t), jsonb_build_object('action', 'ps', 'code', " + _literal(code)
+           + ")), p_host := " + _literal(host) + ", p_title := " + _literal(f"{step}: ответ")
+           + ", p_created_by := 'arena-agent') as d), (select 'SHA не совпал, дошло байт: ' "
+           "|| octet_length(convert_to(s, 'UTF8')) from a)) as result;")
+    text = ("Доставь ответ одним вызовом execute_query коннектора Supabase, в одну строку: в запросе "
+            "меняются только текст ответа и его SHA-256, сам ответ собирай из шаблона JSON в конце промпта, "
+            "не по памяти: " + sql + " "
+            "Работа закончена только когда validate на ПК ответил OK и 0; запись в relay_blobs доставкой "
+            "не считается. Если не прошло со второго раза или путь отказал — сразу запасной путь: ответ через "
+            "Google Drive (D-028), копию удалить через delete_file; не жди владельца. В последнем сообщении в чат "
+            "дай владельцу 3–5 строк для человека, который не читает код: без имён функций, полей и файлов, без JSON.")
+    if data["role"] == "executor":
+        text += (" Ответ отправь сразу после push, CI жди уже после отправки: новое падение исправь и отправь "
+                 "ответ заново той же командой. После долгой паузы песочница собирается заново (HEAD на main, "
+                 "правки незакоммичены): продолжай через git fetch origin, затем git reset <твой последний коммит "
+                 "в origin, а если его нет — база карточки>, без --hard.")
+    return text
+
+
+def _check_line(answer: Path, db: Path) -> str:
+    return (f"Проверка ответа: python -m arena_orchestrator --db \"{db}\" validate --file \"{answer}\" — "
+            "OK и код 0 значит, что ответ принят по форме.")
+
+
+def _starter_phrase(data: dict[str, Any], target: Path, *, size: int, sha256: str, db: Path) -> str:
+    """Стартовая фраза одной строкой: для direct — прежняя короткая, для остальных — с маршрутами."""
     role = data["role"].capitalize()
-    if data["session_label"]:
-        chat = (f"Чат: «{data['session_label']}» — переиспользуйте чат с этой меткой "
-                "или создайте новый чат с этим названием.")
-    else:
-        suggested = f"AO-{data['role'].upper()}-{data['step_number']:02d}"
-        chat = (f"Чат: назовите новый чат «{suggested}» "
+    access = _access(data)
+    bridge = access == BRIDGE_MODE
+    answer = _inbox_of(target) / answer_file_name(data["step_id"])
+    starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. "
+               f"Открой файл «{target}» — там полный технический промпт для тебя.")
+    if bridge:
+        pc = f"ПК «{data['host_name']}»" if data.get("host_name") else "ПК владельца"
+        starter += (
+            f" Доступ к {pc} — через мост {BRIDGE_URL}. "
+            "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
+            "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
+            f" Эту фразу и промпт перечитай перед сборкой ответа: фраза сохранена в файле "
+            f"«{_starter_path(target, data)}». Скачанный промпт храни вне папки репозитория.")
+    if access != "direct":
+        routes = ["0) файл прикреплён владельцем к чату — читай вложение и сверяй;",
+                  "1) файл напрямую на этой машине — читай его и проверяй --check-file здесь;"]
+        if bridge:
+            routes.append(
+                "2) через мост: сначала Google Drive .txt (если коннектор Drive подключён): "
+                "google_drive.initiate_resumable_upload с parent_id null; мост-шаг ps: "
+                f"& (Join-Path $RelayRoot 'tools/drive-put.ps1') -Path {_literal(target.as_posix())} "
+                "-Url '<URL загрузки>' -Mime 'text/plain' -Keep; google_drive.download_file по drive=<id> "
+                "из вывода, сверка SIZE и SHA256, затем delete_file; «загрузка не завершилась» — сначала "
+                "найди файл по имени в Drive, он мог дойти целиком; без Drive — --check-file для целого "
+                "файла на ПК, затем окна offset/len не длиннее 3000 с проверкой суммы каждого окна;")
+        routes.append("3) мост pull (до 6 МБ), части по manifest.json — только если канал кладёт файл "
+                      "на диск без участия модели.")
+        starter += (
+            f" Контроль файла промпта: SIZE={size}, SHA256={sha256}. "
+            "Не собирай промпт из вывода команд (ps/relay_tasks обрезаются). "
+            "Маршруты чтения по приоритету, каждый с проверкой SIZE/SHA256: " + " ".join(routes) + " "
+            "Проверка: python -m arena_orchestrator prompt --check-file <файл> --size <N> --sha256 <hex> "
+            "(или --manifest <файл>) — до выполнения промпта. "
+            "Окна не перепечатывай в файлы и не собирай base64 вручную. "
+            "STOP только при фактическом несовпадении: назови номер окна (или «целый файл») и ожидаемый "
+            "и фактический SHA256; усечённый промпт не выполняй.")
+        if bridge:
+            starter += " " + _delivery_sentence(data, db=db, answer=answer)
+        starter += " " + CHAT_RULE
+    return starter
+
+
+def _inbox_of(target: Path) -> Path:
+    return target.parent.with_name("inbox")
+
+
+def _chat_line(data: dict[str, Any], *, is_direct: bool) -> str:
+    label = data["session_label"]
+    suggested = f"AO-{data['role'].upper()}-{data['step_number']:02d}"
+    if is_direct:  # прежний текст для direct сохраняется дословно
+        if label:
+            return f"Чат: «{label}» — переиспользуйте чат с этой меткой или создайте новый чат с этим названием."
+        return (f"Чат: назовите новый чат «{suggested}» "
                 "(или переиспользуйте чат с таким названием, если он уже есть).")
+    if label:
+        return (f"Чат: «{label}» — переиспользуйте чат с этой меткой, только если в нём уже начат этот же шаг; "
+                "иначе создайте новый чат с этим названием.")
+    return (f"Чат: назовите новый чат «{suggested}» "
+            "(или переиспользуйте чат с таким названием, только если в нём уже начат этот же шаг).")
+
+
+def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: str,
+                  size: int, sha256: str, split: dict[str, Any] | None = None,
+                  starter: str, db: Path) -> str:
+    """Короткая карточка для владельца — не технический промпт."""
+    is_direct = _access(data) == "direct"
+    role = data["role"].capitalize()
     lines = [
         f"Агент: {role} (этап {data['stage']})",
         f"Проект: {data['project_name']} ({data['project_id']}); миссия: {data['mission_id']}",
@@ -608,38 +754,8 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
             lines.append(
                 f"Промпт длиннее {PROMPT_SPLIT_CHARS} символов: разрезан на {split['count']} частей; "
                 f"манифест: {split['manifest']}")
-    starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. "
-               f"Открой файл «{target}» — там полный технический промпт для тебя.")
-    if str(data.get("access_mode") or "").strip().casefold() == "through the bridge":
-        pc = f"ПК «{data['host_name']}»" if data.get("host_name") else "ПК владельца"
-        starter += (
-            f" Доступ к {pc} — через мост https://github.com/Creative36711/supabase-local-bridge. "
-            "Перед первым использованием прочитай README.md и AGENTS.md моста, затем через мост "
-            "открой указанный файл промпта из outbox на ПК. Если мост недоступен, скажи об этом прямо."
-        )
-    if not is_direct:
-        bridge_mode = str(data.get("access_mode") or "").strip().casefold() == "through the bridge"
-        routes = ["0) файл прикреплён владельцем к чату — читай вложение и сверяй;",
-                  "1) файл напрямую на этой машине — читай его и проверяй --check-file здесь;"]
-        if bridge_mode:
-            routes.append("2) через мост: сначала --check-file для целого файла на ПК, затем окна "
-                          "offset/len не длиннее 3000 с проверкой суммы каждого окна;")
-        routes.append("3) мост pull (до 6 МБ), Drive .txt, части по manifest.json — только если канал "
-                      "кладёт файл на диск без участия модели.")
-        starter += (
-            f" Контроль файла промпта: SIZE={size}, SHA256={sha256}. "
-            "Не собирай промпт из вывода команд (ps/relay_tasks обрезаются). "
-            "Маршруты чтения по приоритету, каждый с проверкой SIZE/SHA256: "
-            + " ".join(routes) + " "
-            "Проверка: python -m arena_orchestrator prompt --check-file <файл> --size <N> --sha256 <hex> "
-            "(или --manifest <файл>) — до выполнения промпта. "
-            "Окна не перепечатывай в файлы и не собирай base64 вручную. "
-            "STOP только при фактическом несовпадении: назови номер окна (или «целый файл») и ожидаемый "
-            "и фактический SHA256; усечённый промпт не выполняй. "
-            "У Auditor и Reviewer — новый чистый чат на каждый шаг."
-        )
     lines += [
-        chat,
+        _chat_line(data, is_direct=is_direct),
         "Стартовая фраза для чата:",
         starter,
     ]
@@ -652,15 +768,65 @@ def _handoff_card(data: dict[str, Any], target: Path, *, reused: bool, warning: 
     # Direct сохраняет прежнюю карточку дословно; остальным режимам нужен путь
     # для ответа, вычисленный от уже созданного файла промпта. Ожидаемый файл
     # ответа (D-010) печатается сразу за путём техпромпта в outbox.
-    if str(data.get("access_mode") or "").strip().casefold() != "direct":
-        inbox = target.parent.with_name("inbox")
-        lines.append(f"Ожидаемый файл ответа: {inbox / answer_file_name(data['step_id'])}")
+    if not is_direct:
+        inbox = _inbox_of(target)
+        answer = inbox / answer_file_name(data["step_id"])
+        lines.append(f"Ожидаемый файл ответа: {answer}")
         lines.append(f"Inbox для JSON-ответов: {inbox}")
+        if _access(data) != BRIDGE_MODE:  # в bridge-режиме проверка уже внутри команды доставки
+            lines.append(_check_line(answer, db))
     lines.append("Больше ничего делать не нужно: агент сам заберёт промпт из этого файла.")
     if reused:
         lines.append("Файл техпромпта уже создан раньше с этим же содержимым и не перезаписывался.")
     if warning:
         lines.append(warning)
+    return "\n".join(lines)
+
+
+def _correction_card(data: dict[str, Any], outbox: Path, details: dict[str, Any], *, db: Path) -> str:
+    """Карточка вместо обычной, если по открытому шагу выдана коррекция (D-019, A2).
+
+    Исправленный ответ ещё не принят: тот же чат, новый не создавать; номер
+    коррекции; фраза с путём к файлу коррекции и его SIZE и SHA256.
+    """
+    name = str(details.get("correction_file") or "")
+    number = details.get("correction_number")
+    maximum = details.get("max_corrections")
+    path = outbox / name
+    try:
+        payload = path.read_bytes()
+    except OSError as exc:
+        raise ValidationError(
+            f"Файл коррекции {path} не читается: {exc.strerror or exc}. Восстановите его и повторите handoff.") from exc
+    size, digest = len(payload), sha256_hex(payload)
+    role = data["role"].capitalize()
+    access = _access(data)
+    bridge = access == BRIDGE_MODE
+    answer = _inbox_of(path) / answer_file_name(data["step_id"])
+    starter = (f"Ты — {role} у оркестратора, шаг {data['step_id']}. Твой ответ не принят по форме: открой файл "
+               f"«{path}» — там коррекция {number} из {maximum} и первая ошибка. Контроль файла коррекции: "
+               f"SIZE={size} байт, SHA256={digest}. Исправь ответ только по ней и верни один JSON-объект.")
+    if bridge:
+        pc = f"ПК «{data['host_name']}»" if data.get("host_name") else "ПК владельца"
+        starter += (f" Файл на {pc}: доступ через мост {BRIDGE_URL} (перед первым использованием прочитай "
+                    "README.md и AGENTS.md моста). " + _delivery_sentence(data, db=db, answer=answer))
+    lines = [
+        f"Агент: {role} (этап {data['stage']})",
+        f"Проект: {data['project_name']} ({data['project_id']}); миссия: {data['mission_id']}",
+        f"Шаг: {data['step_id']}",
+        "Чат: тот же чат, в котором уже работает этот шаг, — новый не создавать.",
+        f"Коррекция ответа: {number} из {maximum}; исправленный ответ ещё не принят.",
+        "Стартовая фраза для чата:",
+        starter,
+        "Выполни исправление точно и верни один JSON-объект ответа.",
+        f"Файл коррекции: {path}",
+        f"Контроль файла коррекции: SIZE={size} байт; SHA256={digest}",
+    ]
+    if access != "direct":
+        lines.append(f"Ожидаемый файл ответа: {answer}")
+        lines.append(f"Inbox для JSON-ответов: {_inbox_of(path)}")
+        if not bridge:
+            lines.append(_check_line(answer, db))
     return "\n".join(lines)
 
 

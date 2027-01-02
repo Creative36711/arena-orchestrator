@@ -617,13 +617,6 @@ def rehearsal_refusal_text(rehearsal: dict[str, Any], card_id: str | None = None
             "либо миссию останавливают командой stop.")
 
 
-def require_rehearsal_clear(results: list[dict[str, Any]], card_id: str | None = None) -> None:
-    """Любой blocked в записи репетиции запрещает старт миссии (B0, критерий 3)."""
-    blocked = blocked_cards(results)
-    if blocked:
-        raise ValidationError(rehearsal_refusal_text({"blocked": blocked}, card_id))
-
-
 def require_rehearsal_state(rehearsal: dict[str, Any], *, started: bool = False,
                             card_id: str | None = None) -> None:
     """Единое правило гейта B0 по нормализованному состоянию репетиции.

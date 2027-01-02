@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from arena_orchestrator.files import PROMPT_PART_CHARS
-from support import BASE, REPO, TempDirTestCase, run_cli
+from support import BASE, REPO, TempDirTestCase, fill, run_cli
 
 
 class TestHandoffInbox(TempDirTestCase):
@@ -100,6 +100,142 @@ class TestHandoffInbox(TempDirTestCase):
         self.assert_inbox_derived_from_prompt(card)
         self.assertIn("https://github.com/Creative36711/supabase-local-bridge", card)
         self.assertIn("DESKTOP-TEST1", card)
+
+
+class TestBridgeRecipe(TempDirTestCase):
+    """card-9 (stage4-recovery-v1): рецепт доставки в стартовой фразе, карточка коррекции, starter-файл."""
+
+    def ok(self, *args):
+        result = run_cli(self.db, *args)
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr)
+        return result.stdout
+
+    def prepare(self, access="through the bridge", host="DESKTOP-TEST1"):
+        self.ok("init")
+        self.ok("project-create", "--name", "Проект", "--repo", REPO, "--id", "proj-a")
+        self.ok("project-set", "--project", "proj-a", "--access-mode", access, "--host-name", host)
+        self.ok("new-mission", "--project", "proj-a", "--goal", "Приветствие", "--base-sha", BASE,
+                "--id", "mission-a")
+
+    def open_executor(self):
+        """Ответить на предложение Reviewer: открытый шаг становится Executor."""
+        proposal = fill(self.ok("prompt", "--project", "proj-a"))
+        path = self.dir / f"answer-{proposal['step_id']}.json"
+        path.write_text(json.dumps(proposal, ensure_ascii=False), encoding="utf-8")
+        self.ok("apply", "--file", str(path))
+
+    def card(self):
+        return self.ok("handoff", "--project", "proj-a")
+
+    def starter(self, card):
+        return card.split("Стартовая фраза для чата:\n", 1)[1].split("\nВыполни его точно", 1)[0]
+
+    def step_of(self, card):
+        return re.search(r"Шаг: (\S+)", card).group(1)
+
+    def outbox(self):
+        return self.db.absolute().parent / "outbox"
+
+    def test_starter_is_one_line_and_names_its_file(self):
+        self.prepare()
+        card = self.card()
+        starter = self.starter(card)
+        self.assertNotIn("\n", starter)
+        saved = self.outbox() / f"starter-{self.step_of(card)}.txt"
+        self.assertIn(f"«{saved}»", starter)
+        self.assertEqual(saved.read_bytes().decode("utf-8-sig").strip(), starter)
+        # Повтор того же шага обновляет файл и не падает.
+        saved.write_text("старое", encoding="utf-8")
+        again = self.card()
+        self.assertEqual(self.starter(again), starter)
+        self.assertEqual(saved.read_bytes().decode("utf-8-sig").strip(), starter)
+
+    def test_delivery_command_is_one_line_with_real_paths(self):
+        self.db = self.dir / "it's" / "base.db"  # апостроф в пути удваивается
+        self.prepare()
+        card = self.card()
+        starter = self.starter(card)
+        step_id = self.step_of(card)
+        answer = self.db.absolute().parent / "inbox" / f"answer-{step_id}.json"
+        self.assertIn("with a(s, h) as (values ($ans$<весь текст файла>$ans$::text, '<SHA-256 файла>'))", starter)
+        self.assertIn("'path', '" + answer.as_posix().replace("'", "''") + "'", starter)
+        self.assertIn("p_host := 'DESKTOP-TEST1'", starter)
+        self.assertIn(f"p_title := '{step_id}: ответ'", starter)
+        self.assertIn("validate --file", starter)
+        self.assertIn("it''''s", starter)  # путь с апострофом: PowerShell и SQL, каждый удвоил
+        self.assertIn("$LASTEXITCODE", starter)
+        self.assertIn("OK и 0", starter)
+        self.assertIn("relay_blobs", starter)
+        self.assertIn("запасной путь", starter)
+        self.assertIn("не жди владельца", starter)
+        self.assertIn("3–5 строк", starter)
+        self.assertNotIn("operator", starter)  # помощник из примечания в репозиторий не входит
+
+    def test_executor_rules_only_for_executor(self):
+        self.prepare()
+        self.open_executor()
+        executor = self.starter(self.card())
+        self.assertIn("сразу после push", executor)
+        self.assertIn("git fetch origin", executor)
+        self.assertIn("без --hard", executor)
+        reviewer_dir = self.dir / "reviewer"
+        reviewer_dir.mkdir()
+        self.db = reviewer_dir / "base.db"
+        self.prepare()
+        reviewer = self.starter(self.card())
+        self.assertNotIn("сразу после push", reviewer)
+        self.assertIn("validate --file", reviewer)
+
+    def test_drive_route_comes_first_inside_bridge_route_two(self):
+        self.prepare()
+        starter = " ".join(self.starter(self.card()).split())
+        drive = starter.index("Google Drive .txt")
+        self.assertLess(starter.index("2) через мост"), drive)
+        self.assertLess(drive, starter.index("3) мост pull"))
+        for phrase in ("google_drive.initiate_resumable_upload", "parent_id null", "drive-put.ps1",
+                       "-Keep", "download_file", "delete_file", "загрузка не завершилась",
+                       "--check-file для целого файла", "offset/len не длиннее 3000"):
+            self.assertIn(phrase, starter)
+        # Пункты 0) и 1) по-прежнему до моста.
+        self.assertLess(starter.index("0) файл прикреплён"), starter.index("2) через мост"))
+
+    def test_chat_line_reuses_old_chat_only_for_same_step(self):
+        self.prepare()
+        self.ok("label-set", "--project", "proj-a", "--role", "reviewer", "--label", "AO-REV-01")
+        card = self.card()
+        self.assertIn("переиспользуйте чат с этой меткой, только если в нём уже начат этот же шаг", card)
+        self.assertIn("новый чистый чат", " ".join(self.starter(card).split()))
+
+    def test_non_bridge_card_prints_validate_line(self):
+        self.prepare(access="not through the bridge")
+        card = self.card()
+        answer = self.db.absolute().parent / "inbox" / f"answer-{self.step_of(card)}.json"
+        check = next(line for line in card.splitlines() if line.startswith("Проверка ответа: "))
+        self.assertIn("validate", check)
+        self.assertIn(f'--file "{answer}"', check)
+        self.assertIn(f'--db "{self.db.absolute()}"', check)
+        self.assertNotIn("execute_query", card)
+
+    def test_correction_card_points_to_correction_file(self):
+        self.prepare()
+        self.open_executor()
+        step_id = self.step_of(self.card())
+        inbox = self.db.absolute().parent / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        broken = inbox / f"answer-{step_id}.json"
+        broken.write_text("{не json", encoding="utf-8")
+        run_cli(self.db, "apply", "--file", str(broken))  # отказ формы: выдаётся коррекция
+        correction = self.outbox() / f"correction-{step_id}-1.txt"
+        self.assertTrue(correction.is_file())
+        card = self.card()
+        self.assertIn("тот же чат, в котором уже работает этот шаг, — новый не создавать", card)
+        self.assertIn("Коррекция ответа: 1 из 3", card)
+        raw = correction.read_bytes()
+        starter = self.starter(card)
+        self.assertIn(f"«{correction}»", starter)
+        self.assertIn(f"SIZE={len(raw)} байт, SHA256={hashlib.sha256(raw).hexdigest()}", starter)
+        self.assertNotIn("Полный технический промпт", card)
+        self.assertEqual(card.count("Чат:"), 1)
 
 
 if __name__ == "__main__":

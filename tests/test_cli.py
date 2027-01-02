@@ -947,8 +947,9 @@ class TestDocumentation(unittest.TestCase):
         # У длинного имени описание стоит на следующей строке.
         listed = re.findall(r"^    ([a-z-]+)(?: |$)", run_cli("x.db", "--help").stdout, re.MULTILINE)
         self.assertGreater(len(listed), 15)
-        for command in listed:
-            self.assertIn(command, readme)
+        # Все недостающие команды называются сразу; текст README в сообщение не попадает.
+        missing = [command for command in listed if command not in readme]
+        self.assertEqual(missing, [], "README не называет команды: " + ", ".join(missing))
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@ def v2_card(card_id="card-1", *, covers=("c1",), code_change=True, **changes):
         "context_files": ["docs/process/PLAN.md"],
         # B0 критерий 1: у карточки v2 oracle-команды обязательны.
         "commands": ["python3 -m unittest tests.test_proposal_v2"],
+        # Этап 4: роль обязательна при переданных ролях; тест, которому роль
+        # не нужна, может переопределить её через **changes.
+        "role_id": "executor",
     }
     parsed.update(changes)
     return parsed

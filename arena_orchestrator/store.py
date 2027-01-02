@@ -143,6 +143,34 @@ class Store:
                 (*project.values(), now()))
             _add_event(conn, project["id"], None, "project_created",
                        details={"name": project["name"], "repo_url": project["repo_url"]})
+            # Этап 4: стандартные роли создаются автоматически для каждого нового проекта.
+            # executor — все пути репозитория, audit — тесты и документация, curator — только skills/docs.
+            try:
+                # executor: полный доступ к коду
+                conn.execute(
+                    "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    (project["id"], "executor", "executor",
+                     json.dumps(["**"], ensure_ascii=False),
+                     json.dumps([], ensure_ascii=False), now()))
+                # audit: доступ к тестам и документации
+                conn.execute(
+                    "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    (project["id"], "audit", "audit",
+                     json.dumps(["tests/**", "docs/**"], ensure_ascii=False),
+                     json.dumps([], ensure_ascii=False), now()))
+                # curator: встроенная роль process_curator для skills/docs
+                from .answers import BUILTIN_PROCESS_CURATOR
+                builtin = BUILTIN_PROCESS_CURATOR
+                conn.execute(
+                    "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    (project["id"], builtin["id"], builtin["role_type"],
+                     json.dumps(builtin["allowed_paths"], ensure_ascii=False),
+                     json.dumps(builtin["min_commands"], ensure_ascii=False), now()))
+            except sqlite3.OperationalError:
+                pass  # Таблица project_roles ещё не создана (старая база до миграции)
         same = [other["id"] for other in others if _same_repo(other["repo_url"], project["repo_url"])]
         if same:
             project["warning"] = (
@@ -150,6 +178,167 @@ class Store:
                 "Если проект создан повторно по ошибке, работайте с прежним."
             )
         return project
+
+    def add_project_role(self, project_id: str, role_id: str, role_type: str,
+                         allowed_paths: list[str], *,
+                         min_commands: list[str] | None = None) -> dict[str, Any]:
+        """Добавить роль проекту (Этап 4, card-1).
+
+        Запись попадает в project_roles. Проверки: role_type из (executor, audit,
+        curator), allowed_paths — непустой список glob-шаблонов, role_id уникален
+        в пределах проекта.
+        """
+        from .answers import ROLE_TYPES, _read_paths, require_texts
+        require_id(role_id, "role_id")
+        if role_type not in ROLE_TYPES:
+            raise ValidationError(f"role_type: ожидается одно из значений: {', '.join(ROLE_TYPES)}")
+        paths = _read_paths(allowed_paths, "allowed_paths", allow_empty=False)
+        cmds = require_texts(min_commands or [], "min_commands", allow_empty=True)
+        with self._write() as conn:
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = ?",
+                (project_id, role_id)).fetchone()
+            if existing:
+                raise ValidationError(f"Роль {role_id} уже есть у проекта {project_id}.")
+            conn.execute(
+                "INSERT INTO project_roles (project_id, id, role_type, allowed_paths, min_commands, built_in, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (project_id, role_id, role_type,
+                 json.dumps(paths, ensure_ascii=False),
+                 json.dumps(cmds, ensure_ascii=False), now()))
+            _add_event(conn, project_id, None, "role_added",
+                       details={"role_id": role_id, "role_type": role_type,
+                                "allowed_paths": paths})
+        return {"project_id": project_id, "id": role_id, "role_type": role_type,
+                "allowed_paths": paths, "min_commands": cmds, "built_in": False}
+
+    def list_project_roles(self, project_id: str) -> list[dict[str, Any]]:
+        """Список ролей проекта (Этап 4)."""
+        with self._read() as conn:
+            return _project_roles(conn, project_id)
+
+    # --- skills inbox (Этап 4, card-2) ----------------------------------------------------
+
+    def add_skill_candidate(self, project_id: str, slug: str, mission_id: str, step_id: str,
+                            why: str, commands: list[str]) -> dict[str, Any]:
+        """Добавить кандидата в скиллы из ответа агента (Этап 4, card-2).
+
+        skill_candidates — inbox предложений скиллов из ответов агентов. Один slug
+        может быть предложен в разных миссиях; при 2+ разных миссиях для одного slug
+        skills-inbox показывает DUE.
+        """
+        slug = require_id(slug, "slug")
+        why = require_text(why, "why")
+        if not isinstance(commands, list) or not commands:
+            raise ValidationError("commands: ожидается непустой список команд")
+        commands = [require_text(cmd, "commands[]") for cmd in commands]
+        with self._write() as conn:
+            _project(conn, project_id)
+            # step_id уже привязан к миссии через FK, поэтому mission_id проверяем
+            # только для согласованности с step_id
+            step = _step(conn, step_id)
+            if step is None:
+                raise ValidationError(f"step: шага {step_id} не существует.")
+            if step["mission_id"] != mission_id:
+                raise ValidationError(
+                    f"step: шаг {step_id} принадлежит миссии {step['mission_id']}, "
+                    f"а не {mission_id}.")
+            existing = conn.execute(
+                "SELECT slug FROM skill_candidates WHERE project_id = ? AND slug = ? AND mission_id = ?",
+                (project_id, slug, mission_id)).fetchone()
+            if existing:
+                raise ValidationError(f"skill_candidates: кандидат {slug!r} уже предложен в миссии {mission_id}")
+            conn.execute(
+                "INSERT INTO skill_candidates (project_id, slug, mission_id, step_id, why, commands, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project_id, slug, mission_id, step_id, why, json.dumps(commands, ensure_ascii=False), now()))
+            _add_event(conn, project_id, mission_id, "skill_candidate_added",
+                       details={"slug": slug, "step_id": step_id})
+            return {"slug": slug, "mission_id": mission_id, "why": why, "commands": commands}
+
+    def skills_inbox(self, project_id: str) -> list[dict[str, Any]]:
+        """Список кандидатов в скиллы с информацией о миссиях и флагом DUE.
+
+        DUE показывается ровно при 2 и более разных миссиях для одного slug.
+        """
+        with self._read() as conn:
+            _project(conn, project_id)
+            rows = conn.execute(
+                "SELECT slug, COUNT(DISTINCT mission_id) AS mission_count,"
+                " GROUP_CONCAT(DISTINCT mission_id) AS mission_ids,"
+                " MAX(created_at) AS last_seen"
+                " FROM skill_candidates WHERE project_id = ?"
+                " GROUP BY slug ORDER BY mission_count DESC, slug",
+                (project_id,)).fetchall()
+            result = []
+            for row in rows:
+                mission_ids = [m for m in row["mission_ids"].split(",") if m]
+                candidates = conn.execute(
+                    "SELECT mission_id, step_id, why, commands, created_at FROM skill_candidates"
+                    " WHERE project_id = ? AND slug = ? ORDER BY created_at",
+                    (project_id, row["slug"])).fetchall()
+                result.append({
+                    "slug": row["slug"],
+                    "mission_count": row["mission_count"],
+                    "mission_ids": mission_ids,
+                    "due": row["mission_count"] >= 2,
+                    "last_seen": row["last_seen"],
+                    "candidates": [
+                        {"mission_id": c["mission_id"], "step_id": c["step_id"], "why": c["why"],
+                         "commands": json.loads(c["commands"]), "created_at": c["created_at"]}
+                        for c in candidates
+                    ],
+                })
+            return result
+
+    def promote_skill(self, project_id: str, slug: str, skill_md: str, verify_command: str) -> dict[str, Any]:
+        """Продвинуть кандидата в активные скиллы с SKILL.md и verify-командой.
+
+        Активных скиллов не более 15. SKILL.md должен содержать front-matter и verify-команду.
+        Кандидат должен быть предложен в 2+ миссиях (DUE).
+        """
+        slug = require_id(slug, "slug")
+        skill_md = require_text(skill_md, "skill_md")
+        verify_command = require_text(verify_command, "verify_command")
+        _validate_skill_md(skill_md, verify_command, slug)
+        with self._write() as conn:
+            _project(conn, project_id)
+            active_count = conn.execute(
+                "SELECT COUNT(*) FROM skills WHERE project_id = ?", (project_id,)).fetchone()[0]
+            if active_count >= 15:
+                raise ValidationError("skills: достигнуто ограничение 15 активных скиллов")
+            existing = conn.execute(
+                "SELECT slug FROM skills WHERE project_id = ? AND slug = ?", (project_id, slug)).fetchone()
+            if existing:
+                raise ValidationError(f"skills: скилл {slug!r} уже активен")
+            candidate = conn.execute(
+                "SELECT slug FROM skill_candidates WHERE project_id = ? AND slug = ?",
+                (project_id, slug)).fetchone()
+            if not candidate:
+                raise ValidationError(f"skills: кандидат {slug!r} не найден в inbox")
+            # Проверка DUE: кандидат должен быть предложен в 2+ миссиях
+            mission_count = conn.execute(
+                "SELECT COUNT(DISTINCT mission_id) FROM skill_candidates WHERE project_id = ? AND slug = ?",
+                (project_id, slug)).fetchone()[0]
+            if mission_count < 2:
+                raise ValidationError(
+                    f"skills: кандидат {slug!r} предложен только в {mission_count} миссии(ях), требуется 2+ (DUE)")
+            conn.execute(
+                "INSERT INTO skills (project_id, slug, skill_md, verify_command, promoted_at) VALUES (?, ?, ?, ?, ?)",
+                (project_id, slug, skill_md, verify_command, now()))
+            _add_event(conn, project_id, None, "skill_promoted",
+                       details={"slug": slug, "verify_command": verify_command})
+            return {"slug": slug, "skill_md": skill_md, "verify_command": verify_command, "promoted": True}
+
+    def list_skills(self, project_id: str) -> list[dict[str, Any]]:
+        """Список активных скиллов проекта."""
+        with self._read() as conn:
+            _project(conn, project_id)
+            rows = conn.execute(
+                "SELECT slug, skill_md, verify_command, promoted_at FROM skills"
+                " WHERE project_id = ? ORDER BY promoted_at, slug",
+                (project_id,)).fetchall()
+            return [dict(row) for row in rows]
 
     def set_project_pc_context(self, project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Задать или снять поля контекста ПК проекта одной явной операцией.
@@ -199,17 +388,26 @@ class Store:
             _project(conn, project_id)
             return _apply_phase(conn, project_id, phase)
 
-    def phase_status(self, project_id: str) -> dict[str, Any]:
-        """Показать текущую фазу и количество миссий, привязанных к ней."""
+    def phase_status(self, project_id: str, phase_id: str | None = None) -> dict[str, Any]:
+        """Показать фазу и количество миссий, привязанных к ней.
+
+        Без ``phase_id`` — текущая фаза проекта; с ``phase_id`` — эта фаза, если
+        она принадлежит проекту (иначе ``phase`` равен None). Отчёт читает фазу
+        миссии через тот же рекорд, что и эта команда.
+        """
         with self._read() as conn:
             _project(conn, project_id)
-            row = conn.execute(
-                "SELECT * FROM phases WHERE project_id = ? AND status = 'open' ORDER BY rowid DESC LIMIT 1",
-                (project_id,)).fetchone()
-            if row is None:
+            if phase_id is not None:
+                row = conn.execute("SELECT * FROM phases WHERE id = ? AND project_id = ?",
+                                   (phase_id, project_id)).fetchone()
+            else:
                 row = conn.execute(
-                    "SELECT * FROM phases WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
+                    "SELECT * FROM phases WHERE project_id = ? AND status = 'open' ORDER BY rowid DESC LIMIT 1",
                     (project_id,)).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT * FROM phases WHERE project_id = ? ORDER BY rowid DESC LIMIT 1",
+                        (project_id,)).fetchone()
             if row is None:
                 return {"project_id": project_id, "phase": None}
             return _phase_record(conn, row)
@@ -1314,8 +1512,17 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
     if (transition.event == "mission_proposal_applied" and transition.proposal
             and transition.proposal.get("phase") is not None):
         phase = _apply_phase(conn, project_id, transition.proposal["phase"])
+    # card-5: сохраняем revision_kind в payload для replay.
+    # card-6 (критерий 7): отпечаток считаем по присланному ответу, без
+    # дописанного программой revision_kind — иначе повтор уже принятого ответа
+    # с revise_card сравнивался бы с другим отпечатком и получал отказ «ответ
+    # устарел» вместо дубля. revision_kind остаётся в payload_json: replay и
+    # бюджеты читают его оттуда и не зависят от отпечатка.
+    payload_for_db = payload
+    if transition.revision_kind:
+        payload_for_db = {**payload, "revision_kind": transition.revision_kind}
     conn.execute("INSERT INTO answers (step_id, fingerprint, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                 (step["id"], fingerprint(payload), json.dumps(payload, ensure_ascii=False), now()))
+                 (step["id"], fingerprint(payload), json.dumps(payload_for_db, ensure_ascii=False), now()))
     conn.execute("UPDATE steps SET status = 'answered', closed_at = ? WHERE id = ?", (now(), step["id"]))
 
     opened = [_open_issue(conn, view, issue) for issue in transition.opened_issues]
@@ -1347,6 +1554,10 @@ def _advance(conn: sqlite3.Connection, view: dict[str, Any], transition: Transit
         registered_minors = _register_minors(conn, view, transition.minor_remarks)
     if transition.event == "final_acceptance_applied":
         _apply_minor_dispositions(conn, view, transition.details.get("minor_dispositions", []))
+    # Этап 4, card-2: skill_candidates из ответа исполнителя сохраняются в inbox.
+    if transition.event == "executor_result_applied" and transition.details.get("skill_candidates"):
+        _save_skill_candidates(conn, project_id, mission_id, step["id"],
+                               transition.details["skill_candidates"])
 
     if process.is_parallel(view):
         return _advance_parallel(conn, view, transition, opened, actually_closed, already_closed,
@@ -2174,6 +2385,110 @@ def _project(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     return dict(row)
 
 
+def _project_roles(conn: sqlite3.Connection, project_id: str) -> list[dict[str, Any]]:
+    """Загрузить роли проекта из project_roles (Этап 4).
+
+    Возвращает список записей с разобранными allowed_paths и min_commands.
+    Если таблица project_roles ещё не создана (старая база до миграции),
+    возвращается пустой список — проверка ролей пропускается.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, role_type, allowed_paths, min_commands, built_in"
+            " FROM project_roles WHERE project_id = ? ORDER BY id",
+            (project_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    roles = []
+    for row in rows:
+        roles.append({
+            "id": row["id"],
+            "role_type": row["role_type"],
+            "allowed_paths": json.loads(row["allowed_paths"]),
+            "min_commands": json.loads(row["min_commands"]),
+            "built_in": bool(row["built_in"]),
+        })
+    return roles
+
+
+def _save_skill_candidates(conn: sqlite3.Connection, project_id: str, mission_id: str,
+                           step_id: str, candidates: list[dict[str, Any]]) -> None:
+    """Сохранить skill_candidates из ответа исполнителя в inbox (Этап 4, card-2)."""
+    for candidate in candidates:
+        existing = conn.execute(
+            "SELECT slug FROM skill_candidates WHERE project_id = ? AND slug = ? AND mission_id = ?",
+            (project_id, candidate["slug"], mission_id)).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO skill_candidates (project_id, slug, mission_id, step_id, why, commands, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project_id, candidate["slug"], mission_id, step_id, candidate["why"],
+                 json.dumps(candidate["commands"], ensure_ascii=False), now()))
+
+
+def _front_matter_value(front_matter_lines: list[str], field: str) -> str:
+    """Значение поля front-matter (``field: значение``) без пробелов и кавычек по краям."""
+    for line in front_matter_lines:
+        if line.startswith(f"{field}:"):
+            return line[len(field) + 1:].strip().strip("\"'").strip()
+    return ""
+
+
+def _validate_skill_md(skill_md: str, verify_command: str, slug: str) -> None:
+    """Проверить формат SKILL.md: front-matter и verify-команда (Этап 4, card-2).
+
+    SKILL.md должен содержать:
+    - front-matter с полями slug, title, description (между ---); slug внутри
+      совпадает с аргументом --slug, title и description непусты
+    - явную запись verify: <command> (начинается с 'verify:' в начале строки)
+    """
+    if not skill_md.strip():
+        raise ValidationError("skill_md: документ не может быть пустым")
+    lines = skill_md.split("\n")
+    # Проверка front-matter
+    if not lines or lines[0].strip() != "---":
+        raise ValidationError("skill_md: отсутствует front-matter (должен начинаться с ---)")
+    front_matter_end = None
+    for i, line in enumerate(lines[1:], start=1):
+        if line.strip() == "---":
+            front_matter_end = i
+            break
+    if front_matter_end is None:
+        raise ValidationError("skill_md: front-matter не закрыт (ожидается вторая ---)")
+    front_matter_lines = lines[1:front_matter_end]
+    required_fields = {"slug", "title", "description"}
+    found_fields = set()
+    for line in front_matter_lines:
+        for field in required_fields:
+            if line.startswith(f"{field}:"):
+                found_fields.add(field)
+                break
+    missing = required_fields - found_fields
+    if missing:
+        raise ValidationError(f"skill_md: front-matter отсутствует обязательные поля: {', '.join(sorted(missing))}")
+    values = {field: _front_matter_value(front_matter_lines, field) for field in sorted(required_fields)}
+    if values["slug"] != slug:
+        raise ValidationError(
+            f"skill_md: slug во front-matter ({values['slug'] or 'пусто'!r}) не равен --slug ({slug!r})")
+    for field in ("title", "description"):
+        if not values[field]:
+            raise ValidationError(f"skill_md: поле {field} во front-matter пусто")
+    # Явная запись verify: обязательна, непуста и должна совпадать с verify_command (finding-1).
+    expected = verify_command.strip()
+    if not expected:
+        raise ValidationError("verify_command: ожидается непустая verify-команда")
+    verify_values = [line.strip()[len("verify:"):].strip()
+                     for line in lines if line.strip().startswith("verify:")]
+    if not verify_values:
+        raise ValidationError(
+            "skill_md: отсутствует явная запись verify: (должна начинаться с 'verify:' в начале строки)")
+    for value in verify_values:
+        if not value:
+            raise ValidationError("skill_md: пустая запись verify: — ожидается непустая verify-команда")
+        if value != expected:
+            raise ValidationError("skill_md: запись verify: не совпадает с verify_command")
+
+
 def _is_bridge_project(project: dict[str, Any]) -> bool:
     """Bridge-режим проекта (D-010): доступ к ПК владельца — только через мост."""
     return str(project.get("access_mode") or "").strip().casefold() == "through the bridge"
@@ -2205,6 +2520,13 @@ def _check_answer_filename(conn: sqlite3.Connection, step: sqlite3.Row, answer_f
 def _step(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
 
+
+def _mission(conn: sqlite3.Connection, mission_id: str) -> sqlite3.Row:
+    """Проверить существование миссии и вернуть её запись."""
+    row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+    if row is None:
+        raise ValidationError(f"mission: миссии {mission_id} не существует.")
+    return row
 
 
 def _record_prompt_issued(conn: sqlite3.Connection, step: sqlite3.Row) -> None:
@@ -2636,11 +2958,13 @@ def _mission_criteria(conn: sqlite3.Connection, mission_id: str) -> list[dict[st
 def _rehearsal_state(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any]:
     """Состояние репетиции B0 для гейта ядра и промптов.
 
-    ``required`` — миссия принята по proposal v2 (есть критерии миссии);
-    ``clear`` — последняя запись ``rehearsal_result`` новее последнего
-    применённого плана и без blocked; ``stale`` — запись есть, но старше
-    последнего плана (перевыдача обнуляет прежнюю).
+    ``required`` — обычная миссия proposal v2 с критериями миссии; bootstrap-
+    миссия репетицию не требует (README, «Репетиция перед стартом»), даже если
+    у её плана есть критерии; ``clear`` — последняя запись ``rehearsal_result``
+    новее последнего применённого плана и без blocked; ``stale`` — запись есть,
+    но старше последнего плана (перевыдача обнуляет прежнюю).
     """
+    bootstrap = _mission_bootstrap(conn, mission_id)
     plan_row = conn.execute(
         "SELECT id FROM events WHERE mission_id = ?"
         " AND event_type = 'mission_proposal_applied' ORDER BY id DESC LIMIT 1",
@@ -2649,12 +2973,13 @@ def _rehearsal_state(conn: sqlite3.Connection, mission_id: str) -> dict[str, Any
         "SELECT id, details_json FROM events WHERE mission_id = ?"
         " AND event_type = 'rehearsal_result' ORDER BY id DESC LIMIT 1",
         (mission_id,)).fetchone()
-    required = _mission_criteria(conn, mission_id) is not None
+    required = _mission_criteria(conn, mission_id) is not None and not bootstrap
     if rehearsal_row is None:
-        return {"required": required, "clear": False, "stale": False, "blocked": []}
+        return {"required": required, "bootstrap": bootstrap, "clear": False,
+                "stale": False, "blocked": []}
     blocked = process.blocked_cards(json.loads(rehearsal_row["details_json"]).get("results") or [])
     stale = plan_row is not None and rehearsal_row["id"] <= plan_row["id"]
-    return {"required": required, "clear": not stale and not blocked,
+    return {"required": required, "bootstrap": bootstrap, "clear": not stale and not blocked,
             "stale": stale, "blocked": blocked}
 
 
@@ -2765,6 +3090,7 @@ def _view(conn: sqlite3.Connection, mission: sqlite3.Row, step: sqlite3.Row,
         "closed_issues": [issue for issue in issues if issue["status"] == "closed"],
         "tool_feedback": _feedback_records(conn, mission["project_id"], lang=lang),
         "previous_rejection": _previous_final_rejection(conn, mission),
+        "roles": _project_roles(conn, mission["project_id"]),
     }
 
 
@@ -3074,7 +3400,9 @@ def _replay(conn: sqlite3.Connection,
     """
     cards = json.loads(mission["cards_json"]) if mission["cards_json"] else []
     records = [{"card": card, "number": number, "total": len(cards), "remarks": [], "rejected": [],
-                "clarifications": [], "feedbacks": [], "revisions": 0, "accepted": None,
+                "findings": [], "clarifications": [], "feedbacks": [],
+                "revisions": 0, "spec_revisions": 0, "scope_revisions": 0,
+                "accepted": None,
                 "depends_on": list(card.get("depends_on") or [])}
                for number, card in enumerate(cards, start=1)]
     results: dict[str, dict[str, Any]] = {}
@@ -3101,7 +3429,13 @@ def _replay(conn: sqlite3.Connection,
             record["clarifications"][-1]["answer"] = payload["answer"]
             record["clarifications"][-1]["resolution"] = payload.get("resolution", "answer")
             if payload.get("resolution") == "revise_card":
-                record["revisions"] += 1
+                # BAD_SPEC (clarification без answer до этого) считается spec-ревизией
+                rev_kind = payload.get("revision_kind", "spec")
+                if rev_kind == "scope":
+                    record["scope_revisions"] += 1
+                else:
+                    record["spec_revisions"] += 1
+                record["revisions"] = record["spec_revisions"] + record["scope_revisions"]
         elif step["stage"] == process.FEEDBACK:
             pending = next((item for item in reversed(record["feedbacks"])
                             if item["status"] == "pending"), None)
@@ -3109,7 +3443,12 @@ def _replay(conn: sqlite3.Connection,
                 pending.update(status="resolved", resolution=payload.get("resolution", "answer"),
                                answer=payload.get("answer"))
             if payload.get("resolution") == "revise_card":
-                record["revisions"] += 1
+                rev_kind = payload.get("revision_kind", "spec")
+                if rev_kind == "scope":
+                    record["scope_revisions"] += 1
+                else:
+                    record["spec_revisions"] += 1
+                record["revisions"] = record["spec_revisions"] + record["scope_revisions"]
         else:
             _replay_audit(record, results[step["audited_step_id"]], step, payload)
 
@@ -3165,8 +3504,20 @@ def _replay_audit(record: dict[str, Any], result: dict[str, Any], step: sqlite3.
     first = len(record["remarks"]) + 1
     record["remarks"] += [{"id": f"remark-{number}", "attempt": step["attempt"], "text": text}
                           for number, text in enumerate(payload["remarks"], start=first)]
+    if payload.get("arbiter_verdict") == "BAD_SPEC":
+        # finding-1: каждая принятая BAD_SPEC — ровно одна spec-ревизия в
+        # replay. Записи clarification она не создаёт: вопроса, ждущего
+        # answer, у BAD_SPEC нет (шаг уходит исполнителю с новой спекой), а
+        # фантомное неотвеченное clarification раньше прятало этот расход
+        # от промптов и бюджетов feedback/clarification.
+        record["spec_revisions"] = record.get("spec_revisions", 0) + 1
+        record["revisions"] = record["spec_revisions"] + record.get("scope_revisions", 0)
+        return
     if payload["verdict"] == "rework":
         record["rejected"].append({**result, "criteria_results": payload["criteria_results"]})
+        # D-034: находки доходят до следующего агента целиком — все поля, с номером попытки.
+        record["findings"] += [{**finding, "attempt": step["attempt"]}
+                               for finding in payload.get("blocking_findings") or []]
     else:
         record["clarifications"].append({"question": payload["clarification_question"], "answer": None})
 

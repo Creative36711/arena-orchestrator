@@ -1,4 +1,5 @@
-"""Текущая схема базы: фазы (схема 6) и реестр минорных замечаний (схема 7)."""
+"""Текущая схема базы: фазы (схема 6), реестр минорных замечаний (схема 7)
+и реестр ролей проекта (схема 8)."""
 
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from support import BASE, REPO, StoreTestCase, TempDirTestCase, dump
 class TestFreshCurrentSchema(TempDirTestCase):
     def test_fresh_database_has_current_schema_and_four_phase_statuses(self):
         self.assertTrue(database.initialize(self.db))
-        self.assertEqual(database.SCHEMA_VERSION, 7)
+        self.assertEqual(database.SCHEMA_VERSION, 9)
         self.assertEqual(database.inspect(self.db), database.CURRENT)
         with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
@@ -64,8 +65,11 @@ class TestSchema5Migration(TempDirTestCase):
                     "INSERT INTO missions (id, project_id, owner_goal, base_sha, execution_mode, status, stage,"
                     " created_at, updated_at) VALUES ('m', 'p', 'goal', ?, 'sequential', 'completed', 'completed',"
                     " 'created', 'updated')", (BASE,))
-                # Получить fixture схемы 5 из текущей базы: убрать объекты схем 6 и 7.
+                # Получить fixture схемы 5 из текущей базы: убрать объекты схем 6, 7, 8 и 9.
                 conn.execute("DROP TABLE minor_remarks")
+                conn.execute("DROP TABLE IF EXISTS project_roles")
+                conn.execute("DROP TABLE IF EXISTS skill_candidates")
+                conn.execute("DROP TABLE IF EXISTS skills")
                 conn.execute("ALTER TABLE missions DROP COLUMN phase_id")
                 conn.execute("DROP TABLE phases")
                 conn.execute("ALTER TABLE projects DROP COLUMN operator_note")
@@ -87,6 +91,10 @@ class TestSchema5Migration(TempDirTestCase):
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'phases'").fetchone())
             self.assertIsNotNone(conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'minor_remarks'").fetchone())
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_candidates'").fetchone())
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skills'").fetchone())
             for table, rows in original.items():
                 current = [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
                 self.assertEqual(len(current), len(rows))

@@ -16,8 +16,12 @@ from support import BASE, REPO, StoreTestCase, card, dump, fill
 
 
 def v2_card(allowed_paths):
+    # Этап 4: роль обязательна, когда роли проекта переданы в проверку;
+    # executor засевается в каждый новый проект с ["**"], поэтому предмет
+    # этого файла (allowed_paths самой карточки) не меняется.
     return {
         **card("card-1"),
+        "role_id": "executor",
         "covers": ["c1"],
         "negative_case": "Негативный случай: файл вне allowed_paths отклоняется",
         "allowed_paths": list(allowed_paths),

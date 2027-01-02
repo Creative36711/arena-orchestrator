@@ -22,7 +22,7 @@ from .errors import ConcurrencyError, DatabaseFileError, OrchestratorError, Unco
 from .files import can_publish, publish
 
 APPLICATION_ID = 0x41524F52  # «AROR»
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 BUSY_TIMEOUT_MS = 5000
 
 MISSING = "missing"
@@ -33,10 +33,12 @@ PREVIOUS3 = "previous3"  # база версий 0.3.x: схема 3
 PREVIOUS4 = "previous4"  # база версии 0.4.x: схема 4
 PREVIOUS5 = "previous5"  # база схемы 5: контекст ПК проекта
 PREVIOUS6 = "previous6"  # база схемы 6: фазы и привязка миссий к фазам
+PREVIOUS7 = "previous7"  # база схемы 7: реестр минорных замечаний
+PREVIOUS8 = "previous8"  # база схемы 8: реестр ролей проекта
 CURRENT = "current"
 
 _OLD_VERSIONS = {LEGACY: "0.1.0", PREVIOUS: "0.2", PREVIOUS3: "0.3", PREVIOUS4: "0.4", PREVIOUS5: "0.4",
-               PREVIOUS6: "0.4"}
+               PREVIOUS6: "0.4", PREVIOUS7: "0.4", PREVIOUS8: "0.4"}
 
 _LEGACY_COLUMNS = {
     "projects": {"id", "name", "repo_url", "created_at"},
@@ -231,6 +233,52 @@ _MINOR_SCHEMA = (
     """,
 )
 
+# Всё, что добавила версия 8: реестр ролей проекта (Этап 4, card-1). Роли
+# определяют допустимые пути записи для карточек proposal v2: allowed_paths
+# карточки обязаны лежать внутри glob-шаблонов роли. Встроенная роль
+# process_curator разрешает только skills/docs-процессные пути.
+_ROLE_SCHEMA = (
+    """
+    CREATE TABLE project_roles (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        id TEXT NOT NULL,
+        role_type TEXT NOT NULL CHECK (role_type IN ('executor', 'audit', 'curator')),
+        allowed_paths TEXT NOT NULL,
+        min_commands TEXT NOT NULL DEFAULT '[]',
+        built_in INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
+    )
+    """,
+)
+
+# Всё, что добавила версия 9: skills-inbox и реестр активных скиллов (Этап 4, card-2).
+# skill_candidates — inbox предложений скиллов из ответов агентов; skills — активные скиллы.
+_SKILLS_SCHEMA = (
+    """
+    CREATE TABLE skill_candidates (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        slug TEXT NOT NULL,
+        mission_id TEXT NOT NULL REFERENCES missions(id),
+        step_id TEXT NOT NULL REFERENCES steps(id),
+        why TEXT NOT NULL,
+        commands TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, slug, mission_id)
+    )
+    """,
+    """
+    CREATE TABLE skills (
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        slug TEXT NOT NULL,
+        skill_md TEXT NOT NULL,
+        verify_command TEXT NOT NULL,
+        promoted_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, slug)
+    )
+    """,
+)
+
 
 def default_db_path() -> Path:
     """Путь по умолчанию — вне репозитория программы.
@@ -297,6 +345,10 @@ def _identify(conn: sqlite3.Connection, path: Path) -> str:
             return PREVIOUS5
         if version == 6:
             return PREVIOUS6
+        if version == 7:
+            return PREVIOUS7
+        if version == 8:
+            return PREVIOUS8
         raise DatabaseFileError(
             f"{path}: база создана другой версией программы (схема {version}, поддерживается "
             f"{SCHEMA_VERSION}). Файл не изменён; используйте подходящую версию программы."
@@ -355,7 +407,7 @@ def initialize(path: Path) -> bool:
         created = not conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
         if created:
             for statement in (*_BASE_TABLES, *_NEW_MISSION_COLUMNS, *_NEW_TABLES, *_ISSUE_COLUMNS, *_PC_COLUMNS,
-                              *_PHASE_SCHEMA, *_MINOR_SCHEMA):
+                              *_PHASE_SCHEMA, *_MINOR_SCHEMA, *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
                 conn.execute(statement)
             _mark(conn)
     if not created:
@@ -396,32 +448,83 @@ def _migrate(path: Path, ready: list[Path]) -> dict[str, Any]:
             ready.append(_back_up(path, state))
             if state == LEGACY:
                 stopped = _upgrade_from_0_1_0(conn)
-                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA):
+                for statement in (*_ISSUE_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA, *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS:
                 stopped = []
                 for statement in (*_ISSUE_COLUMNS, *_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA,
-                                  *_MINOR_SCHEMA):
+                                  *_MINOR_SCHEMA, *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS3:  # типы проблем уже записаны, неясных задним числом не появляется
                 stopped = []
-                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA):
+                for statement in (*_PARALLEL_COLUMNS, *_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA,
+                                  *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS4:  # не хватает контекста ПК проекта и схемы фаз
                 stopped = []
-                for statement in (*_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA):
+                for statement in (*_PC_COLUMNS, *_PHASE_SCHEMA, *_MINOR_SCHEMA, *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
                     conn.execute(statement)
             elif state == PREVIOUS5:  # не хватает фаз, примечания оператора и реестра миноров
                 stopped = []
-                for statement in (*_PHASE_SCHEMA, *_MINOR_SCHEMA):
+                for statement in (*_PHASE_SCHEMA, *_MINOR_SCHEMA, *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
                     conn.execute(statement)
-            else:  # PREVIOUS6: не хватает только реестра минорных замечаний
+            elif state == PREVIOUS6:  # не хватает только реестра минорных замечаний и ролей
                 stopped = []
-                for statement in _MINOR_SCHEMA:
+                for statement in (*_MINOR_SCHEMA, *_ROLE_SCHEMA, *_SKILLS_SCHEMA):
+                    conn.execute(statement)
+            elif state == PREVIOUS7:  # не хватает только реестра ролей проекта и скиллов
+                stopped = []
+                for statement in (*_ROLE_SCHEMA, *_SKILLS_SCHEMA):
+                    conn.execute(statement)
+            else:  # PREVIOUS8: не хватает только реестра скиллов
+                stopped = []
+                for statement in _SKILLS_SCHEMA:
                     conn.execute(statement)
             _mark(conn)
             unclear = _unclear_issues(conn) if state in (LEGACY, PREVIOUS) else {}
+            _backfill_project_roles(conn)
     return {"migrated": True, "database": str(path), "backup": str(ready[0]), "stopped_missions": stopped, **unclear}
+
+
+def _backfill_project_roles(conn: sqlite3.Connection) -> None:
+    """Дозаполнить стандартные роли для существующих проектов после миграции."""
+    try:
+        import json as json_module
+        projects = conn.execute("SELECT id FROM projects").fetchall()
+        for proj in projects:
+            pid = proj["id"]
+            # executor: полный доступ
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = 'executor'",
+                (pid,)).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_roles "
+                    "(project_id, id, role_type, allowed_paths, min_commands, built_in, created_at) "
+                    "VALUES (?, 'executor', 'executor', ?, '[]', 0, datetime('now'))",
+                    (pid, json_module.dumps(["**"], ensure_ascii=False)))
+            # audit: тесты и документация
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = 'audit'",
+                (pid,)).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_roles "
+                    "(project_id, id, role_type, allowed_paths, min_commands, built_in, created_at) "
+                    "VALUES (?, 'audit', 'audit', ?, '[]', 0, datetime('now'))",
+                    (pid, json_module.dumps(["tests/**", "docs/**"], ensure_ascii=False)))
+            # curator: встроенная роль process_curator
+            existing = conn.execute(
+                "SELECT id FROM project_roles WHERE project_id = ? AND id = 'process_curator'",
+                (pid,)).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_roles "
+                    "(project_id, id, role_type, allowed_paths, min_commands, built_in, created_at) "
+                    "VALUES (?, 'process_curator', 'curator', ?, '[]', 1, datetime('now'))",
+                    (pid, json_module.dumps(["skills/**", "docs/process/**"], ensure_ascii=False)))
+    except sqlite3.OperationalError:
+        pass  # Таблица project_roles ещё не создана (старая база до миграции)
 
 
 def _confirm_current(path: Path) -> None:

@@ -311,3 +311,24 @@ class TestContent(StoreTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOptionalFieldsNotes(StoreTestCase):
+    """Карточка 12: промпты описывают skill_candidates (Executor) и evidence (Executor и приёмка)."""
+
+    def test_executor_prompt_describes_skill_candidates_and_evidence(self):
+        self.start()
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn('Optional field "skill_candidates"', prompt)
+        self.assertIn('{"slug", "why", "commands"}', prompt)
+        self.assertIn('Optional field "evidence"', prompt)
+        self.assertIn('{"check", "status",', prompt)
+
+    def test_final_prompt_describes_evidence(self):
+        self.start([card("one", criteria=("Приветствие верное",))])
+        self.store.apply_result(self.answer())  # executor -> auditor
+        self.store.apply_result(self.answer())  # auditor pass -> final reviewer
+        prompt = self.store.next_prompt("proj-a")
+        self.assertIn("Role: Reviewer — final acceptance", prompt)
+        self.assertIn('Optional field "evidence"', prompt)
+        self.assertNotIn('Optional field "skill_candidates"', prompt)

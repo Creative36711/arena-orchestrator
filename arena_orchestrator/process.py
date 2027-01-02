@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -18,6 +19,12 @@ from .errors import StateError, ValidationError
 # возвращает израсходованные разъяснения.
 MAX_ATTEMPTS = 3
 MAX_CLARIFICATIONS = 3
+# Бюджет ревизий разделён (card-5, п.2):
+# - spec-ревизия (любое изменение кроме чистого расширения paths): макс 1
+# - scope-ревизия (все поля прежние, allowed_paths строго шире): макс 2
+# Scope не тратит spec-счётчик. Старые записи revisions считаются spec.
+MAX_SPEC_REVISIONS = 1
+MAX_SCOPE_REVISIONS = 2
 
 PROPOSAL = "mission_proposal"
 EXECUTOR = "awaiting_executor"
@@ -80,7 +87,8 @@ _NEXT_ACTION = {
     EXECUTOR: "Передайте Executor промпт из команды prompt.",
     AUDITOR: "Откройте новую чистую сессию Auditor и передайте ей промпт из команды prompt.",
     CLARIFICATION: "Передайте Reviewer промпт с вопросом аудитора из команды prompt.",
-    FEEDBACK: "Передайте Reviewer промпт с блокирующим feedback исполнителя из команды prompt.",
+    FEEDBACK: ("Передайте Reviewer промпт из команды prompt: там либо блокирующий feedback "
+               "исполнителя, либо варианты возобновления после physical_blocker."),
     FINAL: "Передайте Reviewer промпт итоговой приёмки из команды prompt.",
     PARALLEL: ("Параллельная миссия: промпт каждой готовой карточки выдаёт команда prompt "
                "с --step <id> или --card <id>."),
@@ -119,6 +127,8 @@ class Transition:
     # Новая версия одной карточки (resolution revise_card): store заменяет её
     # в cards_json, не трогая остальные карточки и цель миссии.
     revised_card: dict[str, Any] | None = None
+    # card-5: вид ревизии — spec или scope;None если не ревизия
+    revision_kind: str | None = None
     # D-016: fix-карточки возврата миссии на доработку: store дописывает их
     # в конец cards_json и открывает работу с первой (последовательная) или
     # со всех готовых (параллельная). covers_remarks в cards_json не хранится.
@@ -183,6 +193,89 @@ def is_arbiter_step(view: dict[str, Any]) -> bool:
     return bool(result) and result.get("attempt") != view["step"]["attempt"]
 
 
+def card_snapshot(record: dict[str, Any]) -> dict[str, Any]:
+    """Глубокая копия карточки из записи — снимок для промптов.
+
+    Возвращает копию, а не алиас: мутация снимка не влияет на record['card'].
+    Используется при сборке промптов Reviewer (feedback, clarification), чтобы
+    Reviewer видел все поля карточки и мог собрать revise_card без обращения
+    к базе.
+    """
+    return copy.deepcopy(record.get("card", {}))
+
+
+def classify_revision(old_card: dict[str, Any], new_card: dict[str, Any]) -> str:
+    """Классифицировать ревизию карточки: scope или spec.
+
+    Scope-ревизия: все поля (кроме allowed_paths и version) дословно прежние И
+    allowed_paths строго шире (все прежние пути сохранены, хотя бы один добавлен).
+    Не тратит spec-счётчик. Всё остальное — spec-ревизия.
+
+    Опущенные наследуемые поля (role_id, depends_on) не считаются изменением:
+    ``_read_revised_card`` их наследует от старой карточки, и та же
+    классификация обязана получаться и по распарсенной карточке, и по сырому
+    payload без этих полей (finding-2). Явно переданное значение (включая
+    ``role_id: None``) изменением остаётся.
+    """
+    # Сравнение по нормализованным путям — тем же, что у разобранной карточки:
+    # "./arena/x.py" и "arena/x.py" — один прежний путь, а не потеря плюс добавка
+    old_paths = {answers._normalize_repo_path(str(path))
+                 for path in old_card.get("allowed_paths") or []} - {""}
+    new_paths = {answers._normalize_repo_path(str(path))
+                 for path in new_card.get("allowed_paths") or []} - {""}
+    # allowed_paths должны быть строго шире (все прежние сохранены + новые)
+    if not new_paths > old_paths:
+        return "spec"
+    # Все поля КРОМЕ allowed_paths и version должны быть идентичны
+    skip = {"version", "allowed_paths"}
+    old_fields = {k: v for k, v in old_card.items() if k not in skip}
+    new_fields = {k: v for k, v in new_card.items() if k not in skip}
+    # Опущенное наследуемое поле равно прежнему значению
+    for field in ("role_id", "depends_on"):
+        if field not in new_fields and field in old_fields:
+            new_fields[field] = old_fields[field]
+    # Отсутствие depends_on и пустой список зависимостей — одно и то же
+    if old_fields.get("depends_on") in (None, []) and new_fields.get("depends_on") in (None, []):
+        old_fields.pop("depends_on", None)
+        new_fields.pop("depends_on", None)
+    if old_fields.get("role_id") is None and new_fields.get("role_id") is None:
+        old_fields.pop("role_id", None)
+        new_fields.pop("role_id", None)
+    if old_fields != new_fields:
+        return "spec"
+    return "scope"
+
+
+def reject_executor_chat_question(payload: dict[str, Any]) -> None:
+    """Отказ, если summary — это вопрос Reviewer.
+
+    Вопрос Executor в summary — невалидный ход при любой длине и любом числе
+    строк. Вопросы — только через blocking executor_feedback. Проверяем наличие
+    вопросительного знака: он может быть в конце строки, перед переносом, или
+    в конце предложения внутри строки.
+    """
+    summary = (payload.get("summary") or "").strip()
+    if not summary:
+        return
+    import re
+    # Ищем вопросительный знак: в конце строки, перед переносом, или как конец предложения
+    # Паттерн: ? не внутри слова, а как знак препинания (после пробела/начала или буквы)
+    if re.search(r'\?', summary):
+        raise ValidationError(
+            "summary: ответ исполнителя не может содержать вопросов. Для вопросов к Reviewer "
+            "используйте executor_feedback (поля kind, message, blocking: true). "
+            "Вопросы в summary — невалидный ход при любой длине и числе строк.")
+
+
+# Правило автономности Reviewer (требование владельца D-023):
+# Reviewer решает самостоятельно и владельца не спрашивает. Единственная
+# эскалация — physical_blocker по внешнему ресурсу.
+REVIEWER_AUTONOMY_NOTE = (
+    "Reviewer decides independently and does not ask the owner. The only\n"
+    "escalation path is physical_blocker for an external resource."
+)
+
+
 def decide(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
     """Проверить ответ на текущий шаг и определить переход."""
     if is_parallel(view):
@@ -221,7 +314,8 @@ def answer_template(view: dict[str, Any]) -> dict[str, Any]:
 # --- решения по стадиям ----------------------------------------------------------------
 
 def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
-    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
+    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view),
+                                     roles=view.get("roles"))
     declared = [card["id"] for card in proposal["cards"] if card.get("depends_on")]
     if declared:
         raise ValidationError(
@@ -242,20 +336,71 @@ def _decide_proposal(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
 
 
 def _coverage_context(view: dict[str, Any]) -> dict[str, Any]:
-    """Критерии миссии и карточки-братья для проверки ревизии карточки.
+    """Критерии миссии, карточки-братья и роли проекта для проверки ревизии карточки.
 
     Критерии известны только по применённому proposal v2; у legacy v1 их нет,
     и ревизия идёт по прежним правилам. Проверка покрытия этими данными идёт
     в decide, то есть до любой записи: неудачная ревизия не трогает базу.
+    Роли проекта (Этап 4) передаются для валидации role_id и allowed_paths
+    при revise_card через clarification/feedback/arbiter пути.
     """
     return {"mission_criteria": view["mission"].get("criteria"),
-            "sibling_cards": [record["card"] for record in view["cards"]]}
+            "sibling_cards": [record["card"] for record in view["cards"]],
+            "project_roles": view.get("roles")}
 
 
 def _pending_feedback(record: dict[str, Any]) -> dict[str, Any] | None:
     """Блокирующий feedback карточки, ожидающий resolution Reviewer."""
     return next((item for item in reversed(record.get("feedbacks") or [])
                  if item.get("status") == "pending"), None)
+
+
+# Тупики процесса: их снимает Reviewer ответом или новой версией карточки
+# (spec-ревизия — 1, scope-ревизия — 2 на карточку), пока бюджет не исчерпан.
+# physical_blocker по ним — преждевременная эскалация: внешнего ресурса тут нет
+# (критерий 4 карточки 6), и такой отказ называет правильный выход.
+PROCESS_DEADLOCK_KINDS = ("question", "scope_request", "spec_conflict", "proposal", "dispute")
+
+
+def is_resume_step(view: dict[str, Any]) -> bool:
+    """Шаг возобновления после physical_blocker (маркер — стадия FEEDBACK без
+    ожидающего feedback исполнителя).
+
+    Обычный шаг Reviewer по feedback исполнителя всегда имеет pending-feedback
+    в истории карточки: replay держит его pending до ответа этого шага. Шаг
+    возобновления открывает движок сам после physical_blocker, и вопроса
+    исполнителя у него нет — только варианты resume.
+    """
+    if view["step"]["stage"] != FEEDBACK:
+        return False
+    record = view.get("current")
+    return record is not None and _pending_feedback(record) is None
+
+
+def _require_physical_blocker_allowed(view: dict[str, Any], resolved: dict[str, Any],
+                                      pending: dict[str, Any] | None = None) -> None:
+    """physical_blocker — только внешний ресурс или неразрешимое противоречие.
+
+    Тупик процесса (вопрос, scope, конфликт спеки, спор, предложение) снимается
+    ответом Reviewer или новой версией карточки: пока бюджет ревизий не
+    исчерпан, physical_blocker отклоняется — это не внешняя недоступность, а
+    работа Reviewer. Исчерпанный бюджет — законная эскалация владельцу.
+    """
+    if resolved["resolution"] != "physical_blocker" or pending is None:
+        return
+    kind = pending.get("kind")
+    if kind not in PROCESS_DEADLOCK_KINDS:
+        return
+    record = view["current"]
+    spec_left = MAX_SPEC_REVISIONS - int(record.get("spec_revisions", record.get("revisions", 0)))
+    scope_left = MAX_SCOPE_REVISIONS - int(record.get("scope_revisions", 0))
+    if spec_left > 0 or scope_left > 0:
+        raise ValidationError(
+            "resolution: physical_blocker — только недоступный внешний ресурс или противоречие, "
+            "которое Reviewer не может снять ни ответом, ни новой версией карточки. "
+            f"Тупик процесса ({kind}) снимается ответом или revise_card: бюджет ревизий ещё не "
+            f"исчерпан (spec {spec_left}, scope {scope_left}). Ответьте answer или revise_card, "
+            "а physical_blocker оставьте для недоступного внешнего ресурса")
 
 
 def _pending_dispute(record: dict[str, Any], attempt: int) -> dict[str, Any] | None:
@@ -330,16 +475,22 @@ def _feedback_resolution_transition(view: dict[str, Any], resolved: dict[str, An
                "feedback_kind": pending["kind"] if pending else None}
     subject = {"card_index": _subject(view)} if parallel else {}
     if resolved["resolution"] == "physical_blocker":
-        # D-7: не терминальный stop, а blocked: после resume владельца тот же
-        # шаг Executor (та же попытка) продолжит работу.
-        return Transition(event="feedback_resolution_applied", stage=EXECUTOR,
+        # D-6/D-7: physical_blocker — не мёртвый стоп и не возврат в тот же
+        # замороженный шаг. Движок сам открывает шаг возобновления: Reviewer
+        # (стадия FEEDBACK) после resume выбирает вариант — answer (продолжать
+        # прерванный шаг как есть), revise_card (новая версия карточки) или
+        # physical_blocker (блокер не снят). Попытка не тратится.
+        details["resume"] = True
+        return Transition(event="feedback_resolution_applied", stage=FEEDBACK,
                           attempt=step["attempt"], details=details, blocked=True,
                           stop_kind="physical_blocker", stop_reason=resolved["answer"], **subject)
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
     return Transition(event="feedback_resolution_applied", stage=EXECUTOR,
                       attempt=step["attempt"], details=details,
-                      revised_card=resolved.get("card"), **subject)
+                      revised_card=resolved.get("card"),
+                      revision_kind=details.get("revision_kind"), **subject)
 
 
 def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
@@ -347,11 +498,57 @@ def _decide_feedback(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     card = record["card"]
     pending = _pending_feedback(record)
     if pending is None:
-        raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
+        # Шаг возобновления после physical_blocker: вопроса исполнителя у него
+        # нет, есть только варианты resume (см. _decide_resume).
+        return _decide_resume(view, payload)
     resolved = answers.read_feedback_resolution(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
-        pending_feedback=pending, **_coverage_context(view))
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
+        pending_feedback=pending,
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
+        **_coverage_context(view))
+    _require_physical_blocker_allowed(view, resolved, pending)
     return _feedback_resolution_transition(view, resolved)
+
+
+def _decide_resume(view: dict[str, Any], payload: dict[str, Any], *, parallel: bool = False) -> Transition:
+    """Шаг возобновления после physical_blocker: варианты resume решает Reviewer.
+
+    answer — прерванный шаг продолжается как есть: исполнитель с тем же номером
+    попытки или аудитор по тому же результату (это помнит audited_step_id шага
+    возобновления). revise_card — новая версия карточки и исполнитель с той же
+    попыткой: процессный тупик попытку не тратит. physical_blocker — блокер не
+    снят, миссия остаётся blocked и шаг возобновления открывается снова.
+    """
+    step, record = view["step"], view["current"]
+    card = record["card"]
+    resolved = answers.read_feedback_resolution(
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
+        **_coverage_context(view))
+    _require_physical_blocker_allowed(view, resolved)
+    details = {"card_id": card["id"], "attempt": step["attempt"], "resume": True,
+               "resolution": resolved["resolution"], "answer": resolved["answer"]}
+    subject = {"card_index": _subject(view)} if parallel else {}
+    if resolved["resolution"] == "physical_blocker":
+        details["resume_pending"] = True
+        return Transition(event="resume_applied", stage=FEEDBACK, attempt=step["attempt"],
+                          details=details, blocked=True, stop_kind="physical_blocker",
+                          stop_reason=resolved["answer"], audited_step_id=step["audited_step_id"],
+                          **subject)
+    if resolved["resolution"] == "revise_card":
+        details["card"] = resolved["card"]
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
+        return Transition(event="resume_applied", stage=EXECUTOR, attempt=step["attempt"],
+                          details=details, revised_card=resolved["card"],
+                          revision_kind=details["revision_kind"], **subject)
+    resumed = AUDITOR if step["audited_step_id"] else EXECUTOR
+    details["resumed_stage"] = resumed
+    return Transition(event="resume_applied", stage=resumed, attempt=step["attempt"],
+                      details=details, audited_step_id=step["audited_step_id"], **subject)
 
 
 # Репетиция B0 (Этап 3): до первого промпта Executor план можно перевыдать не
@@ -378,7 +575,11 @@ REHEARSAL_ORDER = (
 
 def blocked_cards(results: list[dict[str, Any]]) -> list[str]:
     """Карточки со статусом blocked в записи репетиции B0."""
-    return [item["card_id"] for item in results if item.get("status") == "blocked"]
+    blocked = []
+    for item in results or []:
+        if isinstance(item, dict) and item.get("status") == "blocked":
+            blocked.append(str(item.get("card_id") or "?"))
+    return blocked
 
 
 def execution_started(view: dict[str, Any]) -> bool:
@@ -416,11 +617,25 @@ def rehearsal_refusal_text(rehearsal: dict[str, Any], card_id: str | None = None
             "либо миссию останавливают командой stop.")
 
 
-def require_rehearsal_clear(results: list[dict[str, Any]], card_id: str | None = None) -> None:
-    """Любой blocked в записи репетиции запрещает старт миссии (B0, критерий 3)."""
-    blocked = blocked_cards(results)
-    if blocked:
-        raise ValidationError(rehearsal_refusal_text({"blocked": blocked}, card_id))
+def require_rehearsal_state(rehearsal: dict[str, Any], *, started: bool = False,
+                            card_id: str | None = None) -> None:
+    """Единое правило гейта B0 по нормализованному состоянию репетиции.
+
+    Репетиция требуется только обычной миссии proposal v2 (README, раздел
+    «Репетиция перед стартом»): bootstrap-миссия от неё свободна, даже если у
+    последнего плана есть критерии, — записать репетицию bootstrap-миссии
+    нельзя, и требовать её означало бы тупик. Пока работа миссии не началась
+    (``started`` — выданный промпт, принятый результат или след исполнения),
+    старт разрешает только актуальная чистая запись: ``required`` истинно,
+    ``clear`` истинно (запись после последнего принятого плана и без blocked).
+    Это единственное место правила: ядро зовёт его из view миссии, командная
+    оболочка — из журнала событий, с тем же текстом отказа.
+    """
+    if rehearsal.get("bootstrap"):
+        return
+    if not rehearsal.get("required") or rehearsal.get("clear") or started:
+        return
+    raise StartRefused(rehearsal_refusal_text(rehearsal, card_id))
 
 
 def require_rehearsal_for_start(view: dict[str, Any], card_id: str) -> None:
@@ -431,11 +646,14 @@ def require_rehearsal_for_start(view: dict[str, Any], card_id: str) -> None:
     принимается только при актуальной (после последнего принятого плана)
     записи без blocked. Если старт уже начался (промпт выдан прежней версией
     или есть настоящий результат), гейт не применяется — миссия не застревает.
+    Bootstrap-миссия освобождена здесь же, по флагу миссии во view: её
+    состояние в базе (``_rehearsal_state``) пока может требовать репетицию и
+    при критериях, но гейт по README её не требует.
     """
     rehearsal = view.get("rehearsal") or {}
-    if not rehearsal.get("required") or rehearsal.get("clear") or execution_started(view):
-        return
-    raise StartRefused(rehearsal_refusal_text(rehearsal, card_id))
+    mission = view.get("mission") or {}
+    state = {**rehearsal, "bootstrap": bool(mission.get("bootstrap"))}
+    require_rehearsal_state(state, started=execution_started(view), card_id=card_id)
 
 
 def _require_reproposal_allowed(view: dict[str, Any]) -> None:
@@ -476,6 +694,7 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
         return _decide_executor_feedback(view, payload)
     require_rehearsal_for_start(view, card["id"])
     result = answers.read_executor_result(payload, card, step["attempt"])
+    reject_executor_chat_question(payload)
     if card["code_change"]:
         _require_new_commit(view, result["sha"])
     return Transition(
@@ -488,16 +707,16 @@ def _decide_executor(view: dict[str, Any], payload: dict[str, Any]) -> Transitio
     )
 
 
-def _arbiter_revisions_used(record: dict[str, Any]) -> int:
-    """Ревизии карточки для бюджета BAD_SPEC: прежние revise_card плюс прежние BAD_SPEC.
+def _arbiter_spec_revisions_used(record: dict[str, Any]) -> int:
+    """Spec-ревизии для бюджета BAD_SPEC: только replay-счётчик spec_revisions.
 
-    Replay считает revisions только по шагам clarification/feedback, а BAD_SPEC
-    Arbiter приходит auditor-формой и в replay выглядит как clarification без
-    ответа; такие записи в карточке — ровно прежние BAD_SPEC этой карточки
-    (настоящее разъяснение к моменту Arbiter всегда уже отвечено).
+    Replay считает каждую принятую BAD_SPEC ровно одной spec-ревизией
+    (finding-1), поэтому прибавлять «неотвеченные clarification» здесь нельзя:
+    это двойной счёт того же расхода, а очередной неотвеченный вопрос
+    аудитора — ещё и чужой расход. Промпты и бюджеты feedback/clarification
+    читают тот же spec_revisions.
     """
-    unanswered = sum(1 for item in record.get("clarifications") or [] if item.get("answer") is None)
-    return int(record.get("revisions", 0)) + unanswered
+    return int(record.get("spec_revisions", record.get("revisions", 0)))
 
 
 def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: bool) -> Transition:
@@ -569,12 +788,16 @@ def _decide_arbiter(view: dict[str, Any], payload: dict[str, Any], *, parallel: 
                           attempt=step["attempt"] + 1, **common)
 
     # BAD_SPEC: спека карточки плоха — ревизия без траты попытки.
+    # BAD_SPEC всегда ровно одна spec-ревизия (finding-1): бюджет выше смотрит
+    # на тот же replay-счётчик, а revision_kind="spec" уходит в replay.
     revised = answers.read_arbiter_revision(
-        payload, card, revisions_used=_arbiter_revisions_used(record), **_coverage_context(view))
+        payload, card, revisions_used=_arbiter_spec_revisions_used(record), **_coverage_context(view))
     details["card"] = revised
+    details["revision_kind"] = "spec"
     details["basis"] = payload["clarification_question"]
     return Transition(event="arbiter_bad_spec", stage=EXECUTOR,
-                      attempt=step["attempt"], revised_card=revised, **common)
+                      attempt=step["attempt"], revised_card=revised,
+                      revision_kind="spec", **common)
 
 
 def _require_arbiter_routing(view: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -646,24 +869,33 @@ def _decide_clarification(view: dict[str, Any], payload: dict[str, Any]) -> Tran
     step, record = view["step"], view["current"]
     card = record["card"]
     resolved = answers.read_clarification_answer(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
         **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
     if resolved["resolution"] == "physical_blocker":
-        # D-7: blocked; continuation — шаг Auditor по тому же результату.
-        return Transition(event="clarification_answer_applied", stage=AUDITOR, details=details,
+        # D-6/D-7: blocked, и движок сам открывает шаг возобновления (Reviewer)
+        # с вариантами resume. audited_step_id переносит прерванный шаг: после
+        # resume «answer» аудитор проверяет тот же результат, попытка не тратится.
+        details["resume"] = True
+        return Transition(event="clarification_answer_applied", stage=FEEDBACK, details=details,
                           blocked=True, audited_step_id=step["audited_step_id"],
+                          attempt=step["attempt"],
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
-        # Спека ревизится после результата: исполнитель redo по новой версии —
-        # это новая попытка, а спор о спеке сам попытку не списывает (попытка,
-        # чей результат проверялся, не превращается в rework аудитора).
+        # Спека ревизится после результата: это процессный тупик, а не новая
+        # попытка. Исполнитель продолжает с тем же номером попытки — так же,
+        # как после своего blocking feedback: ревизия сама попытку не тратит.
         details["card"] = resolved["card"]
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
-                          attempt=step["attempt"] + 1, details=details,
-                          revised_card=resolved["card"])
+                          attempt=step["attempt"], details=details,
+                          revised_card=resolved["card"],
+                          revision_kind=details["revision_kind"])
     # Проверяется тот же результат, но это новый шаг: прежний pass к нему не подойдёт.
     return Transition(
         event="clarification_answer_applied", stage=AUDITOR,
@@ -719,8 +951,11 @@ def _decide_final(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
                                           open_issue_ids=_ids(view["open_issues"]),
                                           concerns=possible_concerns(view),
                                           open_minor_ids=_ids(view.get("open_minors", [])),
-                                          mission_criteria=view["mission"].get("criteria"))
+                                          mission_criteria=view["mission"].get("criteria"),
+                                          roles=view.get("roles"))
     details = {"decision": final["decision"], "sha": view["mission"]["result_sha"]}
+    if "evidence" in final:
+        details["evidence"] = final["evidence"]
     _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
@@ -756,7 +991,8 @@ def _subject(view: dict[str, Any]) -> int:
 
 
 def _decide_proposal_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Transition:
-    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view))
+    proposal = answers.read_proposal(payload, bootstrap=is_bootstrap(view),
+                                     roles=view.get("roles"))
     # Ацикличность и покрытие критериев проверены внутри read_proposal; здесь —
     # непересечение allowed_paths одновременно готовых карточек (D-014).
     answers.require_disjoint_allowed_paths(proposal["cards"])
@@ -787,6 +1023,7 @@ def _decide_executor_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
         return _decide_executor_feedback(view, payload, parallel=True)
     require_rehearsal_for_start(view, card["id"])
     result = answers.read_executor_result(payload, card, step["attempt"])
+    reject_executor_chat_question(payload)
     if card["code_change"]:
         _require_new_commit(view, result["sha"])
     return Transition(
@@ -852,10 +1089,16 @@ def _decide_feedback_parallel(view: dict[str, Any], payload: dict[str, Any]) -> 
     card = record["card"]
     pending = _pending_feedback(record)
     if pending is None:
-        raise StateError(f"feedback: на шаге {step['id']} нет ожидающего feedback исполнителя")
+        # Шаг возобновления после physical_blocker (см. _decide_resume).
+        return _decide_resume(view, payload, parallel=True)
     resolved = answers.read_feedback_resolution(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
-        pending_feedback=pending, **_coverage_context(view))
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
+        pending_feedback=pending,
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
+        **_coverage_context(view))
+    _require_physical_blocker_allowed(view, resolved, pending)
     return _feedback_resolution_transition(view, resolved, parallel=True)
 
 
@@ -863,21 +1106,31 @@ def _decide_clarification_parallel(view: dict[str, Any], payload: dict[str, Any]
     step, record = view["step"], view["current"]
     card = record["card"]
     resolved = answers.read_clarification_answer(
-        payload, card, step["attempt"], revisions_used=record.get("revisions", 0),
+        payload, card, step["attempt"],
+        spec_revisions_used=record.get("spec_revisions", record.get("revisions", 0)),
+        scope_revisions_used=record.get("scope_revisions", 0),
+        rejected_shas=[item["sha"] for item in rejected_commits(view)],
         **_coverage_context(view))
     details = {"card_id": card["id"], "attempt": step["attempt"],
                "audited_step_id": step["audited_step_id"], "sha": view["result"]["sha"],
                "resolution": resolved["resolution"]}
     if resolved["resolution"] == "physical_blocker":
-        return Transition(event="clarification_answer_applied", stage=AUDITOR, details=details,
+        # Blocked и шаг возобновления Reviewer (варианты resume) — как в
+        # последовательном режиме; audited_step_id переносит прерванную проверку.
+        details["resume"] = True
+        return Transition(event="clarification_answer_applied", stage=FEEDBACK, details=details,
                           card_index=_subject(view), blocked=True,
                           audited_step_id=step["audited_step_id"],
                           stop_kind="physical_blocker", stop_reason=resolved["answer"])
     if resolved["resolution"] == "revise_card":
         details["card"] = resolved["card"]
+        details["revision_kind"] = resolved.get("revision_kind") or classify_revision(card, resolved["card"])
+        # Процессный тупик попытку не тратит: исполнитель продолжает с тем же
+        # номером попытки, что и после своего blocking feedback.
         return Transition(event="clarification_answer_applied", stage=EXECUTOR,
-                          attempt=step["attempt"] + 1, details=details,
-                          card_index=_subject(view), revised_card=resolved["card"])
+                          attempt=step["attempt"], details=details,
+                          card_index=_subject(view), revised_card=resolved["card"],
+                          revision_kind=details["revision_kind"])
     return Transition(
         event="clarification_answer_applied", stage=AUDITOR,
         details=details,
@@ -895,10 +1148,12 @@ def _decide_final_parallel(view: dict[str, Any], payload: dict[str, Any]) -> Tra
         base_sha=view["mission"]["base_sha"], accepted_code_shas=accepted_code,
         rejected_code_shas=[item["sha"] for item in rejected_commits(view)],
         open_minor_ids=_ids(view.get("open_minors", [])),
-        mission_criteria=view["mission"].get("criteria"))
+        mission_criteria=view["mission"].get("criteria"), roles=view.get("roles"))
     details = {"decision": final["decision"], "sha": final.get("integrated_sha"),
                "integrated_sha": final.get("integrated_sha"),
                "integration_basis": final.get("integration_basis")}
+    if "evidence" in final:
+        details["evidence"] = final["evidence"]
     _minor_details(details, final)
     if final["decision"] == "accept":
         return Transition(event="final_acceptance_applied", stage=COMPLETED, details=details)
@@ -1201,7 +1456,8 @@ def _require_new_commit(view: dict[str, Any], sha: str) -> None:
         if sha == rejected["sha"]:
             raise ValidationError(
                 f"sha: {sha} уже отклонён аудитором (карточка {rejected['card_id']}, попытка "
-                f"{rejected['attempt']}) и в этой миссии больше не принимается. Нужен новый коммит; несогласие "
+                f"{rejected['attempt']}) и в этой миссии больше не принимается. Сделайте новый коммит "
+                "поверх (новый SHA; если правки не нужны — пустой коммит с тем же деревом); несогласие "
                 "с замечанием можно подтвердить, например, новым тестом"
             )
     # Параллельно: SHA, уже сданный другой карточкой и ещё ожидающий аудита, тоже

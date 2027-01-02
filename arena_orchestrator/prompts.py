@@ -68,6 +68,28 @@ _FILES = (
     "  that access is restricted, and that its result is checked, not which service it\n"
     "  uses. The program neither provides such a channel nor forbids it as a class, and\n"
     "  no service is the expected one.\n"
+    "- Route by location (first that applies, each with the SIZE and SHA-256 check):\n"
+    "  0) the owner attached the prompt file to this chat — read the attachment and check it;\n"
+    "  1) the file is directly readable in this environment (a local file on the same machine\n"
+    "     as the agent) — read it and run `python -m arena_orchestrator prompt --check-file <file>\n"
+    "     --size <N> --sha256 <hex>` here, before running the prompt; if the package is not\n"
+    "     installed, compare SIZE and SHA-256 with this machine's standard tools: same control;\n"
+    "  2) through a bridge — run the same --check-file on the PC via the bridge first (whole file),\n"
+    "     then read the file in windows with offset/len (characters, no longer than 3000 each,\n"
+    "     see D-022), comparing each window's checksum with the PC side; the windows are read\n"
+    "     for your own work only;\n"
+    "  3) a pull of the bridge (up to 6 MiB), a text file from shared storage, or the parts listed\n"
+    "     in manifest.json —\n"
+    "     only when the channel puts the file on disk without the model's involvement.\n"
+    "- Do not re-type windows into files or chat and do not hand-build base64 from them. The\n"
+    "  file is accepted only by the whole-file check, never by a text you assembled yourself.\n"
+    "- STOP only on an actual mismatch: name the window (its number with offset/len, or\n"
+    "  «whole file») and give the expected and actual SHA-256. A slow or truncated reply is not\n"
+    "  a mismatch: repeat only that window, and only once the outcome is established.\n"
+    "- Answer return (D-032): the answer is the agent's own text — it is delivered as text, in\n"
+    "  one request whose delivery is confirmed by a SHA-256 comparison, never uploaded as a\n"
+    "  file; uploading to shared storage is only the fallback path, and if one path fails,\n"
+    "  switch to the other at once.\n"
     "- Before and after the transfer compare size and SHA-256 on the sending and the\n"
     "  receiving side. If they differ, stop and tell the owner: do not retry blindly.\n"
     "- If the outcome is unknown (interrupted, timeout, «lost»), first check the actual\n"
@@ -77,10 +99,36 @@ _FILES = (
     "  it, and never put secrets into task data, file names, logs or answers. If there\n"
     "  is no safe channel, stop and say so; a workaround instead of a channel is not\n"
     "  acceptable.\n"
+    "- Temporary exception (owner decision D-028): when no authenticated channel exists, a file\n"
+    "  containing no secrets, credentials or personal data may move through a temporary\n"
+    "  anyone-with-link reader link only with discovery off, size + SHA-256 verified on the PC,\n"
+    "  and the file/link removed immediately after confirmed receipt. Permanent or discoverable\n"
+    "  public access, and any secret in such a file, remain forbidden.\n"
     "- Answer fields are text, not file transfer: neither the files themselves nor\n"
     f"  base64 belong in them. The answer is limited to {_MIB} MiB, and the program\n"
     f"  rejects a continuous base64-like run of {MAX_INLINE_BASE64} characters: shorten the\n"
     "  text or move the data through a channel."
+)
+
+# Сужение physical_blocker (критерий 4 карточки 6): эскалация владельцу — только
+# недоступный внешний ресурс или противоречие, которое Reviewer не может снять ни
+# ответом, ни новой версией карточки. Процессный тупик снимается внутри процесса.
+_PHYSICAL_BLOCKER_NOTE = (
+    "physical_blocker is the owner's escalation and only that: an external resource is\n"
+    "unavailable (no network, no access, a stopped service, a missing tool), or a contradiction\n"
+    "that you cannot remove either by an answer or by a new version of the card. A process\n"
+    "deadlock — an unclear question, scope, spec conflict or dispute — is never a physical\n"
+    "blocker while the revision budget is not exhausted: resolve it with \"answer\" or\n"
+    "\"revise_card\". The engine opens a resume step after a physical blocker, and the blocker\n"
+    "does not spend the card's attempt."
+)
+
+# D-019: Reviewer не обещает то, чего движок не исполнит — отклонённые SHA
+# никогда не принимаются снова, только новый коммит поверх.
+_REJECTED_SHA_NOTE = (
+    "Never instruct the executor to resubmit a SHA that was already rejected in this mission:\\n"
+    "the engine refuses it outright. Ask for a new commit on top instead (a new SHA; an empty\\n"
+    "commit with the same tree is fine if no changes are needed)."
 )
 
 _PHASE_PROPOSAL = (
@@ -100,6 +148,9 @@ _PROPOSAL_V2 = (
     "list of path strings; non-empty for a code card), \"context_files\" (a list, possibly empty) and\n"
     "\"commands\" (a non-empty list of oracle command strings: on every v2 card an oracle is\n"
     "mandatory — no oracle, no valid card); \"cost\" and \"risk\" (declared strings) are optional when present.\n"
+    "Every v2 card must also declare \"role_id\" — the id of a project role whose path globs cover\n"
+    "the card's allowed_paths: a card without role_id, with an unknown role, or with paths outside\n"
+    "its role is refused and the plan is not applied.\n"
     "Validation layer 1 refuses a plan with an uncovered mission criterion by naming it, and leaves\n"
     "the database unchanged.\n"
 )
@@ -364,6 +415,7 @@ def _executor(view: dict[str, Any]) -> list[str | None]:
         "Where to start:\n" + "\n".join(start),
         rejected_text,
         _remarks("Auditor remarks to resolve:", record["remarks"]),
+        _findings("Auditor blocking findings to fix (each finding in full):", record.get("findings") or []),
         _claim_freeze_note(view),
         _quoted_items("Criteria not confirmed by the last check:", failed),
         _clarifications(record),
@@ -409,26 +461,40 @@ def _findings_note(view: dict[str, Any]) -> str:
         "you require. Ids are unique within the answer.\n"
         '- list the same defects in "remarks" too: the executor and the next auditor read them '
         "verbatim, the findings are the structured form of the same demands.\n"
-        "- from attempt 2 the criteria are frozen: the executor fixes the findings; it does not "
-        "mention the criteria in its summary at all, and validation refuses any such mention."
+        "- from attempt 2 the criteria are frozen: the executor fulfils every criterion of the "
+        "current version and fixes the findings; it does not mention the criteria in its summary "
+        "at all, and validation refuses any such mention."
     )
 
 
 def _claim_freeze_note(view: dict[str, Any]) -> str | None:
-    """Claim-freeze для исполнителя со второй попытки (любая версия карточки):
-    критерии заморожены, чинятся только замечания и находки аудитора. Раздел
-    есть ровно тогда, когда проверка summary его требует (попытка >= 2)."""
+    """Claim-freeze для исполнителя со второй попытки (любая версия карточки).
+
+    Заморожены сами критерии, а не объём работы: после revise_card критерии
+    текущей версии шире замечаний аудитора, поэтому попытка выполняет все
+    критерии версии, напечатанной выше, а не только замечания и находки.
+    Запрет менять критерии и упоминать их в summary остаётся, а checks_run
+    отчитывается строкой на каждый критерий и на каждую блокирующую находку.
+    Раздел есть ровно тогда, когда проверка summary его требует (попытка >= 2).
+    """
     attempt = view["step"]["attempt"]
     if attempt < 2:
         return None
     return (
         f"Claim-freeze (attempt {attempt}): the criteria of this card are frozen exactly as "
         "written above.\n"
-        "- fix only the auditor's remarks and blocking findings; do not change the criteria or "
-        "their interpretation retroactively;\n"
+        "- the criteria are frozen, the scope of the work is not: after a revise_card the criteria "
+        "of the current version are wider than the auditor's remarks, so this attempt fulfils "
+        "every criterion of the current version printed above, not only the remarks and blocking "
+        "findings of the last check. A criterion left undone makes the result incomplete even "
+        "when every remark is fixed;\n"
+        "- do not change the criteria or their interpretation retroactively;\n"
         '- do not mention the criteria in "summary" at all — not even to say a criterion is met '
         'or "now means" something else: validation refuses any criterion mention from attempt 2; '
         "report what you fixed for the remarks and findings instead;\n"
+        '- "checks_run" carries one line per criterion of the current version and one line per '
+        "blocking finding of the auditor: what was run and how it ended. Keep it a list of "
+        "strings — the criteria and the findings are reported there, not in \"summary\";\n"
         "- if a criterion cannot be met as written, or the auditor's finding is wrong, use "
         "executor_feedback (spec_conflict or dispute) instead of reinterpreting the card here."
     )
@@ -458,6 +524,8 @@ def _auditor(view: dict[str, Any]) -> list[str | None]:
                  record["remarks"],
                  "Check every point against the current result yourself. The executor's explanations\n"
                  "are deliberately not included here."),
+        _findings("Blocking findings of earlier attempts (each finding in full — check each one):",
+                  record.get("findings") or []),
         _attempt_focus(view),
         _findings_note(view),
         _clarifications(record),
@@ -532,6 +600,8 @@ def _arbiter(view: dict[str, Any]) -> list[str | None]:
         _remarks("Auditor remarks on the disputed result — the demands the executor disputes:",
                  record["remarks"],
                  "The executor says these findings are wrong; its dispute is quoted below."),
+        _findings("Blocking findings of earlier attempts (each finding in full — check each one):",
+                  record.get("findings") or []),
         _feedbacks(record),
         _issues("Open critical security issues checked by this card:", here,
                 (f"Check each one on commit {sha}, not by the executor's words,"
@@ -557,17 +627,45 @@ def _arbiter(view: dict[str, Any]) -> list[str | None]:
         '- "arbiter_verdict": "BAD_SPEC" together with "verdict": "clarification" — the card '
         'specification itself is bad: put the reason in "clarification_question" and return the '
         'corrected full card in "card" (same id and code_change, the same fields as in the '
-        'proposal, no "version" field — the program increments it; a card can be revised once '
-        "across all revision paths). The executor redoes the card under the new specification "
-        "at the same attempt: BAD_SPEC does not spend an attempt.\n"
+        'proposal, no "version" field — the program increments it; BAD_SPEC counts as one spec '
+        "revision with a limit of 1 per card, while scope revisions are separate with a limit "
+        "of 2 per card and do not spend the spec budget). The executor redoes the card under "
+        "the new specification at the same attempt: BAD_SPEC does not spend an attempt.\n"
         '- With "rework" and "clarification" the lists "resolved_remarks" and '
         '"resolved_security_issues" must be empty: a closure is recorded only together with pass.\n'
         '- Record a new critical security issue in "critical_security_issues" as an auditor would.',
     ]
 
 
+def _revision_counters(record: dict[str, Any]) -> str:
+    """Показать оба счётчика ревизий для промптов Reviewer."""
+    spec = record.get("spec_revisions", record.get("revisions", 0))
+    scope = record.get("scope_revisions", 0)
+    return (f"spec revisions: {spec}/{process.MAX_SPEC_REVISIONS}, "
+            f"scope revisions: {scope}/{process.MAX_SCOPE_REVISIONS}")
+
+
+def _full_card_fields(card: dict[str, Any]) -> list[str]:
+    """Все поля карточки для промпта Reviewer — чтобы собрать revise_card без базы."""
+    fields = ["id", "code_change", "title", "description", "criteria",
+              "covers", "negative_case", "allowed_paths", "context_files",
+              "commands", "role_id"]
+    lines = []
+    for f in fields:
+        value = card.get(f)
+        if value is not None:
+            if isinstance(value, list):
+                lines.append(f"  {f}: {', '.join(str(v) for v in value) or '(empty)'}")
+            else:
+                lines.append(f"  {f}: {value}")
+        else:
+            lines.append(f"  {f}: (not set)")
+    return lines
+
+
 def _clarification(view: dict[str, Any]) -> list[str]:
     record = view["current"]
+    card = process.card_snapshot(record)
     question = record["clarifications"][-1]
     return [
         _header(view, "Reviewer — clarification for the auditor", _READ_ONLY),
@@ -579,26 +677,41 @@ def _clarification(view: dict[str, Any]) -> list[str]:
         _clarifications(record, answered_only=True),
         _issues("Open critical security issues:", view["open_issues"]),
         _check_types(view["open_issues"]),
+        f"Card revision budget ({_revision_counters(record)}).\n"
+        "An \"answer\" does not expand allowed_paths; for path expansion use a scope revision.",
+        "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
+        process.REVIEWER_AUTONOMY_NOTE,
         "Answer the question substantively, relying on the goal and the criteria. You do not give\n"
         "the verdict: the auditor gets the question and your answer and continues checking the same\n"
         "result. If the answer implies that the result must be fixed, say so directly — the auditor\n"
         "will issue rework. Only the auditor can close a critical issue.\n"
         "Set \"resolution\" to the outcome: \"answer\" (default) keeps checking the same result;\n"
         "\"revise_card\" replaces the card with a new version — add the full card object to \"card\"\n"
-        "(same id and code_change, the same fields as in the proposal, no \"version\" field: the\n"
-        "program increments it) and the executor redoes the card as a new attempt; a card can be\n"
-        "revised once. \"physical_blocker\" moves the mission to blocked with your \"answer\" as the reason;\n"
-        "the owner resumes it with the resume command, and the same step continues.",
+        "(same id and code_change, the same fields as shown above, no \"version\" field: the\n"
+        "program increments it). If all previous fields are literally unchanged and allowed_paths\n"
+        "is strictly wider (previous paths kept), it is a scope revision (max 2); any other change\n"
+        "is a spec revision (max 1). \"physical_blocker\" moves the mission to blocked with your\n"
+        "\"answer\" as the reason; the owner resumes it with the resume command, and the engine opens\n"
+        "a Reviewer resume step with the resume variants.",
+        _PHYSICAL_BLOCKER_NOTE,
+        _REJECTED_SHA_NOTE,
     ]
 
 
 def _feedback(view: dict[str, Any]) -> list[str]:
+    """Промпт Reviewer по шагу FEEDBACK.
+
+    Два вида шага: разбор блокирующего feedback исполнителя (pending есть) и шаг
+    возобновления после physical_blocker (pending нет, шаг открыл сам движок).
+    У шага возобновления вместо вопроса исполнителя напечатаны варианты resume.
+    """
+    if process.is_resume_step(view):
+        return _resume(view)
     record = view["current"]
-    card = record["card"]
+    card = process.card_snapshot(record)
     pending = next((item for item in reversed(record.get("feedbacks") or [])
                     if item.get("status") == "pending"), None)
-    lines = [f"- Card {card['id']} (version {int(card.get('version', 1))}, "
-             f"revisions used: {record.get('revisions', 0)} of 1): {card['title']}"]
+    lines = [f"- Card {card['id']} (version {int(card.get('version', 1))}): {card['title']}"]
     if card.get("allowed_paths") is not None:
         lines.append(f"- Card allowed_paths: {', '.join(card['allowed_paths']) or '(none)'}")
     feedback_lines: list[str] = []
@@ -616,21 +729,94 @@ def _feedback(view: dict[str, Any]) -> list[str]:
         *([f"| {' | '.join(feedback_lines)}"] if feedback_lines else []),
         *_task(view),
         "\n".join(lines),
-        _quoted("Card description:", card["description"]),
-        _criteria("Card criteria:", card["criteria"]),
+        f"- Revision budget ({_revision_counters(record)}).\n"
+        "  An \"answer\" does not expand allowed_paths; for path expansion use a scope revision.",
+        "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
+        process.REVIEWER_AUTONOMY_NOTE,
         _remarks("Auditor remarks on this card:", record["remarks"]),
         _clarifications(record, answered_only=True),
         "Resolve the executor's feedback with \"resolution\":\n"
         "- \"answer\" — respond in \"answer\"; the executor continues the same attempt with the\n"
-        "  card unchanged.\n"
+        "  card unchanged. An answer does NOT expand allowed_paths; for path expansion use scope revision.\n"
         "- \"revise_card\" — add the full revised card object to \"card\" (same id, code_change,\n"
-        "  title/description/criteria and, for a v2 card, covers/negative_case/allowed_paths/\n"
-        "  context_files; no \"version\" field — the program increments it). A scope_request is\n"
-        "  granted only if the new allowed_paths include every requested path. One revision per\n"
-        "  card; the executor continues the same attempt under the new version.\n"
-        "- \"physical_blocker\" — the work cannot proceed for a physical reason: put that reason\n"
-        "  in \"answer\" and the mission moves to blocked until the owner resumes it.",
+        "  and all fields shown above; role_id preserved from current version when omitted;\n"
+        "  no \"version\" field — the program increments it).\n"
+        "  If all previous fields are literally unchanged and allowed_paths is strictly wider\n"
+        "  (previous paths kept), it is a scope revision (max 2 per card, does not consume spec);\n"
+        "  any other change is a spec revision (max 1).\n"
+        "  A scope_request is granted only if the new allowed_paths include every requested path.\n"
+        "  The executor continues the same attempt under the new version.\n"
+        "- \"physical_blocker\" — the owner's escalation, not a way out of a process deadlock: an\n"
+        "  external resource is unavailable, or the contradiction cannot be removed by an answer or\n"
+        "  by a new card version. Put that reason in \"answer\": the mission moves to blocked and the\n"
+        "  engine opens a resume step. A process deadlock is resolved by answer or revise_card (see\n"
+        "  the note below).",
+        _PHYSICAL_BLOCKER_NOTE,
+        _REJECTED_SHA_NOTE,
     ]
+
+
+def _resume(view: dict[str, Any]) -> list[str]:
+    """Шаг возобновления после physical_blocker: варианты resume.
+
+    Движок открыл этот шаг сам, заблокировав миссию: вопроса исполнителя у него
+    нет. После resume владельца Reviewer выбирает, как продолжать — тем же шагом
+    (answer), новой версией карточки (revise_card) или повторной блокировкой
+    (physical_blocker, если причина не снята). Попытка карточки не тратится.
+    """
+    record = view["current"]
+    card = process.card_snapshot(record)
+    blocked = next((item for item in reversed(record.get("clarifications") or [])
+                    if item.get("resolution") == "physical_blocker"), None)
+    held = next((item for item in reversed(record.get("feedbacks") or [])
+                 if item.get("resolution") == "physical_blocker"), None)
+    reason = (held or blocked or {}).get("answer")
+    continues = ("the auditor who checked this result" if view["step"]["audited_step_id"]
+                 else "the executor with the same attempt")
+    intro = ("Resume after a physical blocker. The mission was blocked by the resolution\n"
+             "\"physical_blocker\"; the engine opened this Reviewer step so the work has a way back\n"
+             "and does not end in a dead stop. The owner has already run resume.")
+    if reason:
+        intro += f"\n\nThe blocker that was declared: {reason}"
+    lines = [
+        intro,
+        "Choose the resume variant with \"resolution\":\n"
+        "- \"answer\" — put the outcome in \"answer\": the blocker is gone, the work continues\n"
+        f"  where it stopped — {continues}. The card and the attempt do not change.\n"
+        "- \"revise_card\" — add the full card object to \"card\" (same id, code_change and all\n"
+        "  fields shown below, no \"version\" field: the program increments it): the card changes\n"
+        "  and the executor continues the same attempt under the new version. The revision budget\n"
+        "  below applies — a revised card that a blocker made necessary still spends it.\n"
+        "- \"physical_blocker\" — the blocker is still there: repeat it in \"answer\" and the mission\n"
+        "  stays blocked; the engine opens a new resume step for the next resume.",
+        "\n".join([f"- Card {card['id']} (version {int(card.get('version', 1))}): {card['title']}",
+                   *([f"- Card allowed_paths: {', '.join(card['allowed_paths']) or '(none)'}"]
+                     if card.get("allowed_paths") is not None else [])]),
+        f"- Revision budget ({_revision_counters(record)}).",
+        "Current card (all fields — use this to build revise_card):\n" + "\n".join(_full_card_fields(card)),
+        _PHYSICAL_BLOCKER_NOTE,
+        _REJECTED_SHA_NOTE,
+    ]
+    return [
+        _header(view, "Reviewer — resume after a physical blocker", _READ_ONLY),
+        _DATA_NOTE,
+        *lines,
+    ]
+
+
+_SKILL_CANDIDATES_NOTE = (
+    "Optional field \"skill_candidates\": a list of objects {\"slug\", \"why\", \"commands\"} —\n"
+    "a reusable skill you noticed in this card; \"slug\" is a non-empty identifier, \"why\" a non-empty\n"
+    "reason, \"commands\" a non-empty list of the verify commands. Slugs are unique within the answer.\n"
+    "Leave it as an empty list when there is no such skill; the program stores the candidates in the\n"
+    "skills inbox and they become due after two different missions.\n"
+)
+_EVIDENCE_NOTE = (
+    "Optional field \"evidence\" (hygiene of the target project): a list of objects {\"check\", \"status\",\n"
+    "\"basis\"} — the check you ran, its status \"pass\", \"fail\" or \"skipped\", and the basis of the result.\n"
+    "Checks are unique within the list; null or an absent field means no claims. The program stores the\n"
+    "claims; the Auditor and the final acceptance evaluate them.\n"
+)
 
 
 def _final(view: dict[str, Any]) -> list[str]:
@@ -641,6 +827,7 @@ def _final(view: dict[str, Any]) -> list[str]:
                     f"Mission base SHA: {mission['base_sha']}\n"
                     "The mission has no integrated result yet: it must be assembled manually below."),
             _DATA_NOTE,
+            process.REVIEWER_AUTONOMY_NOTE,
             *_goals(mission),
             *(_accepted_card(record) for record in view["cards"]),
             _final_issues(view),
@@ -667,6 +854,7 @@ def _final(view: dict[str, Any]) -> list[str]:
         _header(view, "Reviewer — final acceptance", _READ_ONLY,
                 f"Mission base SHA: {mission['base_sha']}\nFinal SHA: {mission['result_sha']}"),
         _DATA_NOTE,
+        process.REVIEWER_AUTONOMY_NOTE,
         *_goals(mission),
         *(_accepted_card(record) for record in view["cards"]),
         _final_issues(view),
@@ -731,6 +919,13 @@ def _header(view: dict[str, Any], role: str, mode: str, extra: str = "") -> str:
     return "\n".join(lines)
 
 
+BRIDGE_CALL_RULES = (
+    "- Bridge rules: send a task in one request (relay_dispatch), wait for its result in another with a\n"
+    "  20-second timeout (longer fails though the task runs); output: relay_steps.output by task_id,\n"
+    "  read in 2400-character parts (the connector cuts the middle)."
+)
+
+
 def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     """Необязательный контекст ПК владельца (UI-PILOT-04): ни одного заданного
     поля — ни одной лишней строки, промпт байт-в-байт как раньше."""
@@ -742,7 +937,27 @@ def _pc_context_lines(project: dict[str, Any]) -> list[str]:
     lines = ["Local PC context (for convenience):", *(f"- {label}: {value}" for label, value in shown)]
     if str(project.get("access_mode") or "").strip().casefold() == "through the bridge":
         # Ссылка и правила моста уже есть в общем разделе файлов выше — здесь не дублируем.
-        lines.append("- The optional bridge from the files section is how to reach this PC in this mode.")
+        lines.append("- Reach this PC in this mode only through the bridge from the files section.")
+        # card-12 (раздел 3 цели, п. 2): правила, которые агенты нарушали (fb-step-35, fb-step-38).
+        lines.append(BRIDGE_CALL_RULES)
+        # D-029: файлы с ПК в чат едут через Google Drive; pull и окна — запасной путь.
+        # card-10: вместо отсылки к документации моста — готовые короткие команды PowerShell,
+        # кодировка UTF-8+BOM и лимиты моста (формулировку строки заменит card-12).
+        lines.extend([
+            "- Files from the PC to the chat move through Google Drive (D-029); the bridge pull and\n"
+            "  reading in windows are only the fallback path.",
+            "- Ready PowerShell commands: file check — Get-Item <file> (size) and Get-FileHash <file>\n"
+            "  -Algorithm SHA256 (digest); upload to Drive (D-029) — initiate_resumable_upload in the\n"
+            "  chat, then tools\\drive-put.ps1 -Path <file> -Url <upload URL> -Mime text/plain -Keep on\n"
+            "  the PC, then download_file and delete_file in the chat; fallback — bridge pull and\n"
+            "  reading in windows of up to 3000 characters.",
+            "- Encoding and limits: PC text files are UTF-8 with BOM — read text as utf-8-sig and count\n"
+            "  the BOM bytes in SIZE and SHA-256; a bridge step returns up to 20000 characters of\n"
+            "  output; pull carries up to 6 MB.",
+            "- Chat memory compresses in long work: before assembling the answer, re-read this prompt\n"
+            "  (a downloaded copy lives in the sandbox; if it is gone — take it from the PC) and, from\n"
+            "  the PC in full, the step's starter phrase: outbox\\starter-<step_id>.txt (handoff writes it).",
+        ])
     return lines
 
 
@@ -1123,6 +1338,19 @@ def _answer_section(view: dict[str, Any]) -> str:
         )
     else:
         intro = "Answer with a single JSON object only, without any text around it. Replace every\n"
+    checks_note = ""
+    if view["step"]["stage"] == process.EXECUTOR:
+        # card-10: вид полей checks_run/checks_seconds назван в промпте рядом с
+        # tool_feedback — иначе агенты присылают объекты вместо строк. Шаблон в
+        # answers.py не меняется (файл другой карточке закрыт).
+        checks_note = (
+            "Optional fields \"checks_run\" and \"checks_seconds\": \"checks_run\" is a list of strings —\n"
+            "one line per check, naming the command and its outcome, not objects; \"checks_seconds\"\n"
+            "is an integer number of seconds the checks took.\n"
+            + _SKILL_CANDIDATES_NOTE + _EVIDENCE_NOTE
+        )
+    elif view["step"]["stage"] == process.FINAL:
+        checks_note = _EVIDENCE_NOTE
     return (
         f"{intro}"
         "«<<ЗАПОЛНИ: …>>» placeholder — it is a fixed program token, not a word to translate —\n"
@@ -1135,7 +1363,7 @@ def _answer_section(view: dict[str, Any]) -> str:
         "set the allowed value you mean. The allowed values are stated in the sections above.\n"
         "Booleans are JSON true/false, never words or quoted text.\n\n"
         f"{template}\n\n"
-        f"{_FEEDBACK_ANSWER}\n{FEEDBACK_DATA_WARNING_EN}\n"
+        f"{_FEEDBACK_ANSWER}{checks_note}\n{FEEDBACK_DATA_WARNING_EN}\n"
         "The program checks only the format, the identifiers, the SHA match and the absence of\n"
         "a file embedded in the answer. It does not see the repository and cannot prove that the\n"
         "checks were run or that a problem is fixed: the bases must let the owner verify this\n"
@@ -1186,6 +1414,15 @@ def _attempt_focus(view: dict[str, Any]) -> str | None:
 def _remarks(title: str, remarks: list[dict[str, Any]], note: str = "") -> str:
     items = [(f"{item['id']} (attempt {item['attempt']}):", item["text"]) for item in remarks]
     return _quoted_items(title, items, note)
+
+
+def _findings(title: str, findings: list[dict[str, Any]]) -> str:
+    """Находки аудитора целиком (D-034): файл, симптом, упавшая проверка, требуемая правка."""
+    items = [(f"{item['id']} (attempt {item['attempt']}):",
+              f"file: {item['file']}\nsymptom: {item['symptom']}\n"
+              f"failing check: {item['failing_check']}\nrequired fix: {item['required_fix']}")
+             for item in findings]
+    return _quoted_items(title, items)
 
 
 def _clarifications(record: dict[str, Any], *, answered_only: bool = False) -> str:
